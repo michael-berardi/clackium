@@ -100,6 +100,19 @@ body.compact.peek #sidebar {
 body.compact:not(.webapp) #edge { display: block; }
 #webapp-edge { display: none; position: fixed; z-index: 15; left: 96px; right: 16px; top: 0; height: 8px; }
 body.webapp #webapp-edge { display: block; }
+/* Hover-reveal Liquid Glass top-left corner panel for macOS stoplights in Compact Mode & Standalone Web Apps */
+#stoplight-corner {
+  display: none; position: fixed; z-index: 34; top: 0; left: 0; width: 102px; height: 44px;
+  border-bottom-right-radius: 14px;
+  background: var(--glass-strong);
+  box-shadow: inset 0 -1px 0 var(--edge), inset -1px 0 0 var(--edge), 0 6px 24px rgba(0,0,0,.28);
+  transform: translateY(-44px);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform .18s var(--ease), opacity .16s ease-out;
+}
+body.compact #stoplight-corner, body.webapp #stoplight-corner { display: block; }
+body.corner-open #stoplight-corner { transform: translateY(0); opacity: 1; pointer-events: auto; }
 
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 28px; height: 28px; border-radius: 8px; flex: none; }
 .btn:hover:not(:disabled) { background: var(--fill-hover); }
@@ -157,7 +170,8 @@ body.compact #sidebar .navrow { padding-left: 0; margin-bottom: 0; }
 :root[data-appearance="light"] .count { color: #ffffff; }
 .count:empty { display: none; }
 
-#main { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 0; }
+#main { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 0; transition: padding-top .18s var(--ease); }
+body.corner-open #main { padding-top: 44px; }
 #row { flex: 1; min-height: 0; display: flex; }
 #canvas { position: relative; flex: 1; min-width: 0; border-radius: 0; overflow: hidden; box-shadow: none; }
 #progress { position: absolute; z-index: 2; left: 0; top: 0; height: 2px; width: 0; background: var(--accent); opacity: 0; transition: width .3s var(--ease), opacity .3s; }
@@ -253,7 +267,7 @@ body.webapp #qa { margin: 0; border-radius: 0; }
 .opt .k { color: var(--muted); font-size: 11px; }
 .opt[aria-selected="true"] { background: color-mix(in srgb, var(--accent) 20%, transparent); box-shadow: inset 0 1px 0 var(--spec); }
 
-#popover { position: fixed; z-index: 40; width: 288px; border-radius: 14px; padding: 14px; overflow-y: auto; max-height: calc(100% - 24px); transform-origin: bottom left; }
+#popover { position: fixed; z-index: 40; width: 296px; background: color-mix(in srgb, var(--solid) 95%, transparent); border-radius: 14px; padding: 14px; overflow-y: auto; max-height: calc(100% - 24px); transform-origin: bottom left; }
 .head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .head h2 { font-size: 14px; font-weight: 650; }
 .body { display: flex; flex-direction: column; gap: 12px; }

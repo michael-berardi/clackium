@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.2 — 2026-12-26
+
+### Added
+- **Native macOS Passkeys (WebAuthn / Touch ID / Security Keys):** Bridges `navigator.credentials.create`, `navigator.credentials.get`, and `PublicKeyCredential` in `WKWebView` with native Touch ID (`LAContext`) + macOS Keychain ECDSA P-256 (`ES256`) passkeys and `AuthenticationServices` USB/NFC security key support.
+- **Zero-PIN Saved Password Autofill:** Imports saved logins directly from Chrome's active profile (`Login Data`, works offline with Chrome closed) or Apple Passwords CSV export into Clackium's macOS Keychain (`com.clackium.passwords`) with a native Liquid Glass autofill dropdown on login fields.
+- **Window Position, Size & Monitor Persistence:** Saves and restores the exact window frame across monitors (for both `Clackium.app` and every Standalone Web App) on relaunch.
+
+### Fixed
+- **Sign in with Google & OAuth Popups:** `createWebViewWithConfiguration` now opens real child popup windows using WebKit's passed `WKWebViewConfiguration` (preserving `window.opener`, `postMessage`, cookies, and `webViewDidClose`) so Sign in with Google, Apple, and GitHub OAuth popups complete cleanly.
+- **Offline Chrome Login Ownership:** Fixed `clackium bridge pull/sync` defaulting `--profile` to `"Default"` instead of auto-detecting the active Chrome profile; added in-process Chrome Cookies DB import when Google Chrome is closed so Clackium owns its logins locally without needing Chrome open.
+- **Fullscreen Top Bar & Hover-Reveal Corner Stoplights:** Removed `NSToolbar` on macOS fullscreen entry so no empty dark bar occludes the top of pages; in Compact Mode and Standalone Web Apps, stoplights stay hidden at rest for 100% unobstructed full-bleed content and pop smoothly out of a top-left Liquid Glass corner panel on hover (pushing content down cleanly).
+- **Top-of-Window Click-and-Drag & Native `Cmd+D`:** Added native top-edge click-and-drag window moving (`performWindowDragWithEvent`) + double-click zoom and registered native `Cmd+D` bookmark menu shortcut so it works even when the web page has focus.
+- **Instant Startup:** Skips redundant 1,787-cookie re-imports on launch when `cookies.json` is unchanged (since `WKWebsiteDataStore.defaultDataStore` already persists them) and uses cached `WKContentRuleList` lookup (`<2ms`) so pages load immediately without prolonged gray screens.
+- **Broad Real-Web Ad Shield & Smart Dark Mode Fixes:** Added Admiral anti-adblock blocking (TechCrunch), CMP/cookie consent blocking (OneTrust/Sourcepoint/Didomi/Quantcast/PMC on The Verge & CNN), full chainable `googletag` stub, empty ad-slot wrapper collapsing, StackOverflow Collectives icon fix, Stripe/Amazon/Apple dark-mode gradient & over-photo text contrast fixes, and tightened link contrast to >=4.5:1.
+
 ## 0.2.1 — 2026-12-26
 
 ### Fixed

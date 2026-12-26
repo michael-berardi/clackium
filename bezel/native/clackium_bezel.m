@@ -33,8 +33,17 @@ extern NSDictionary *CKWebAppInstallSync(NSDictionary *opts);
 extern BOOL CKWebAppOpen(NSString *idOrName);
 extern NSDictionary *CKWebAppRemove(NSString *idOrName);
 extern NSDictionary *CKWebAppRefreshAll(void);
+extern WKUserScript *CKPasskeyUserScript(void);
+extern WKUserScript *CKAutofillUserScript(void);
+extern void CKHandlePasskeyMessage(NSDictionary *msg, WKWebView *webView, NSWindow * _Nullable window);
+extern void CKHandleAutofillMessage(NSDictionary *msg, WKWebView *webView);
+extern NSInteger CKPasskeyCount(void);
+extern NSInteger CKPasswordTotalCount(void);
+extern NSDictionary *CKImportChromeLoginsOffline(void);
+extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
+extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKVersion = @"0.2.1";
+static NSString *const CKVersion = @"0.2.2";
 static NSString *const CKDefaultRepo = @"michael-berardi/clackium";
 static NSString *const CKBridgeExtensionId = @"olmfodaelmnacdidmenfknoojoifchbl";
 
@@ -177,8 +186,15 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
 @property(nonatomic) CGFloat layoutRadius;
 @property(nonatomic) BOOL compactMode;
 @property(nonatomic, strong, nullable) id mouseMonitor;
+@property(nonatomic, strong, nullable) id dragMonitor;
 @property(nonatomic) BOOL edgePeekSent;
 @property(nonatomic) BOOL edgeBarSent;
+@property(nonatomic) BOOL cornerOpen;
+@property(nonatomic) BOOL inFullScreen;
+@property(nonatomic, strong, nullable) NSToolbar *unifiedToolbar;
+@property(nonatomic, strong) NSMutableArray<NSWindow *> *popupWindows;
+@property(nonatomic, strong, nullable) NSDictionary *savedWindowFrame;
+@property(nonatomic) NSTimeInterval lastImportedJarMtime;
 
 @property(nonatomic) BOOL shieldEnabled;
 @property(nonatomic, strong) NSMutableSet<NSString *> *shieldDisabledHosts;
@@ -208,6 +224,7 @@ static CKBezelController * _Nullable gCtrl = nil;
     self = [super init];
     if (!self) return nil;
     _tabs = [NSMutableArray new];
+    _popupWindows = [NSMutableArray new];
     _nextTabSeq = 1;
     _canvasVisible = YES;
     _layoutRect = CGRectMake(236, 0, 1204, 920);
@@ -274,21 +291,74 @@ static CKBezelController * _Nullable gCtrl = nil;
     // Read cookie count fast
     id jar = CKReadJSONFile(CKJarPath());
     NSArray *arr = [jar isKindOfClass:NSDictionary.class] ? jar[@"cookies"] : ([jar isKindOfClass:NSArray.class] ? jar : @[]);
+    if ([s isKindOfClass:NSDictionary.class]) {
+        NSString *fKey = self.selfWebApp ? [NSString stringWithFormat:@"webappFrame_%@", self.selfWebApp[@"id"] ?: @"app"] : @"windowFrame";
+        if ([s[fKey] isKindOfClass:NSDictionary.class]) self.savedWindowFrame = s[fKey];
+        if (s[@"lastImportedJarMtime"] != nil) self.lastImportedJarMtime = [s[@"lastImportedJarMtime"] doubleValue];
+    }
     self.bridgeState[@"cookieCount"] = @(arr.count);
     NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:CKJarPath() error:nil];
     self.lastJarMtime = [attrs.fileModificationDate timeIntervalSince1970];
 }
 
 - (void)saveSettings {
-    NSDictionary *s = @{
-        @"compact": @(self.compactMode),
-        @"shieldEnabled": @(self.shieldEnabled),
-        @"shieldDisabledHosts": [self.shieldDisabledHosts.allObjects sortedArrayUsingSelector:@selector(compare:)],
-        @"darkMode": self.darkModeSetting ?: @"auto",
-        @"darkDisabledHosts": [self.darkDisabledHosts.allObjects sortedArrayUsingSelector:@selector(compare:)],
-        @"autoUpdate": self.updateState[@"autoUpdate"] ?: @NO
-    };
-    CKWriteJSONFile([CKDataDir() stringByAppendingPathComponent:@"settings.json"], s);
+    NSString *path = [CKDataDir() stringByAppendingPathComponent:@"settings.json"];
+    id existing = CKReadJSONFile(path);
+    NSMutableDictionary *s = [existing isKindOfClass:NSDictionary.class] ? [existing mutableCopy] : [NSMutableDictionary new];
+    s[@"compact"] = @(self.compactMode);
+    s[@"shieldEnabled"] = @(self.shieldEnabled);
+    s[@"shieldDisabledHosts"] = [self.shieldDisabledHosts.allObjects sortedArrayUsingSelector:@selector(compare:)];
+    s[@"darkMode"] = self.darkModeSetting ?: @"auto";
+    s[@"darkDisabledHosts"] = [self.darkDisabledHosts.allObjects sortedArrayUsingSelector:@selector(compare:)];
+    s[@"autoUpdate"] = self.updateState[@"autoUpdate"] ?: @NO;
+    s[@"lastImportedJarMtime"] = @(self.lastImportedJarMtime);
+    if (self.savedWindowFrame) {
+        NSString *fKey = self.selfWebApp ? [NSString stringWithFormat:@"webappFrame_%@", self.selfWebApp[@"id"] ?: @"app"] : @"windowFrame";
+        s[fKey] = self.savedWindowFrame;
+    }
+    CKWriteJSONFile(path, s);
+}
+
+- (void)recordWindowFrame {
+    NSWindow *w = self.bezelWindow;
+    if (!w || self.inFullScreen || (w.styleMask & NSWindowStyleMaskFullScreen)) return;
+    NSRect f = w.frame;
+    if (f.size.width < 320 || f.size.height < 240) return;
+    self.savedWindowFrame = @{@"x": @(f.origin.x), @"y": @(f.origin.y), @"w": @(f.size.width), @"h": @(f.size.height)};
+    [self saveSettings];
+}
+
+- (void)setTrafficLightsVisible:(BOOL)visible {
+    NSWindow *w = self.bezelWindow;
+    if (!w) return;
+    for (NSWindowButton b = NSWindowCloseButton; b <= NSWindowZoomButton; b++) {
+        NSButton *btn = [w standardWindowButton:b];
+        if (!btn) continue;
+        btn.hidden = !visible;
+        btn.alphaValue = visible ? 1.0 : 0.0;
+    }
+}
+
+- (void)syncTrafficLightVisibility {
+    if (self.inFullScreen) return;
+    BOOL wantsAlways = (!self.selfWebApp && !self.compactMode);
+    [self setTrafficLightsVisible:(wantsAlways || self.cornerOpen)];
+}
+
+- (void)setCornerOpenAnimated:(BOOL)open {
+    if (self.cornerOpen == open) return;
+    self.cornerOpen = open;
+    [self syncTrafficLightVisibility];
+    if (self.readyForEvents) {
+        bezel_emit_event_to("main", "edge", open ? "{\"kind\":\"corner\",\"open\":true}" : "{\"kind\":\"corner\",\"open\":false}");
+    }
+    if (self.bezelWindow && self.pageContainer) {
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.18;
+            ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.22 :1.0 :0.36 :1.0];
+            [self applyContainerLayout];
+        } completionHandler:nil];
+    }
 }
 
 - (void)saveBookmarks {
@@ -357,11 +427,28 @@ static CKBezelController * _Nullable gCtrl = nil;
     win.styleMask |= NSWindowStyleMaskFullSizeContentView;
     win.titlebarAppearsTransparent = YES;
     win.titleVisibility = NSWindowTitleHidden;
-    if (!win.toolbar) {
-        NSToolbar *tb = [[NSToolbar alloc] initWithIdentifier:@"clackium.unified"];
-        win.toolbar = tb;
+    if (!self.unifiedToolbar) {
+        self.unifiedToolbar = [[NSToolbar alloc] initWithIdentifier:@"clackium.unified"];
+    }
+    if (!win.toolbar && !(win.styleMask & NSWindowStyleMaskFullScreen)) {
+        win.toolbar = self.unifiedToolbar;
         win.toolbarStyle = NSWindowToolbarStyleUnified;
         win.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    }
+
+    // Restore exact last window position, size, and monitor (clamped to connected screens)
+    if (self.savedWindowFrame && !(win.styleMask & NSWindowStyleMaskFullScreen)) {
+        NSRect sf = NSMakeRect([self.savedWindowFrame[@"x"] doubleValue],
+                               [self.savedWindowFrame[@"y"] doubleValue],
+                               [self.savedWindowFrame[@"w"] doubleValue],
+                               [self.savedWindowFrame[@"h"] doubleValue]);
+        BOOL onScreen = NO;
+        for (NSScreen *scr in NSScreen.screens) {
+            if (NSIntersectsRect(NSInsetRect(scr.visibleFrame, 20, 20), sf)) { onScreen = YES; break; }
+        }
+        if (onScreen && sf.size.width >= 480 && sf.size.height >= 360) {
+            [win setFrame:sf display:YES];
+        }
     }
 
     if (self.selfWebApp || self.compactMode) {
@@ -376,15 +463,23 @@ static CKBezelController * _Nullable gCtrl = nil;
     container.wantsLayer = YES;
     container.layer.masksToBounds = YES;
     container.layer.cornerRadius = 0.0;
-    container.layer.backgroundColor = [NSColor clearColor].CGColor;
+    container.layer.backgroundColor = [self effectiveDarkModeGlobal]
+        ? [NSColor colorWithSRGBRed:0.071 green:0.075 blue:0.090 alpha:1.0].CGColor
+        : NSColor.whiteColor.CGColor;
     [root addSubview:container positioned:NSWindowAbove relativeTo:self.chromeWebView];
     self.pageContainer = container;
 
-    // Observe macOS Light/Dark appearance changes live
-    [NSApp addObserver:self forKeyPath:@"effectiveAppearance" options:NSKeyValueObservingOptionNew context:NULL];
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowDidResize:) name:NSWindowDidResizeNotification object:win];
+    [self syncTrafficLightVisibility];
 
-    // Native edge hover monitor for full-bleed Compact Mode sidebar peek & Standalone Web App floating pill
+    // Observe appearance, resize, move, and native macOS fullscreen transitions
+    [NSApp addObserver:self forKeyPath:@"effectiveAppearance" options:NSKeyValueObservingOptionNew context:NULL];
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserver:self selector:@selector(windowDidResize:) name:NSWindowDidResizeNotification object:win];
+    [nc addObserver:self selector:@selector(windowDidMove:) name:NSWindowDidMoveNotification object:win];
+    [nc addObserver:self selector:@selector(windowWillEnterFullScreen:) name:NSWindowWillEnterFullScreenNotification object:win];
+    [nc addObserver:self selector:@selector(windowDidExitFullScreen:) name:NSWindowDidExitFullScreenNotification object:win];
+
+    // Native mouse hover monitor: top-left Liquid Glass stoplight corner panel + Compact sidebar peek + Web App floating pill
     if (!self.mouseMonitor) {
         __weak CKBezelController *wself = self;
         self.mouseMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^NSEvent * _Nullable(NSEvent *ev) {
@@ -394,8 +489,17 @@ static CKBezelController * _Nullable gCtrl = nil;
             NSPoint pt = ev.locationInWindow;
             CGFloat mx = pt.x;
             CGFloat my = bounds.size.height - pt.y;
+
+            if (!s.inFullScreen && (s.selfWebApp || s.compactMode)) {
+                if (!s.cornerOpen && mx >= 0 && mx <= 104 && my >= 0 && my <= 16) {
+                    [s setCornerOpenAnimated:YES];
+                } else if (s.cornerOpen && (mx > 118 || my > 56 || mx < -2 || my < -2)) {
+                    [s setCornerOpenAnimated:NO];
+                }
+            }
+
             if (s.selfWebApp) {
-                if (!s.edgeBarSent && !s.overlayOpen && my >= 0 && my <= 8 && mx >= 96 && mx <= bounds.size.width - 16) {
+                if (!s.edgeBarSent && !s.overlayOpen && my >= 0 && my <= 8 && mx >= 112 && mx <= bounds.size.width - 16) {
                     s.edgeBarSent = YES;
                     bezel_emit_event_to("main", "edge", "{\"kind\":\"appbar\",\"open\":true}");
                 } else if (s.edgeBarSent && (my > 62 || my < -2 || mx < 0 || mx > bounds.size.width)) {
@@ -403,13 +507,38 @@ static CKBezelController * _Nullable gCtrl = nil;
                     bezel_emit_event_to("main", "edge", "{\"kind\":\"appbar\",\"open\":false}");
                 }
             } else if (s.compactMode) {
-                if (!s.edgePeekSent && !s.overlayOpen && mx >= 0 && mx <= 10 && my >= 48 && my <= bounds.size.height) {
+                if (!s.edgePeekSent && !s.overlayOpen && mx >= 0 && mx <= 10 && my >= 52 && my <= bounds.size.height) {
                     s.edgePeekSent = YES;
                     bezel_emit_event_to("main", "edge", "{\"kind\":\"peek\",\"open\":true}");
                 } else if (s.edgePeekSent && (mx > 258 || mx < -2 || my < 0 || my > bounds.size.height)) {
                     s.edgePeekSent = NO;
                     bezel_emit_event_to("main", "edge", "{\"kind\":\"peek\",\"open\":false}");
                 }
+            }
+            return ev;
+        }];
+    }
+
+    // Native top-of-window click-and-drag monitor (drag smoothly from top 14px edge across entire window!)
+    if (!self.dragMonitor) {
+        __weak CKBezelController *wself = self;
+        self.dragMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^NSEvent * _Nullable(NSEvent *ev) {
+            CKBezelController *s = wself;
+            if (!s || !s.bezelWindow || ev.window != s.bezelWindow || s.inFullScreen) return ev;
+            NSRect bounds = s.bezelWindow.contentView.bounds;
+            NSPoint pt = ev.locationInWindow;
+            CGFloat mx = pt.x;
+            CGFloat my = bounds.size.height - pt.y;
+            BOOL onLights = (mx >= 14 && mx <= 84 && my >= 12 && my <= 36 && ((!s.selfWebApp && !s.compactMode) || s.cornerOpen));
+            if (onLights) return ev;
+            BOOL inTopStrip = (my >= 0 && my <= 14 && mx >= 86 && mx <= bounds.size.width - 14);
+            if (inTopStrip) {
+                if (ev.clickCount == 2) {
+                    [s.bezelWindow zoom:nil];
+                } else {
+                    [s.bezelWindow performWindowDragWithEvent:ev];
+                }
+                return nil;
             }
             return ev;
         }];
@@ -422,6 +551,30 @@ static CKBezelController * _Nullable gCtrl = nil;
     [self applyContainerLayout];
 }
 
+- (void)windowDidMove:(NSNotification *)note {
+    [self recordWindowFrame];
+}
+
+- (void)windowWillEnterFullScreen:(NSNotification *)note {
+    self.inFullScreen = YES;
+    self.cornerOpen = NO;
+    if (self.bezelWindow) {
+        self.bezelWindow.toolbar = nil;
+    }
+    [self applyContainerLayout];
+}
+
+- (void)windowDidExitFullScreen:(NSNotification *)note {
+    self.inFullScreen = NO;
+    if (self.bezelWindow && self.unifiedToolbar) {
+        self.bezelWindow.toolbar = self.unifiedToolbar;
+        self.bezelWindow.toolbarStyle = NSWindowToolbarStyleUnified;
+        self.bezelWindow.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    }
+    [self syncTrafficLightVisibility];
+    [self applyContainerLayout];
+}
+
 - (void)windowDidResize:(NSNotification *)note {
     if (self.bezelWindow) {
         CGSize sz = self.bezelWindow.contentView.bounds.size;
@@ -430,6 +583,7 @@ static CKBezelController * _Nullable gCtrl = nil;
                 self.layoutRect = CGRectMake(0, 0, sz.width, sz.height);
             }
         }
+        [self recordWindowFrame];
     }
     [self applyContainerLayout];
 }
@@ -442,6 +596,11 @@ static CKBezelController * _Nullable gCtrl = nil;
     CGFloat y = MAX(0, self.layoutRect.origin.y);
     CGFloat w = MAX(0, self.layoutRect.size.width);
     CGFloat h = MAX(0, self.layoutRect.size.height);
+    if (self.cornerOpen && !self.inFullScreen && (self.selfWebApp || self.compactMode) && y < 44.0) {
+        CGFloat push = 44.0 - y;
+        y = 44.0;
+        h = MAX(0, h - push);
+    }
     CGFloat flippedY = MAX(0, H - y - h);
 
     self.pageContainer.frame = NSMakeRect(x, flippedY, w, h);
@@ -654,12 +813,16 @@ static CKBezelController * _Nullable gCtrl = nil;
     WKUserContentController *ucc = [WKUserContentController new];
     [ucc addScriptMessageHandler:self name:@"clackiumShield"];
     [ucc addScriptMessageHandler:self name:@"clackiumWebApp"];
+    [ucc addScriptMessageHandler:self name:@"clackiumPasskey"];
+    [ucc addScriptMessageHandler:self name:@"clackiumAutofill"];
     if (self.shieldEnabled) {
         if (self.shieldRuleList) [ucc addContentRuleList:self.shieldRuleList];
         [ucc addUserScript:CKShieldUserScript()];
     }
     [ucc addUserScript:CKDarkModeUserScript(self.systemIsDark, [self isDarkActiveForHost:host])];
     [ucc addUserScript:CKWebAppDetectorUserScript()];
+    [ucc addUserScript:CKPasskeyUserScript()];
+    [ucc addUserScript:CKAutofillUserScript()];
     cfg.userContentController = ucc;
     return cfg;
 }
@@ -798,6 +961,14 @@ static CKBezelController * _Nullable gCtrl = nil;
             tab.blockedCount += [(NSNumber *)message.body integerValue];
         }
         [self emitPartialState:@{@"tabs": [self tabsSnapshot]}];
+    } else if ([message.name isEqualToString:@"clackiumPasskey"]) {
+        if ([message.body isKindOfClass:NSDictionary.class]) {
+            CKHandlePasskeyMessage((NSDictionary *)message.body, message.webView, self.bezelWindow);
+        }
+    } else if ([message.name isEqualToString:@"clackiumAutofill"]) {
+        if ([message.body isKindOfClass:NSDictionary.class]) {
+            CKHandleAutofillMessage((NSDictionary *)message.body, message.webView);
+        }
     } else if ([message.name isEqualToString:@"clackiumWebApp"]) {
         if ([message.body isKindOfClass:NSDictionary.class]) {
             NSMutableDictionary *app = [(NSDictionary *)message.body mutableCopy];
@@ -899,15 +1070,69 @@ static CKBezelController * _Nullable gCtrl = nil;
 }
 
 - (WKWebView * _Nullable)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)windowFeatures {
-    if (!action.targetFrame && action.request.URL) {
+    NSURL *u = action.request.URL;
+    NSString *urlLow = u.absoluteString.lowercaseString ?: @"";
+    BOOL hasPopupSize = (windowFeatures.width != nil || windowFeatures.height != nil);
+    BOOL isOAuth = ([urlLow containsString:@"accounts.google.com"] ||
+                    [urlLow containsString:@"appleid.apple.com"] ||
+                    [urlLow containsString:@"github.com/login"] ||
+                    [urlLow containsString:@"login.microsoftonline.com"] ||
+                    [urlLow containsString:@"oauth"] ||
+                    [urlLow containsString:@"authorize"] ||
+                    [urlLow containsString:@"signin"] ||
+                    [urlLow containsString:@"auth0.com"] ||
+                    [urlLow containsString:@"sso"]);
+    if (hasPopupSize || isOAuth || !u || [urlLow isEqualToString:@"about:blank"]) {
+        CGFloat pw = windowFeatures.width ? MAX(380.0, MIN(960.0, windowFeatures.width.doubleValue)) : 520.0;
+        CGFloat ph = windowFeatures.height ? MAX(420.0, MIN(900.0, windowFeatures.height.doubleValue)) : 680.0;
+        NSRect parentF = self.bezelWindow ? self.bezelWindow.frame : NSMakeRect(200, 200, 1280, 840);
+        NSRect f = NSMakeRect(NSMidX(parentF) - pw * 0.5, NSMidY(parentF) - ph * 0.5, pw, ph);
+        NSWindow *popWin = [[NSWindow alloc] initWithContentRect:f
+                                                       styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
+                                                         backing:NSBackingStoreBuffered
+                                                           defer:NO];
+        popWin.title = u.host.length ? u.host : @"Sign In";
+        popWin.releasedWhenClosed = NO;
+
+        WKUserContentController *ucc = configuration.userContentController ?: [WKUserContentController new];
+        [ucc addScriptMessageHandler:self name:@"clackiumPasskey"];
+        [ucc addScriptMessageHandler:self name:@"clackiumAutofill"];
+        [ucc addUserScript:CKPasskeyUserScript()];
+        [ucc addUserScript:CKAutofillUserScript()];
+        configuration.userContentController = ucc;
+
+        WKWebView *popWV = [[WKWebView alloc] initWithFrame:popWin.contentView.bounds configuration:configuration];
+        popWV.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        popWV.UIDelegate = self;
+        popWV.navigationDelegate = self;
+        popWV.customUserAgent = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+        [popWin.contentView addSubview:popWV];
+        [self.popupWindows addObject:popWin];
+        __weak CKBezelController *wself = self;
+        __weak NSWindow *wPop = popWin;
+        [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillCloseNotification object:popWin queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification * _Nonnull note) {
+            if (wPop) [wself.popupWindows removeObject:wPop];
+        }];
+        [popWin makeKeyAndOrderFront:nil];
+        return popWV;
+    }
+    if (!action.targetFrame && u) {
         if (self.selfWebApp) {
             [webView loadRequest:action.request];
         } else {
-            [self createTabWithURL:action.request.URL.absoluteString select:YES];
+            [self createTabWithURL:u.absoluteString select:YES];
             [self emitPartialState:@{@"tabs": [self tabsSnapshot], @"activeTabId": self.activeTabId ?: @""}];
         }
     }
     return nil;
+}
+
+- (void)webViewDidClose:(WKWebView *)webView {
+    NSWindow *w = webView.window;
+    if (w && [self.popupWindows containsObject:w]) {
+        [self.popupWindows removeObject:w];
+        [w close];
+    }
 }
 
 - (void)webView:(WKWebView *)webView navigationAction:(WKNavigationAction *)navigationAction didBecomeDownload:(WKDownload *)download {
@@ -1022,7 +1247,8 @@ static CKBezelController * _Nullable gCtrl = nil;
         @"history": [self historySnapshot],
         @"downloads": [self.downloads copy],
         @"webapps": CKWebAppList(),
-        @"update": [self.updateState copy]
+        @"update": [self.updateState copy],
+        @"passwords": @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount())}
     } mutableCopy];
     if (self.selfWebApp) m[@"webapp"] = self.selfWebApp;
     return m;
@@ -1173,16 +1399,26 @@ static CKBezelController * _Nullable gCtrl = nil;
             }
             if (!initialUrl.length) initialUrl = @"https://www.google.com/";
 
-            // Import Chrome Bridge cookies (overwrite stale) & compile Ad/Tracker Shield before loading initial page!
+            // Instant startup: WKWebsiteDataStore.defaultDataStore already persists cookies; skip redundant 1,787-cookie re-import when jar unchanged!
             __weak CKBezelController *wself = self;
-            [self importCookiesOverwriting:YES done:^{
-                [wself rebuildShieldRules:^{
-                    if (wself.tabs.count == 0) {
-                        [wself createTabWithURL:initialUrl select:YES];
-                        [wself emitPartialState:@{@"tabs": [wself tabsSnapshot], @"activeTabId": wself.activeTabId ?: @""}];
-                    }
-                    [wself startBridgeWatcher];
-                }];
+            BOOL jarNeedsImport = (self.lastJarMtime > self.lastImportedJarMtime + 0.1);
+            void (^openInitial)(void) = ^{
+                if (wself.tabs.count == 0) {
+                    [wself createTabWithURL:initialUrl select:YES];
+                    [wself emitPartialState:@{@"tabs": [wself tabsSnapshot], @"activeTabId": wself.activeTabId ?: @""}];
+                }
+                [wself startBridgeWatcher];
+            };
+            [self rebuildShieldRules:^{
+                if (jarNeedsImport) {
+                    [wself importCookiesOverwriting:YES done:^{
+                        wself.lastImportedJarMtime = wself.lastJarMtime;
+                        [wself saveSettings];
+                        openInitial();
+                    }];
+                } else {
+                    openInitial();
+                }
             }];
         }
         return CKDupJSON([self fullSnapshot]);
@@ -1337,24 +1573,44 @@ static CKBezelController * _Nullable gCtrl = nil;
             self.bridgeState[@"syncing"] = @YES;
             [self emitPartialState:@{@"bridge": [self.bridgeState copy]}];
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                NSTask *t = [NSTask new];
-                t.executableURL = [NSURL fileURLWithPath:CKFindClackiumCLI()];
-                t.arguments = @[@"bridge", @"sync"];
-                NSPipe *outP = [NSPipe pipe], *errP = [NSPipe pipe];
-                t.standardOutput = outP; t.standardError = errP;
-                [t launchAndReturnError:nil];
-                NSData *ed = [errP.fileHandleForReading readDataToEndOfFile];
-                [t waitUntilExit];
-                int rc = t.terminationStatus;
-                NSString *errStr = ed.length ? [[NSString alloc] initWithData:ed encoding:NSUTF8StringEncoding] : @"";
+                int rc = -1;
+                NSString *errStr = @"";
+                if ([self.bridgeState[@"connected"] boolValue]) {
+                    NSTask *t = [NSTask new];
+                    t.executableURL = [NSURL fileURLWithPath:CKFindClackiumCLI()];
+                    t.arguments = @[@"bridge", @"sync", @"--via", @"extension"];
+                    NSPipe *outP = [NSPipe pipe], *errP = [NSPipe pipe];
+                    t.standardOutput = outP; t.standardError = errP;
+                    if ([t launchAndReturnError:nil]) {
+                        NSData *ed = [errP.fileHandleForReading readDataToEndOfFile];
+                        [t waitUntilExit];
+                        rc = t.terminationStatus;
+                        errStr = ed.length ? [[NSString alloc] initWithData:ed encoding:NSUTF8StringEncoding] : @"";
+                    }
+                }
+                NSString *toastMsg = @"Synced Chrome logins";
+                if (rc != 0) {
+                    NSDictionary *offRes = CKImportChromeCookiesOffline(CKJarPath());
+                    if ([offRes[@"ok"] boolValue]) {
+                        rc = 0;
+                        errStr = @"";
+                        toastMsg = [NSString stringWithFormat:@"Imported %@ Chrome logins locally (Chrome not needed)", offRes[@"pulled"] ?: @0];
+                    } else if (!errStr.length) {
+                        errStr = offRes[@"error"] ?: @"Could not import Chrome logins";
+                    }
+                }
                 dispatch_async(dispatch_get_main_queue(), ^{
                     self.bridgeState[@"syncing"] = @NO;
                     self.bridgeState[@"lastError"] = (rc == 0) ? @"" : [errStr stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
                     [self importCookiesOverwriting:YES done:^{
+                        NSDictionary *a = [NSFileManager.defaultManager attributesOfItemAtPath:CKJarPath() error:nil];
+                        self.lastJarMtime = [a.fileModificationDate timeIntervalSince1970];
+                        self.lastImportedJarMtime = self.lastJarMtime;
+                        [self saveSettings];
                         [self pollBridgeStatusAsync:^{
                             if (rc == 0) {
                                 [[self activeTab].webView reload];
-                                [self emitToast:@"Synced Chrome logins" kind:@"success"];
+                                [self emitToast:toastMsg kind:@"success"];
                             }
                             NSString *json = CKToJSONString(@{@"ok": @(rc == 0), @"bridge": [self.bridgeState copy]});
                             bezel_ipc_resolve(ticket, json.UTF8String);
@@ -1521,6 +1777,8 @@ static CKBezelController * _Nullable gCtrl = nil;
         }
         if ([op isEqualToString:@"setCompact"]) {
             self.compactMode = [p[@"compact"] boolValue];
+            if (!self.compactMode) self.cornerOpen = NO;
+            [self syncTrafficLightVisibility];
             [self saveSettings];
             return CKDupJSON(@{@"ok": @YES, @"compact": @(self.compactMode)});
         }
@@ -1567,6 +1825,53 @@ static CKBezelController * _Nullable gCtrl = nil;
         }
     }
 
+    if ([cmd isEqualToString:@"native.passwords"]) {
+        NSString *op = p[@"op"] ?: @"status";
+        if ([op isEqualToString:@"importChrome"]) {
+            uint64_t ticket = bezel_ipc_defer();
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSDictionary *res = CKImportChromeLoginsOffline();
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    NSDictionary *pw = @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount())};
+                    [self emitPartialState:@{@"passwords": pw}];
+                    if ([res[@"ok"] boolValue]) {
+                        [self emitToast:[NSString stringWithFormat:@"Imported %@ Chrome passwords (zero-PIN autofill ready)", res[@"imported"] ?: @0] kind:@"success"];
+                    }
+                    NSMutableDictionary *out = [res mutableCopy];
+                    out[@"passwords"] = pw;
+                    bezel_ipc_resolve(ticket, CKToJSONString(out).UTF8String);
+                });
+            });
+            return NULL;
+        }
+        if ([op isEqualToString:@"importAppleCSV"]) {
+            uint64_t ticket = bezel_ipc_defer();
+            NSOpenPanel *panel = [NSOpenPanel openPanel];
+            panel.title = @"Import Apple Passwords CSV";
+            panel.message = @"Export from Apple Passwords (File → Export All Passwords…) and select the CSV file.";
+            panel.canChooseFiles = YES;
+            panel.canChooseDirectories = NO;
+            panel.allowsMultipleSelection = NO;
+            [panel beginWithCompletionHandler:^(NSModalResponse r) {
+                if (r != NSModalResponseOK || !panel.URL.path.length) {
+                    bezel_ipc_resolve(ticket, CKToJSONString(@{@"ok": @YES, @"cancelled": @YES}).UTF8String);
+                    return;
+                }
+                NSDictionary *res = CKImportApplePasswordsCSV(panel.URL.path);
+                NSDictionary *pw = @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount())};
+                [self emitPartialState:@{@"passwords": pw}];
+                if ([res[@"ok"] boolValue]) {
+                    [self emitToast:[NSString stringWithFormat:@"Imported %@ Apple Passwords (zero-PIN autofill ready)", res[@"imported"] ?: @0] kind:@"success"];
+                }
+                NSMutableDictionary *out = [res mutableCopy];
+                out[@"passwords"] = pw;
+                bezel_ipc_resolve(ticket, CKToJSONString(out).UTF8String);
+            }];
+            return NULL;
+        }
+        return CKDupJSON(@{@"ok": @YES, @"passwords": @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount())}});
+    }
+
     if ([cmd isEqualToString:@"native.capture"]) {
         NSString *path = p[@"path"];
         if (![path isKindOfClass:NSString.class] || !path.length) return bezel_ipc_error("missing capture path");
@@ -1606,6 +1911,7 @@ int bezel_app_start(void) {
     bezel_menu_add("File", "focus-url", "Open Location...", "Cmd+L");
     bezel_menu_add("File", "close-tab", "Close Tab", "Cmd+W");
     bezel_menu_add("File", "install-webapp", "Install Site as Web App...", "Cmd+Shift+A");
+    bezel_menu_add("Bookmarks", "bookmark", "Bookmark This Page", "Cmd+D");
     bezel_menu_add("Edit", "find", "Find in Page...", "Cmd+F");
     bezel_menu_add("View", "reload", "Reload Page", "Cmd+R");
     bezel_menu_add("View", "back", "Back", "Cmd+[");
@@ -1617,22 +1923,31 @@ int bezel_app_start(void) {
     bezel_menu_add("View", "devtools", "Web Inspector", "Cmd+Alt+I");
     bezel_menu_add("File", "sync-bridge", "Sync Chrome Logins", "Cmd+Shift+B");
 
-    // In Standalone Web App mode, keep overlay titleBar + vibrancy + transparency so page renders 100% seamless full-bleed
+    NSMutableDictionary *opts = [@{
+        @"titleBar": @"overlay",
+        @"vibrancy": @"sidebar",
+        @"vibrancyState": @"active",
+        @"transparent": @YES
+    } mutableCopy];
     if (gCtrl.selfWebApp) {
         NSString *name = gCtrl.selfWebApp[@"name"];
-        if ([name isKindOfClass:NSString.class] && name.length) {
-            NSDictionary *opts = @{
-                @"title": name,
-                @"width": @1280,
-                @"height": @840,
-                @"titleBar": @"overlay",
-                @"vibrancy": @"sidebar",
-                @"vibrancyState": @"active",
-                @"transparent": @YES
-            };
-            bezel_set_window_options(CKToJSONString(opts).UTF8String);
+        if ([name isKindOfClass:NSString.class] && name.length) opts[@"title"] = name;
+        opts[@"width"] = @1280;
+        opts[@"height"] = @840;
+    } else {
+        opts[@"title"] = @"Clackium";
+        opts[@"width"] = @1440;
+        opts[@"height"] = @920;
+    }
+    if (gCtrl.savedWindowFrame) {
+        double sw = [gCtrl.savedWindowFrame[@"w"] doubleValue];
+        double sh = [gCtrl.savedWindowFrame[@"h"] doubleValue];
+        if (sw >= 480 && sh >= 360) {
+            opts[@"width"] = @((int)sw);
+            opts[@"height"] = @((int)sh);
         }
     }
+    bezel_set_window_options(CKToJSONString(opts).UTF8String);
     return 0;
 }
 
@@ -1649,6 +1964,11 @@ void bezel_app_shutdown(void) {
             [NSEvent removeMonitor:gCtrl.mouseMonitor];
             gCtrl.mouseMonitor = nil;
         }
+        if (gCtrl.dragMonitor) {
+            [NSEvent removeMonitor:gCtrl.dragMonitor];
+            gCtrl.dragMonitor = nil;
+        }
+        [gCtrl recordWindowFrame];
         [gCtrl saveSettings];
         [gCtrl saveBookmarks];
         [gCtrl saveHistory];

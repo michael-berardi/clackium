@@ -21,7 +21,7 @@ mod webapp;
 
 use serde_json::{json, Value};
 
-const VERSION: &str = "0.2.1";
+const VERSION: &str = "0.2.2";
 
 fn print_help() {
     println!("Clackium {} — fast native browser in Clack (desktop + headless QA/agent engine)", VERSION);
@@ -677,7 +677,7 @@ fn cmd_bridge(args: &[String]) -> i32 {
         "pull" => {
             let via = get_flag_val(rest, "--via", "").unwrap_or_else(|| "auto".to_string());
             let cdp_url = get_flag_val(rest, "--cdp-url", "").or_else(|| get_flag_val(rest, "--cdp", "")).unwrap_or_default();
-            let profile = get_flag_val(rest, "--profile", "").unwrap_or_else(|| "Default".to_string());
+            let profile = get_flag_val(rest, "--profile", "").unwrap_or_default();
             let domain = get_flag_val(rest, "--domain", "-d").unwrap_or_default();
             let exclude = get_flag_val(rest, "--exclude", "").unwrap_or_default();
             let mut jar = cookies::CookieJar::load(&jpath);
@@ -716,7 +716,7 @@ fn cmd_bridge(args: &[String]) -> i32 {
         "sync" => {
             let via = get_flag_val(rest, "--via", "").unwrap_or_else(|| "auto".to_string());
             let cdp_url = get_flag_val(rest, "--cdp-url", "").or_else(|| get_flag_val(rest, "--cdp", "")).unwrap_or_default();
-            let profile = get_flag_val(rest, "--profile", "").unwrap_or_else(|| "Default".to_string());
+            let profile = get_flag_val(rest, "--profile", "").unwrap_or_default();
             let domain = get_flag_val(rest, "--domain", "-d").unwrap_or_default();
             let exclude = get_flag_val(rest, "--exclude", "").unwrap_or_default();
             let mut jar = cookies::CookieJar::load(&jpath);

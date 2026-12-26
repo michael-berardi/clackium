@@ -10,7 +10,8 @@
     darkMode: { mode: 'auto', systemDark: true, effectiveOn: false, disabledHosts: [] },
     bridge: { connected: false, hostInstalled: false, cookieCount: 0, syncing: false, lastError: '' },
     tabs: [], activeTabId: '', bookmarks: [], history: [], downloads: [], webapps: [],
-    update: { available: false, latest: '', notes: '', autoUpdate: false, checking: false, installing: false, status: '' }
+    update: { available: false, latest: '', notes: '', autoUpdate: false, checking: false, installing: false, status: '' },
+    passwords: { count: 0, passkeys: 0 }
   };
   const ui = {
     spot: false, spotIntent: 'go', spotItems: [], spotSel: 0,
@@ -74,7 +75,7 @@
     return res;
   }
   const KEYS = ['version', 'mode', 'webapp', 'appearance', 'compact', 'tabs', 'activeTabId', 'bookmarks', 'history', 'downloads', 'webapps'];
-  const MERGED = ['shield', 'darkMode', 'bridge', 'update'];
+  const MERGED = ['shield', 'darkMode', 'bridge', 'update', 'passwords'];
   function apply(patch) {
     if (!patch) return;
     for (const k of KEYS) if (patch[k] !== undefined) state[k] = patch[k];
@@ -205,7 +206,7 @@
       });
     };
     const darkOn = state.darkMode.effectiveOn && !hostMatches(host, state.darkMode.disabledHosts);
-    setDot('d-bridge', state.bridge.connected);
+    setDot('d-bridge', state.bridge.connected || (state.bridge.cookieCount || 0) > 0);
     $('d-bridge').classList.toggle('spin', !!state.bridge.syncing);
     setDot('d-shield', shieldOn);
     $('d-shield').querySelector('.count').textContent = shieldOn && t && t.blockedCount ? (t.blockedCount > 99 ? '99+' : String(t.blockedCount)) : '';
@@ -446,27 +447,28 @@
   const POPOVERS = {
     bridge() {
       const b = state.bridge;
+      const owned = (b.cookieCount || 0) > 0;
+      const statusTxt = b.syncing ? 'Importing…' : (b.connected ? 'Live sync (Chrome open)' : (owned ? 'Owned locally (offline)' : 'Ready to import'));
       const out = [
-        line('Status', h('span', { class: 'status' + (b.connected ? ' ok' : '') }, b.syncing ? 'Syncing' : b.connected ? 'Connected' : 'Disconnected')),
-        line('Synced cookies', Number(b.cookieCount || 0).toLocaleString('en-US'))
+        line('Status', h('span', { class: 'status' + ((b.connected || owned) ? ' ok' : '') }, statusTxt)),
+        line('Owned logins / cookies', Number(b.cookieCount || 0).toLocaleString('en-US'))
       ];
       if (b.lastError) out.push(h('div', { class: 'err', role: 'alert' }, b.lastError));
-      if (!b.connected) {
+      if (!b.connected && !owned) {
         out.push(h('ol', null,
-          h('li', null, 'Open chrome://extensions and turn on Developer mode'),
-          h('li', null, 'Choose Load unpacked and select the extension folder'),
-          h('li', null, 'Return here and sync')),
+          h('li', null, 'Click Import from Chrome below (works with Chrome closed).'),
+          h('li', null, 'Or load chrome-bridge in chrome://extensions for live sync.')),
           h('div', { class: 'actions start' },
             button('secondary', 'Reveal Extension Folder', () => act('native.bridge', { op: 'revealExtension' })),
             button('secondary', 'Copy chrome://extensions', async () => { if (await call('native.bridge', { op: 'copyExtensionsUrl' })) toast('Copied', 'success'); })));
         if (!b.hostInstalled) out.push(button('secondary', 'Install Native Host', () => act('native.bridge', { op: 'installHost' })));
       }
-      out.push(button('primary', 'Sync Now', async () => {
+      out.push(button('primary', b.syncing ? 'Importing…' : (b.connected ? 'Sync Now' : 'Import from Chrome'), async () => {
         state.bridge.syncing = true; render();
         await act('native.bridge', { op: 'sync' });
         state.bridge.syncing = false; render();
       }, b.syncing || mirror));
-      return ['Chrome Bridge', out];
+      return ['Chrome Logins', out];
     },
     shield() {
       const s = state.shield, host = pageHost(), t = tab();
@@ -587,6 +589,11 @@
         toggle('Ad & Tracker Shield', state.shield.enabled, () => setShield({ op: 'toggleGlobal' })),
         line('Smart Dark Mode', h('div', { class: 'seg' }, [['auto', 'Auto'], ['on', 'On'], ['off', 'Off']].map(([mode, label]) =>
           h('button', { type: 'button', 'aria-pressed': String(d.mode === mode), 'data-key': 'g' + mode, on: { click: () => setDark({ op: 'setMode', mode }) } }, label)))),
+        line('Touch ID Passkeys', ((state.passwords && state.passwords.passkeys) || 0) + ' saved (WebAuthn active)'),
+        line('Saved Passwords (Zero-PIN)', ((state.passwords && state.passwords.count) || 0) + ' logins'),
+        h('div', { class: 'actions start' },
+          button('secondary', 'Import Chrome Passwords', () => act('native.passwords', { op: 'importChrome' })),
+          button('secondary', 'Import Apple Passwords CSV…', () => act('native.passwords', { op: 'importAppleCSV' }))),
         line('Version', state.version || '—')
       ];
     },
@@ -811,6 +818,7 @@
     back: () => ACTIONS.back(),
     forward: () => ACTIONS.forward(),
     'toggle-sidebar': toggleSidebar,
+    bookmark: () => ACTIONS.bookmark(),
     'toggle-dark': () => ACTIONS.darktoggle(),
     'toggle-shield': () => setShield({ op: 'toggleGlobal' }),
     'install-webapp': openInstall,
@@ -854,7 +862,7 @@
       { id: 't3', title: 'Google', url: 'https://www.google.com/', host: 'www.google.com', loading: false, progress: 1, canGoBack: false, canGoForward: false, favicon: '', blockedCount: 3, installableApp: null }
     ];
     return {
-      version: '0.2.1', mode: 'browser', appearance: 'dark', compact: false, tabs, activeTabId: 't1',
+      version: '0.2.2', mode: 'browser', appearance: 'dark', compact: false, tabs, activeTabId: 't1',
       webapp: null,
       shield: { enabled: true, ruleCount: 148, disabledHosts: [] },
       darkMode: { mode: 'auto', systemDark: true, effectiveOn: true, disabledHosts: [] },
@@ -909,6 +917,7 @@
       if (!e) return;
       if (e.kind === 'peek') setPeek(!!e.open);
       else if (e.kind === 'appbar') setAppBar(!!e.open);
+      else if (e.kind === 'corner') document.body.classList.toggle('corner-open', !!e.open);
     });
     try {
       apply(await bz.invoke('native.init', {}));

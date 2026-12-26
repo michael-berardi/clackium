@@ -1,6 +1,6 @@
 [app]
 name = "Clackium"
-version = "0.2.1"
+version = "0.2.2"
 web = "web"
 
 [window]
@@ -34,7 +34,8 @@ capabilities = [
     "native:qa",
     "native:data",
     "native:update",
-    "native:capture"
+    "native:capture",
+    "native:passwords"
 ]
 csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; font-src 'self' data:; object-src 'none'"
 
@@ -43,9 +44,11 @@ c_sources = [
     "native/clackium_shield.m",
     "native/clackium_darkmode.m",
     "native/clackium_webapps.m",
+    "native/clackium_passkeys.m",
     "native/clackium_bezel.m"
 ]
-macos_frameworks = ["Cocoa", "WebKit", "JavaScriptCore", "QuartzCore", "Security", "CoreFoundation"]
+macos_frameworks = ["Cocoa", "WebKit", "JavaScriptCore", "QuartzCore", "Security", "CoreFoundation", "AuthenticationServices", "LocalAuthentication"]
+link_libs = ["sqlite3"]
 
 [updates]
 repo = "michael-berardi/clackium"
