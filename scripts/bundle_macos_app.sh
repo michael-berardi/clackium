@@ -156,7 +156,13 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
-codesign --force --deep --sign - "$app"
+SIGN_ID="${CODESIGN_IDENTITY:--}"
+if [ "$SIGN_ID" = "-" ]; then
+    codesign --force --deep --sign - "$STAGE/$APP_NAME"
+else
+    codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$STAGE/$APP_NAME"
+    codesign --verify --strict --verbose=2 "$STAGE/$APP_NAME"
+fi
 codesign --verify --deep --strict "$app"
 
 # The same binary must answer as a CLI from inside the bundle.

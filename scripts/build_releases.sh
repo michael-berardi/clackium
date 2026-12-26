@@ -36,6 +36,16 @@ clack build --release .
 echo "==> Packaging clackium-headless archive (sanitized ownership)"
 STAGE_HL="$DIST/stage-headless"
 mkdir -p "$STAGE_HL"
+if [ -n "${CODESIGN_IDENTITY:-}" ] && [ "${CODESIGN_IDENTITY}" != "-" ] && [ "$OS" = "macos" ]; then
+    codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$DIST/clackium-headless"
+    codesign --verify --strict --verbose=2 "$DIST/clackium-headless"
+    if [ -n "${NOTARY_PROFILE:-}" ]; then
+        echo "==> Notarizing clackium-headless"
+        ditto -c -k "$DIST/clackium-headless" "$DIST/clackium-headless-notary.zip"
+        xcrun notarytool submit "$DIST/clackium-headless-notary.zip" --keychain-profile "$NOTARY_PROFILE" --wait
+        rm -f "$DIST/clackium-headless-notary.zip"
+    fi
+fi
 cp "$DIST/clackium-headless" "$STAGE_HL/clackium-headless"
 cp "$DIST/clackium-headless" "$STAGE_HL/clackium"
 cp LICENSE PRIVACY.md README.md "$STAGE_HL/"
@@ -57,6 +67,17 @@ if [ "$OS" = "macos" ] && [ -x "$ROOT/scripts/bundle_macos_app.sh" ]; then
     mkdir -p "$STAGE_APP"
     cp -R "$DIST/Clackium.app" "$STAGE_APP/Clackium.app"
     cp LICENSE PRIVACY.md README.md "$STAGE_APP/"
+    if [ -n "${CODESIGN_IDENTITY:-}" ] && [ "${CODESIGN_IDENTITY}" != "-" ] && [ -n "${NOTARY_PROFILE:-}" ]; then
+        echo "==> Notarizing and stapling Clackium.app"
+        ditto -c -k --keepParent "$DIST/Clackium.app" "$DIST/Clackium-notary.zip"
+        xcrun notarytool submit "$DIST/Clackium-notary.zip" --keychain-profile "$NOTARY_PROFILE" --wait
+        rm -f "$DIST/Clackium-notary.zip"
+        xcrun stapler staple "$DIST/Clackium.app"
+        xcrun stapler validate "$DIST/Clackium.app"
+        spctl -a -t exec -vv "$DIST/Clackium.app"
+        rm -rf "$STAGE_APP/Clackium.app"
+        cp -R "$DIST/Clackium.app" "$STAGE_APP/Clackium.app"
+    fi
     (cd "$STAGE_APP" && COPYFILE_DISABLE=1 ditto -c -k --sequesterRsrc . "$DIST/Clackium-${VERSION}-macos-${ARCH}.zip")
     rm -rf "$STAGE_APP"
 fi

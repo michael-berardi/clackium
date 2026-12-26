@@ -26,4 +26,4 @@ After an interactive command finishes in a terminal, Clackium may print a short 
 - Homebrew installs update via `brew upgrade clackium`.
 - The release repository comes from the `repository` field in `clack.toml`. A build without it never checks.
 
-- Prebuilt macOS Apple silicon bundles in v0.1.0 are ad-hoc signed (not notarized by Apple) and verified by `SHA256SUMS` before swapping. On Linux and Intel Macs, build from source with `clack build --release .`.
+- Prebuilt macOS Apple silicon releases are Developer ID signed, Apple notarized, and verified by `SHA256SUMS` before swapping; the in-app updater also checks Developer ID team continuity. On Linux and Intel Macs, build from source with `clack build --release .`.

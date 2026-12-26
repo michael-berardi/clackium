@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.1.1";
 
 const AGENT: &str = "clackium-update-check";
 const DAY: u64 = 86400;
@@ -527,10 +527,10 @@ fn scratch() -> String {
 fn version_comparison() {
     assert!(is_newer("0.2.0", "0.1.9"));
     assert!(is_newer("v1.0.0", "0.9.9"));
-    assert!(!is_newer("0.1.0", "0.1.0"));
-    assert!(!is_newer("0.0.9", "0.1.0"));
-    assert!(!is_newer("1.0.0-rc.1", "0.1.0"));
-    assert!(!is_newer("garbage", "0.1.0"));
+    assert!(!is_newer("0.1.1", "0.1.1"));
+    assert!(!is_newer("0.0.9", "0.1.1"));
+    assert!(!is_newer("1.0.0-rc.1", "0.1.1"));
+    assert!(!is_newer("garbage", "0.1.1"));
 }
 
 #[test]
@@ -552,13 +552,13 @@ fn manifest_and_release_parsing() {
 fn notice_rules_and_silence() {
     let mut s = UpdateState::default();
     s.latest = "9.0.0".to_string();
-    assert!(notice_for(&s, "0.1.0", 100).is_some());
+    assert!(notice_for(&s, "0.1.1", 100).is_some());
     s.noticed_version = "9.0.0".to_string();
     s.noticed_at = 100;
-    assert!(notice_for(&s, "0.1.0", 101).is_none());
-    assert!(notice_for(&s, "0.1.0", 100 + DAY).is_some());
+    assert!(notice_for(&s, "0.1.1", 101).is_none());
+    assert!(notice_for(&s, "0.1.1", 100 + DAY).is_some());
     s.skipped = "9.0.0".to_string();
-    assert!(notice_for(&s, "0.1.0", 100 + DAY).is_none());
+    assert!(notice_for(&s, "0.1.1", 100 + DAY).is_none());
     assert!(notices_allowed(true, "", "", false));
     assert!(!notices_allowed(false, "", "", false));
     assert!(!notices_allowed(true, "1", "", false));
