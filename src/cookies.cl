@@ -761,13 +761,13 @@ fn same_content(a: &Cookie, b: &Cookie) -> bool {
 
 /// Cookies of `after` that are new or differ from `before`.
 pub fn changed_cookies(before: &[Cookie], after: &[Cookie]) -> Vec<Cookie> {
-    let mut old: std::collections::HashMap<String, Cookie> = std::collections::HashMap::new();
+    let mut old: std::collections::HashMap<(&str, &str, &str), &Cookie> = std::collections::HashMap::new();
     for c in before {
-        old.insert(format!("{}\n{}\n{}", c.name, c.domain, c.path), c.clone());
+        old.insert((c.name.as_str(), c.domain.as_str(), c.path.as_str()), c);
     }
     let mut out: Vec<Cookie> = Vec::new();
     for c in after {
-        let same = match old.get(&format!("{}\n{}\n{}", c.name, c.domain, c.path)) {
+        let same = match old.get(&(c.name.as_str(), c.domain.as_str(), c.path.as_str())) {
             Some(b) => same_content(b, c),
             None => false,
         };

@@ -259,9 +259,14 @@ WKUserScript *CKWebAppDetectorUserScript(void) {
         @"  if (origPush) history.pushState = function() { const r = origPush.apply(this, arguments); setTimeout(detect, 350); return r; };\n"
         @"  window.addEventListener('popstate', () => setTimeout(detect, 350));\n"
         @"})();\n";
-    return [[WKUserScript alloc] initWithSource:src
-                                  injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
-                               forMainFrameOnly:YES];
+    static WKUserScript *cached = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cached = [[WKUserScript alloc] initWithSource:src
+                                        injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+                                     forMainFrameOnly:YES];
+    });
+    return cached;
 }
 
 // Parse hex color like #rrggbb or #rgb
@@ -772,6 +777,19 @@ BOOL CKWebAppOpen(NSString *idOrName) {
                 t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
                 t.arguments = @[@"-a", ap];
                 [t launchAndReturnError:nil];
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+BOOL CKWebAppReveal(NSString *idOrName) {
+    for (NSDictionary *w in CKWebAppList()) {
+        if ([w[@"id"] isEqualToString:idOrName] || [w[@"name"] caseInsensitiveCompare:idOrName] == NSOrderedSame) {
+            NSString *ap = w[@"appPath"];
+            if (ap.length && [NSFileManager.defaultManager fileExistsAtPath:ap]) {
+                [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:ap]]];
                 return YES;
             }
         }

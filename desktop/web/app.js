@@ -9,14 +9,14 @@
     shield: { enabled: false, ruleCount: 0, disabledHosts: [] },
     darkMode: { mode: 'auto', systemDark: true, effectiveOn: false, disabledHosts: [] },
     bridge: { connected: false, hostInstalled: false, cookieCount: 0, syncing: false, lastError: '' },
-    tabs: [], activeTabId: '', bookmarks: [], history: [], downloads: [], webapps: [],
+    tabs: [], activeTabId: '', bookmarks: [], bookmarkFolders: [], favicons: {}, history: [], downloads: [], webapps: [],
     update: { available: false, latest: '', notes: '', autoUpdate: false, checking: false, installing: false, status: '' },
     passwords: { count: 0, passkeys: 0 }
   };
   const ui = {
     spot: false, spotIntent: 'go', spotItems: [], spotSel: 0,
     modal: null, popover: null, anchor: null, peek: false, appbar: false, find: false,
-    qa: false, qaBusy: '', qaResult: null, settingsTab: 'general', install: null, downloadsOpen: false, seenActiveDl: new Set(), dlPulse: false
+    qa: false, qaBusy: '', qaResult: null, settingsTab: 'general', install: null, editBm: null, bmFolder: '__all__', settingsBmFolder: '__all__', bmAddFolder: false, ctxOpen: false, downloadsOpen: false, seenActiveDl: new Set(), dlPulse: false
   };
 
   // ---------- helpers ----------
@@ -41,7 +41,32 @@
   }
   const hostOf = (url) => { try { return new URL(url).host; } catch { return ''; } };
   const isBlank = (url) => !url || url === 'about:blank';
-  const bare = (host) => (host || '').replace(/^www\./, '');
+  const bare = (host) => (host || '').replace(/^(www|m|mobile)\./i, '');
+  const normHost = (urlOrHost) => {
+    if (!urlOrHost) return '';
+    let h = String(urlOrHost).includes('://') ? hostOf(urlOrHost) : String(urlOrHost);
+    return bare(h.toLowerCase().trim());
+  };
+  const apexHost = (h) => {
+    const parts = (h || '').split('.');
+    if (parts.length < 3) return '';
+    const last2 = parts.slice(-2).join('.');
+    const cc = new Set(['co.uk', 'org.uk', 'ac.uk', 'com.au', 'com.br', 'co.jp', 'co.nz', 'com.mx']);
+    if (cc.has(last2)) return parts.length >= 4 ? parts.slice(-3).join('.') : '';
+    return last2;
+  };
+  let favRev = 0;
+  const favOf = (urlOrHost, explicit) => {
+    if (explicit) return explicit;
+    const nh = normHost(urlOrHost);
+    if (!nh) return '';
+    const m = state.favicons || {};
+    if (m[nh]) return m[nh];
+    const ap = apexHost(nh);
+    if (ap && m[ap]) return m[ap];
+    const t = state.tabs.find((x) => normHost(x.url || x.host) === nh && x.favicon);
+    return t ? t.favicon : '';
+  };
   const tab = () => state.tabs.find((t) => t.id === state.activeTabId) || state.tabs[0] || null;
   const pageUrl = () => (tab() && !isBlank(tab().url) ? tab().url : (state.webapp ? state.webapp.url : ''));
   const pageHost = () => (tab() && tab().host) || hostOf(pageUrl());
@@ -74,7 +99,7 @@
     if (res) apply(res);
     return res;
   }
-  const KEYS = ['version', 'mode', 'webapp', 'appearance', 'compact', 'fullscreen', 'privateMode', 'homepage', 'windowLights', 'tabs', 'activeTabId', 'bookmarks', 'history', 'downloads', 'webapps'];
+  const KEYS = ['version', 'mode', 'webapp', 'appearance', 'compact', 'fullscreen', 'privateMode', 'homepage', 'windowLights', 'tabs', 'activeTabId', 'bookmarks', 'bookmarkFolders', 'history', 'downloads', 'webapps'];
   const MERGED = ['shield', 'darkMode', 'bridge', 'update', 'passwords'];
   function apply(patch) {
     if (!patch) return;
@@ -92,7 +117,10 @@
         }
       }
     }
+    if (patch.favicons && typeof patch.favicons === 'object') { state.favicons = { ...state.favicons, ...patch.favicons }; favRev++; }
+    if (patch.faviconDelta && typeof patch.faviconDelta === 'object') { state.favicons = { ...state.favicons, ...patch.faviconDelta }; favRev++; }
     for (const k of MERGED) if (patch[k]) state[k] = { ...state[k], ...patch[k] };
+    if (patch.bookmarkFeedback && mirror) showBookmarkPill(!!patch.bookmarkFeedback.added, patch.bookmarkFeedback.title || '');
     if (patch.toast) toast(patch.toast.message || patch.toast, patch.toast.kind);
     render();
   }
@@ -149,11 +177,45 @@
     if (ui.spot || ui.modal || ui.popover) { show(s); s.classList.toggle('clear', !ui.spot && !ui.modal); }
     else hide(s);
   }
+  let bmPillTimer = 0;
+  function showBookmarkPill(added, title) {
+    const el = $('bm-pill');
+    if (!el) return;
+    clearTimeout(bmPillTimer);
+    el.classList.toggle('added', !!added);
+    const sub = title && title !== 'about:blank' ? String(title) : '';
+    el.replaceChildren(icon('star'), h('strong', null, added ? 'Added to Bookmarks' : 'Removed from Bookmarks'), sub ? h('span', null, sub) : null);
+    el.hidden = false;
+    if (!mirror) bmPillTimer = setTimeout(() => { el.hidden = true; }, 1900);
+  }
+  function closeCtxMenu() {
+    if (!ui.ctxOpen) return;
+    ui.ctxOpen = false;
+    const m = $('ctxmenu');
+    if (m) m.hidden = true;
+  }
+  function openCtxMenu(ev, items) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const m = $('ctxmenu');
+    if (!m || !items.length) return;
+    m.replaceChildren(...items.map((it) => it === 'sep'
+      ? h('div', { class: 'ctx-sep', role: 'separator' })
+      : h('button', { type: 'button', role: 'menuitem', class: it.danger ? 'danger' : '', on: { click: () => { closeCtxMenu(); it.run(); } } }, it.label)));
+    m.hidden = false;
+    ui.ctxOpen = true;
+    const mw = m.offsetWidth || 204, mh = m.offsetHeight || (items.length * 32);
+    const x = Math.max(8, Math.min(ev.clientX, innerWidth - mw - 8));
+    const y = Math.max(8, Math.min(ev.clientY, innerHeight - mh - 8));
+    m.style.left = x + 'px';
+    m.style.top = y + 'px';
+  }
   function closeOverlays(keepFind) {
+    closeCtxMenu();
     const wasOpen = ui.spot || ui.modal || ui.popover;
     if (ui.spot) { ui.spot = false; hide($('spot')); }
-    if (ui.modal) { ui.modal = null; ui.install = null; hide($('modal')); }
-    if (ui.popover) { ui.popover = null; hide($('popover')); }
+    if (ui.modal) { ui.modal = null; ui.install = null; ui.editBm = null; hide($('modal')); }
+    if (ui.popover) { ui.popover = null; ui.bmAddFolder = false; hide($('popover')); }
     if (ui.find && !keepFind) closeFind();
     if (wasOpen) { scrim(); syncOverlay(); render(); }
   }
@@ -184,7 +246,8 @@
       main.title = title;
       close.setAttribute('aria-label', 'Close ' + title);
       if (main.lastElementChild.textContent !== title) main.lastElementChild.textContent = title;
-      const favKey = JSON.stringify([isBlank(t.url) ? '__start__' : (t.host || title), t.favicon || '']);
+      const resolvedFav = isBlank(t.url) ? '' : favOf(t.url || t.host, t.favicon);
+      const favKey = isBlank(t.url) ? '__start__' : ((t.host || title) + '|' + (resolvedFav ? resolvedFav.length + ':' + favRev : ''));
       if (el.favKey !== favKey) {
         el.favKey = favKey;
         if (isBlank(t.url)) {
@@ -192,7 +255,7 @@
           mark.innerHTML = '<svg viewBox="0 0 64 64" style="width:18px;height:18px;border-radius:5px;display:block;stroke:none"><rect width="64" height="64" rx="16" fill="#0c0d10"/><path d="M46.5 46.5A20.5 20.5 0 1 1 46.5 17.5" fill="none" stroke="#ff3b30" stroke-width="8" stroke-linecap="round"/><circle cx="32" cy="32" r="4" fill="#ff5b4d"/><path d="M32 32l13.5-8.5" stroke="#ff756b" stroke-width="3.2" stroke-linecap="round"/></svg>';
           main.firstElementChild.replaceWith(mark);
         } else {
-          main.firstElementChild.replaceWith(mono(t.host || title, t.favicon));
+          main.firstElementChild.replaceWith(mono(t.host || title, resolvedFav));
         }
       }
       if (list.children[index] !== el) list.insertBefore(el, list.children[index] || null);
@@ -281,7 +344,11 @@
     const app = state.webapp || { name: (t && t.title) || 'Web App', host };
     $('ab-name').textContent = app.name;
     $('ab-host').textContent = bare(app.host || host);
-    $('ab-icon').replaceChildren(mono(app.name, app.iconDataUrl));
+    const abIconKey = (app.id || app.name || '') + '|' + (app.iconDataUrl ? app.iconDataUrl.length : 0);
+    if ($('ab-icon').iconKey !== abIconKey) {
+      $('ab-icon').iconKey = abIconKey;
+      $('ab-icon').replaceChildren(mono(app.name, app.iconDataUrl));
+    }
 
     renderCanvas();
     $('qa').hidden = !ui.qa;
@@ -394,7 +461,7 @@
     ck.textContent = now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
     dt.textContent = now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' });
   }
-  setInterval(updateStartClock, 30000);
+  setInterval(() => { const nt = $('newtab'); if (nt && !nt.hidden) updateStartClock(); }, 30000);
   function renderStartUpdate() {
 const el = $('nt-update');
 if (!el) return;
@@ -432,8 +499,59 @@ h('button', { type: 'button', class: 'nt-upd-cta', on: { click: () => setUpdate(
 h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-label': 'Remind later', on: { click: () => setUpdate({ op: 'later', version: u.latest }) } }, icon('x'))
 );
 }
-function tile(name, src, onClick) {
-    return h('button', { class: 'tile', on: { click: onClick } }, mono(name, src, 'mid'), h('span', null, name));
+  function tile(name, src, onClick, onCtx) {
+    const evs = { click: onClick };
+    if (onCtx) evs.contextmenu = onCtx;
+    return h('button', { type: 'button', class: 'tile', on: evs }, mono(name, src, 'mid'), h('span', null, name));
+  }
+  function folderTile(folderName, count, onClick, onCtx) {
+    const evs = { click: onClick };
+    if (onCtx) evs.contextmenu = onCtx;
+    return h('button', { type: 'button', class: 'tile folder-tile', on: evs },
+      h('span', { class: 'folder-badge', 'aria-hidden': 'true' }, icon('folder'), h('span', { class: 'folder-cnt' }, String(count))),
+      h('span', null, folderName));
+  }
+  async function copyText(str, label) {
+    if (!str) return;
+    try { if (bz && bz.clipboard && !mirror) await bz.clipboard.writeText(str); else if (navigator.clipboard) await navigator.clipboard.writeText(str); }
+    catch { /* ignore */ }
+    toast(label || 'Copied', 'success');
+  }
+  function openEditBookmark(m) {
+    closeOverlays();
+    ui.editBm = { oldUrl: m.url, url: m.url, title: m.title || bare(hostOf(m.url)), folder: m.folder || '' };
+    openModal('editBookmark');
+  }
+  function bookmarkContextItems(m) {
+    return [
+      { label: 'Open', run: () => go(m.url) },
+      { label: 'Open in New Tab', run: () => act('native.tab', { op: 'new', url: m.url }) },
+      { label: 'Open in Private Window', run: () => act('native.data', { op: 'newPrivateWindow', url: m.url }) },
+      { label: 'Copy Link', run: () => copyText(m.url, 'Link copied') },
+      'sep',
+      { label: 'Edit Bookmark…', run: () => openEditBookmark(m) },
+      { label: 'Remove from Bookmarks', danger: true, run: () => act('native.data', { op: 'toggleBookmark', url: m.url, title: m.title }) }
+    ];
+  }
+  function webappContextItems(a) {
+    return [
+      { label: 'Open Web App', run: () => act('native.webapp', { op: 'open', id: a.id }) },
+      { label: 'Open in New Tab', run: () => act('native.tab', { op: 'new', url: a.url }) },
+      { label: 'Copy App URL', run: () => copyText(a.url, 'App URL copied') },
+      { label: 'Reveal in Finder', run: () => act('native.webapp', { op: 'reveal', id: a.id }) },
+      'sep',
+      { label: 'Remove Web App', danger: true, run: () => act('native.webapp', { op: 'remove', id: a.id }) }
+    ];
+  }
+  function folderContextItems(name) {
+    const list = state.bookmarks.filter((b) => (b.folder || '') === name);
+    return [
+      { label: 'Open Folder', run: () => { ui.bmFolder = name; openPopover('bookmarks'); } },
+      ...(list.length ? [{ label: `Open All (${list.length}) in Tabs`, run: () => { for (const b of list) act('native.tab', { op: 'new', url: b.url }); } }] : []),
+      { label: 'Rename Folder…', run: () => { ui.settingsTab = 'bookmarks'; ui.settingsBmFolder = name; openModal('settings'); } },
+      'sep',
+      { label: 'Delete Folder', danger: true, run: () => act('native.data', { op: 'deleteBookmarkFolder', name }) }
+    ];
   }
   // Rebuild only when the serialized items change.
   function keyed(box, key, build) {
@@ -451,26 +569,32 @@ function tile(name, src, onClick) {
       renderStartUpdate();
       const pb = $('nt-private-banner'); if (pb) pb.hidden = !state.privateMode;
       const pbtn = $('nt-priv-btn'); if (pbtn) pbtn.hidden = !!state.privateMode;
-      const st = $('nt-status');
-      if (st) {
-        const parts = [];
-        if (state.privateMode) parts.push('Private Session');
-        if (state.shield.enabled) parts.push('Shield Active');
-        if (state.darkMode.effectiveOn && (state.darkMode.mode === 'on' || state.appearance === 'dark')) parts.push('Smart Dark Mode');
-        st.textContent = parts.join(' · ') || 'Clackium';
-      }
       $('nt-apps-wrap').hidden = !state.webapps.length;
-      keyed($('nt-apps'), state.webapps.map((a) => [a.id, a.name, a.iconDataUrl]), () => state.webapps.map((a) => tile(a.name, a.iconDataUrl, () => act('native.webapp', { op: 'open', id: a.id }))));
-      const marks = state.bookmarks.slice(0, 12);
-      $('nt-marks-wrap').hidden = !state.bookmarks.length;
-      keyed($('nt-marks'), marks.map((m) => [m.url, m.title, m.favicon || '']), () => marks.map((m) => tile(m.title || bare(hostOf(m.url)), m.favicon || '', () => go(m.url))));
+      keyed($('nt-apps'), state.webapps.map((a) => [a.id, a.name, a.iconDataUrl ? a.iconDataUrl.length : 0]), () =>
+        state.webapps.map((a) => tile(a.name, a.iconDataUrl, () => act('native.webapp', { op: 'open', id: a.id }), (e) => openCtxMenu(e, webappContextItems(a)))));
+      const folders = state.bookmarkFolders || [];
+      const unfiled = state.bookmarks.filter((m) => !m.folder);
+      const topMarks = unfiled.slice(0, Math.max(4, 12 - folders.length));
+      const hasFavSection = topMarks.length > 0 || folders.length > 0;
+      $('nt-marks-wrap').hidden = !hasFavSection;
+      const markKey = [
+        ...folders.map((f) => ['F', f, state.bookmarks.filter((b) => b.folder === f).length]),
+        ...topMarks.map((m) => ['B', m.url, m.title, favOf(m.url, m.favicon) ? favRev : 0])
+      ];
+      keyed($('nt-marks'), markKey, () => [
+        ...folders.map((f) => {
+          const cnt = state.bookmarks.filter((b) => b.folder === f).length;
+          return folderTile(f, cnt, () => { ui.bmFolder = f; openPopover('bookmarks'); }, (e) => openCtxMenu(e, folderContextItems(f)));
+        }),
+        ...topMarks.map((m) => tile(m.title || bare(hostOf(m.url)), favOf(m.url, m.favicon), () => go(m.url), (e) => openCtxMenu(e, bookmarkContextItems(m))))
+      ]);
     }
     const mock = $('mock');
     mock.hidden = !mirror || blank;
     if (!mock.hidden) {
       const name = t.title || bare(t.host);
       mock.replaceChildren(
-        h('div', { class: 'm-head' }, mono(t.host, t.favicon, 'mid'), h('strong', null, name), h('div', { class: 'm-bar' })),
+        h('div', { class: 'm-head' }, mono(t.host, favOf(t.url || t.host, t.favicon), 'mid'), h('strong', null, name), h('div', { class: 'm-bar' })),
         h('div', { class: 'm-grid' }, Array.from({ length: 12 }, (_, i) => {
           const art = h('i');
           art.style.background = `linear-gradient(135deg, hsl(${(i * 47 + 200) % 360} 45% 42%), hsl(${(i * 47 + 260) % 360} 50% 22%))`;
@@ -588,9 +712,9 @@ function tile(name, src, onClick) {
       items.push({ title: title || url, url, kind, run, src });
     };
     for (const a of state.webapps) add(a.name, a.url, 'Web App', () => { closeOverlays(); act('native.webapp', { op: 'open', id: a.id }); }, a.iconDataUrl);
-    for (const t of state.tabs) if (!isBlank(t.url)) add(t.title, t.url, 'Tab', () => { closeOverlays(); selectTab(t.id); }, t.favicon);
-    for (const m of state.bookmarks) add(m.title, m.url, 'Bookmark', () => navigateFromSpot(m.url), m.favicon || '');
-    for (const m of state.history) add(m.title, m.url, 'History', () => navigateFromSpot(m.url), m.favicon || '');
+    for (const t of state.tabs) if (!isBlank(t.url)) add(t.title, t.url, 'Tab', () => { closeOverlays(); selectTab(t.id); }, favOf(t.url || t.host, t.favicon));
+    for (const m of state.bookmarks) add(m.title, m.url, m.folder ? ('Bookmark · ' + m.folder) : 'Bookmark', () => navigateFromSpot(m.url), favOf(m.url, m.favicon));
+    for (const m of state.history) add(m.title, m.url, 'History', () => navigateFromSpot(m.url), favOf(m.url, m.favicon));
     items.splice(8);
     if (q) {
       const text = query.trim();
@@ -667,13 +791,46 @@ function tile(name, src, onClick) {
   const POPOVERS = {
     bookmarks() {
       const url = pageUrl();
-      const isMarked = !!url && state.bookmarks.some((b) => b.url === url);
-      const items = state.bookmarks.length
-        ? state.bookmarks.slice(0, 14).map((m) => row(m.title || bare(hostOf(m.url)), bare(hostOf(m.url)), () => go(m.url),
-            h('button', { class: 'btn mini', title: 'Remove', 'aria-label': 'Remove bookmark ' + (m.title || m.url), 'data-key': 'pbm' + m.url, on: { click: () => act('native.data', { op: 'toggleBookmark', url: m.url, title: m.title }) } }, icon('x')), m.favicon || ''))
-        : [h('div', { class: 'empty' }, 'No bookmarks yet')];
-      if (url && !isMarked) items.unshift(button('primary', 'Bookmark This Page', () => ACTIONS.bookmark()));
-      return ['Bookmarks', items];
+      const existing = url ? state.bookmarks.find((b) => b.url === url) : null;
+      const folders = state.bookmarkFolders || [];
+      if (ui.bmFolder !== '__all__' && ui.bmFolder !== '__unfiled__' && !folders.includes(ui.bmFolder)) ui.bmFolder = '__all__';
+      const chips = [
+        h('button', { type: 'button', class: 'bm-chip' + (ui.bmFolder === '__all__' ? ' active' : ''), on: { click: () => { ui.bmFolder = '__all__'; renderPopover(); } } }, 'All', h('span', { class: 'cnt' }, String(state.bookmarks.length))),
+        ...(folders.length ? [h('button', { type: 'button', class: 'bm-chip' + (ui.bmFolder === '__unfiled__' ? ' active' : ''), on: { click: () => { ui.bmFolder = '__unfiled__'; renderPopover(); } } }, 'Favorites')] : []),
+        ...folders.map((f) => h('button', { type: 'button', class: 'bm-chip' + (ui.bmFolder === f ? ' active' : ''), on: { click: () => { ui.bmFolder = f; renderPopover(); }, contextmenu: (e) => openCtxMenu(e, folderContextItems(f)) } }, icon('folder'), f)),
+        h('button', { type: 'button', class: 'bm-chip', title: 'New Folder', on: { click: () => { ui.bmAddFolder = !ui.bmAddFolder; renderPopover(); const inp = $('bm-new-folder'); if (inp) inp.focus(); } } }, '+ Folder')
+      ];
+      const out = [h('div', { class: 'bm-folders' }, chips)];
+      if (ui.bmAddFolder) {
+        out.push(h('form', { class: 'bm-add-row', on: { submit: async (e) => {
+          e.preventDefault();
+          const name = ($('bm-new-folder').value || '').trim();
+          if (!name) return;
+          ui.bmAddFolder = false;
+          if (mirror) { if (!state.bookmarkFolders.includes(name)) state.bookmarkFolders.push(name); ui.bmFolder = name; renderPopover(); return; }
+          const r = await act('native.data', { op: 'addBookmarkFolder', name });
+          if (r) { ui.bmFolder = name; renderPopover(); }
+        } } },
+          h('input', { id: 'bm-new-folder', type: 'text', placeholder: 'Folder name…', maxlength: '40' }),
+          h('button', { type: 'submit', class: 'secondary' }, 'Add')));
+      }
+      if (url && !existing) {
+        const targetFolder = (ui.bmFolder !== '__all__' && ui.bmFolder !== '__unfiled__') ? ui.bmFolder : '';
+        out.push(button('primary', targetFolder ? ('Bookmark to ' + targetFolder) : 'Bookmark This Page', () => act('native.data', { op: 'toggleBookmark', url, title: (tab() || {}).title || url, folder: targetFolder })));
+      }
+      const filtered = state.bookmarks.filter((m) => ui.bmFolder === '__all__' ? true : ui.bmFolder === '__unfiled__' ? !m.folder : (m.folder || '') === ui.bmFolder);
+      if (!filtered.length) {
+        out.push(h('div', { class: 'empty' }, ui.bmFolder === '__all__' ? 'No bookmarks yet' : 'No bookmarks in this folder'));
+      } else {
+        for (const m of filtered.slice(0, 18)) {
+          const r = row(m.title || bare(hostOf(m.url)), m.folder ? (m.folder + ' · ' + bare(hostOf(m.url))) : bare(hostOf(m.url)), () => go(m.url),
+            h('button', { class: 'btn mini', title: 'Remove', 'aria-label': 'Remove bookmark ' + (m.title || m.url), 'data-key': 'pbm' + m.url, on: { click: () => act('native.data', { op: 'toggleBookmark', url: m.url, title: m.title }) } }, icon('x')),
+            favOf(m.url, m.favicon));
+          r.addEventListener('contextmenu', (e) => openCtxMenu(e, bookmarkContextItems(m)));
+          out.push(r);
+        }
+      }
+      return ['Bookmarks', out];
     },
     shield() {
       const s = state.shield, host = pageHost(), t = tab();
@@ -733,7 +890,7 @@ function tile(name, src, onClick) {
     const t = tab() || {};
     const a = t.installableApp || {};
     ui.install = {
-      name: a.name || t.title || bare(t.host), url: a.url || url, iconUrl: a.iconUrl || t.favicon || '',
+      name: a.name || t.title || bare(t.host), url: a.url || url, iconUrl: a.iconUrl || favOf(url, t.favicon) || '',
       themeColor: a.themeColor || '', addToDock: true, openAfter: true, busy: false
     };
     openModal('install');
@@ -776,7 +933,7 @@ function tile(name, src, onClick) {
     if (mirror) {
       if (payload.op === 'setAuto') state.update.autoUpdate = payload.auto;
       if (payload.op === 'skip' || payload.op === 'later') { state.update.available = false; state.update.error = ''; }
-      if (payload.op === 'install') { state.update.installing = true; state.update.stage = 'downloading'; state.update.progress = 0.64; state.update.status = 'Downloading v' + (state.update.latest || '0.2.9') + ' · 64%'; }
+      if (payload.op === 'install') { state.update.installing = true; state.update.stage = 'downloading'; state.update.progress = 0.64; state.update.status = 'Downloading v' + (state.update.latest || '0.3.0') + ' · 64%'; }
       render(); return;
     }
     act('native.update', payload);
@@ -834,15 +991,55 @@ button('secondary', 'Copy chrome://extensions', async () => { if (await call('na
 return out;
 },
 bookmarks() {
-      if (!state.bookmarks.length) return [h('div', { class: 'empty' }, 'No bookmarks')];
-      return state.bookmarks.map((m) => row(m.title || m.url, m.url, () => go(m.url),
-        h('button', { class: 'btn', title: 'Remove', 'aria-label': 'Remove bookmark ' + (m.title || m.url), 'data-key': 'bm' + m.url, on: { click: () => act('native.data', { op: 'toggleBookmark', url: m.url, title: m.title }) } }, icon('x')), m.favicon || ''));
+      const folders = state.bookmarkFolders || [];
+      if (ui.settingsBmFolder !== '__all__' && ui.settingsBmFolder !== '__unfiled__' && !folders.includes(ui.settingsBmFolder)) ui.settingsBmFolder = '__all__';
+      const out = [
+        h('form', { class: 'bm-add-row', on: { submit: async (e) => {
+          e.preventDefault();
+          const inp = $('st-new-folder');
+          const name = (inp && inp.value || '').trim();
+          if (!name) return;
+          inp.value = '';
+          if (mirror) { if (!state.bookmarkFolders.includes(name)) state.bookmarkFolders.push(name); ui.settingsBmFolder = name; renderModal(); return; }
+          const r = await act('native.data', { op: 'addBookmarkFolder', name });
+          if (r) { ui.settingsBmFolder = name; renderModal(); }
+        } } },
+          h('input', { id: 'st-new-folder', type: 'text', placeholder: 'New bookmark folder…', maxlength: '40' }),
+          h('button', { type: 'submit', class: 'secondary' }, 'Create Folder')),
+        h('div', { class: 'bm-folders' },
+          h('button', { type: 'button', class: 'bm-chip' + (ui.settingsBmFolder === '__all__' ? ' active' : ''), on: { click: () => { ui.settingsBmFolder = '__all__'; renderModal(); } } }, 'All', h('span', { class: 'cnt' }, String(state.bookmarks.length))),
+          h('button', { type: 'button', class: 'bm-chip' + (ui.settingsBmFolder === '__unfiled__' ? ' active' : ''), on: { click: () => { ui.settingsBmFolder = '__unfiled__'; renderModal(); } } }, 'Favorites'),
+          ...folders.map((f) => h('button', { type: 'button', class: 'bm-chip' + (ui.settingsBmFolder === f ? ' active' : ''), on: { click: () => { ui.settingsBmFolder = f; renderModal(); } } }, icon('folder'), f, h('span', { class: 'cnt' }, String(state.bookmarks.filter((b) => b.folder === f).length)))))
+      ];
+      if (ui.settingsBmFolder !== '__all__' && ui.settingsBmFolder !== '__unfiled__') {
+        const curF = ui.settingsBmFolder;
+        out.push(h('div', { class: 'bm-folder-head' },
+          h('span', null, 'Folder: ' + curF),
+          h('div', { class: 'actions start' },
+            button('danger', 'Delete Folder', () => { ui.settingsBmFolder = '__all__'; act('native.data', { op: 'deleteBookmarkFolder', name: curF }); }))));
+      }
+      const list = state.bookmarks.filter((m) => ui.settingsBmFolder === '__all__' ? true : ui.settingsBmFolder === '__unfiled__' ? !m.folder : (m.folder || '') === ui.settingsBmFolder);
+      if (!list.length) {
+        out.push(h('div', { class: 'empty' }, 'No bookmarks'));
+      } else {
+        for (const m of list) {
+          const sel = h('select', { class: 'bm-select', 'aria-label': 'Folder for ' + (m.title || m.url), on: { change: (e) => act('native.data', { op: 'moveBookmark', url: m.url, folder: e.target.value }) } },
+            h('option', { value: '', selected: !m.folder }, 'Favorites'),
+            ...folders.map((f) => h('option', { value: f, selected: m.folder === f }, f)));
+          const r = row(m.title || m.url, m.url, () => go(m.url),
+            [sel, h('button', { class: 'btn', title: 'Remove', 'aria-label': 'Remove bookmark ' + (m.title || m.url), 'data-key': 'bm' + m.url, on: { click: () => act('native.data', { op: 'toggleBookmark', url: m.url, title: m.title }) } }, icon('x'))],
+            favOf(m.url, m.favicon));
+          r.addEventListener('contextmenu', (e) => openCtxMenu(e, bookmarkContextItems(m)));
+          out.push(r);
+        }
+      }
+      return out;
     },
     history() {
       if (!state.history.length) return [h('div', { class: 'empty' }, 'No history')];
       return [h('div', { class: 'actions' }, button('danger', 'Clear History', async () => { if (await act('native.data', { op: 'clearHistory' })) { state.history = []; render(); } })),
         ...state.history.slice(0, 100).map((m) => row(m.title || m.url, m.url, () => go(m.url),
-          m.ts ? h('span', { class: 'hostpill' }, new Date(m.ts < 1e12 ? m.ts * 1000 : m.ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })) : null, m.favicon || ''))];
+          m.ts ? h('span', { class: 'hostpill' }, new Date(m.ts < 1e12 ? m.ts * 1000 : m.ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })) : null, favOf(m.url, m.favicon)))];
     },
     downloads() {
       if (!state.downloads.length) return [h('div', { class: 'empty' }, 'No downloads')];
@@ -892,6 +1089,26 @@ bookmarks() {
         check('addToDock', 'Add to Dock'),
         check('openAfter', 'Open after install'),
         h('div', { class: 'actions' }, button('secondary', 'Cancel', () => closeOverlays()), h('button', { class: 'primary', type: 'submit' }, 'Install App'))));
+      return;
+    }
+    if (ui.modal === 'editBookmark' && ui.editBm) {
+      const d = ui.editBm;
+      const folders = state.bookmarkFolders || [];
+      box.setAttribute('aria-label', 'Edit Bookmark');
+      box.replaceChildren(header('Edit Bookmark'), h('form', {
+        class: 'body', on: { submit: async (e) => {
+          e.preventDefault();
+          const payload = { op: 'editBookmark', oldUrl: d.oldUrl, url: d.url.trim(), title: d.title.trim(), folder: d.folder.trim() };
+          closeOverlays();
+          if (!mirror) await act('native.data', payload);
+        } }
+      },
+        h('label', { class: 'field' }, 'Title', h('input', { type: 'text', value: d.title, maxlength: '120', required: true, 'data-key': 'eb-title', on: { input: (e) => { d.title = e.target.value; } } })),
+        h('label', { class: 'field' }, 'URL', h('input', { type: 'text', value: d.url, required: true, on: { input: (e) => { d.url = e.target.value; } } })),
+        h('label', { class: 'field' }, 'Folder', h('select', { class: 'bm-select', style: 'max-width:none;height:32px;font-size:12.5px', on: { change: (e) => { d.folder = e.target.value; } } },
+          h('option', { value: '', selected: !d.folder }, 'Favorites (Top Level)'),
+          ...folders.map((f) => h('option', { value: f, selected: d.folder === f }, f)))),
+        h('div', { class: 'actions' }, button('secondary', 'Cancel', () => closeOverlays()), h('button', { class: 'primary', type: 'submit' }, 'Save'))));
       return;
     }
     box.setAttribute('aria-label', 'Settings');
@@ -1021,6 +1238,7 @@ bookmarks() {
   });
   $('scrim').addEventListener('click', () => closeOverlays());
   document.addEventListener('mousedown', (e) => {
+    if (ui.ctxOpen && !$('ctxmenu').contains(e.target)) closeCtxMenu();
     if (ui.peek && !$('sidebar').contains(e.target) && !ui.spot && !ui.modal && !ui.popover) {
       clearTimeout(peekTimer); ui.peek = false; document.body.classList.remove('peek'); syncOverlay();
     }
@@ -1105,7 +1323,8 @@ bookmarks() {
   const SHORTCUTS = { t: 'new-tab', w: 'close-tab', k: 'focus-url', r: 'reload', '[': 'back', ']': 'forward', '\\': 'toggle-sidebar', f: 'find', ',': 'settings', '=': 'zoom-in', '+': 'zoom-in', '-': 'zoom-out', '0': 'zoom-reset', p: 'print' };
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      if (ui.spot || ui.modal || ui.popover || ui.find) { e.preventDefault(); closeOverlays(); }
+      if (ui.ctxOpen) { e.preventDefault(); closeCtxMenu(); }
+      else if (ui.spot || ui.modal || ui.popover || ui.find) { e.preventDefault(); closeOverlays(); }
       else if (ui.peek) setPeek(false);
       else if (ui.appbar) setAppBar(false);
       else if (document.activeElement === $('url')) $('url').blur();
@@ -1136,12 +1355,13 @@ bookmarks() {
       { id: 't3', title: 'Google', url: 'https://www.google.com/', host: 'www.google.com', loading: false, progress: 1, canGoBack: false, canGoForward: false, favicon: '', blockedCount: 3, installableApp: null }
     ];
     return {
-      version: '0.2.9', mode: 'browser', appearance: 'dark', compact: false, tabs, activeTabId: 't1',
+      version: '0.3.0', mode: 'browser', appearance: 'dark', compact: false, tabs, activeTabId: 't1',
       webapp: null,
       shield: { enabled: true, ruleCount: 148, disabledHosts: [] },
       darkMode: { mode: 'auto', systemDark: true, effectiveOn: true, disabledHosts: [] },
       bridge: { connected: true, hostInstalled: true, cookieCount: 1742, syncing: false, lastError: '' },
       bookmarks: [{ title: 'GitHub', url: 'https://github.com/' }, { title: 'MDN Web Docs', url: 'https://developer.mozilla.org/' }, { title: 'Wikipedia', url: 'https://www.wikipedia.org/' }],
+      bookmarkFolders: ['Work', 'Reading'],
       history: [{ title: 'Google', url: 'https://www.google.com/', ts: 1700000000 }, { title: 'WebKit', url: 'https://webkit.org/', ts: 1699990000 }],
       downloads: [{ id: 'd1', filename: 'report.pdf', state: 'done', path: 'report.pdf' }],
       webapps: [{ id: 'maps', name: 'OpenStreetMap', url: 'https://www.openstreetmap.org/', host: 'www.openstreetmap.org', iconDataUrl: '' }],
@@ -1174,8 +1394,18 @@ bookmarks() {
       }
     }
     if (p.cornerOpen !== undefined) document.body.classList.toggle('corner-open', !!p.cornerOpen);
+    if (p.bmPill) showBookmarkPill(p.bmPill.added !== false, p.bmPill.title || '');
     if (settingsTab) ui.settingsTab = settingsTab;
     apply(rest);
+    if (p.ctxPreview === 'favorite') {
+      const tileEl = document.querySelector('#nt-marks .tile:not(.folder-tile)');
+      const r = tileEl ? tileEl.getBoundingClientRect() : { left: 520, top: 500, width: 40, height: 40 };
+      if (tileEl) tileEl.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: Math.round(r.left + r.width * 0.5), clientY: Math.round(r.top + r.height * 0.6) }));
+    } else if (p.ctxPreview === 'webapp') {
+      const tileEl = document.querySelector('#nt-apps .tile');
+      const r = tileEl ? tileEl.getBoundingClientRect() : { left: 460, top: 380, width: 40, height: 40 };
+      if (tileEl) tileEl.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: Math.round(r.left + r.width * 0.5), clientY: Math.round(r.top + r.height * 0.6) }));
+    }
     if (peek) setPeek(true);
     if (barOpen) setAppBar(true);
     if (findOpen) openFind();

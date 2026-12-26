@@ -40,6 +40,9 @@ static double CKNum(NSDictionary *d, NSString *k, double dflt) {
 }
 static BOOL CKFlag(NSDictionary *d, NSString *k, BOOL dflt) { return CKNum(d, k, dflt) != 0; }
 
+/* Set while CKPump waits, so a completion can end the run-loop slice at once. */
+static int CKPumping;
+static void CKWake(void) { if (CKPumping > 0) CFRunLoopStop(CFRunLoopGetMain()); }
 static void CKSpin(NSTimeInterval s) {
     @autoreleasepool {
         [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:s]];
@@ -48,7 +51,9 @@ static void CKSpin(NSTimeInterval s) {
 static BOOL CKPump(NSDate *deadline, BOOL (^ready)(void)) {
     while (!ready()) {
         if (deadline.timeIntervalSinceNow <= 0) return NO;
+        CKPumping++;
         CKSpin(0.005);
+        CKPumping--;
     }
     return YES;
 }
@@ -77,6 +82,7 @@ static void CKSleep(double ms) {
     if (e && e.code == NSURLErrorCancelled) return;
     self.navError = e.localizedDescription;
     self.navDone = YES;
+    CKWake();
 }
 - (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n { [self finish:n error:nil]; }
 - (void)webView:(WKWebView *)w didFailNavigation:(WKNavigation *)n withError:(NSError *)e { [self finish:n error:e]; }
@@ -84,12 +90,14 @@ static void CKSleep(double ms) {
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)w {
     self.navError = @"web content process terminated";
     self.navDone = YES;
+    CKWake();
 }
 - (void)webView:(WKWebView *)w decidePolicyForNavigationResponse:(WKNavigationResponse *)r decisionHandler:(void (^)(WKNavigationResponsePolicy))decide {
     if (r.forMainFrame && [r.response isKindOfClass:[NSHTTPURLResponse class]]) self.status = ((NSHTTPURLResponse *)r.response).statusCode;
     if (r.forMainFrame && !r.canShowMIMEType) {
         self.navError = [NSString stringWithFormat:@"unsupported content type %@", r.response.MIMEType];
         self.navDone = YES;
+        CKWake();
         decide(WKNavigationResponsePolicyCancel);
         return;
     }
@@ -161,7 +169,7 @@ static CKSession *CKCreate(void) {
 
     NSRect frame = NSMakeRect(0, 0, s.width, s.height);
     s.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(-20000, -20000, s.width, s.height)
-                styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+                styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:YES];
     s.window.releasedWhenClosed = NO;
     s.web = [[WKWebView alloc] initWithFrame:frame configuration:cfg];
     s.web.navigationDelegate = s;
@@ -185,8 +193,8 @@ static void CKDestroy(CKSession *s) {
 
 #pragma mark - JavaScript
 
-/* Run an async function body; the body must resolve to a JSON string or null. */
-static id CKCall(CKSession *s, NSString *body, NSDictionary *args, WKContentWorld *world, NSDate *deadline, NSString **err) {
+/* Run an async function body and return what it resolved to, undecoded. */
+static id CKCallRaw(CKSession *s, NSString *body, NSDictionary *args, WKContentWorld *world, NSDate *deadline, NSString **err) {
     __block BOOL done = NO;
     __block id value = nil;
     __block NSString *failure = nil;
@@ -194,14 +202,29 @@ static id CKCall(CKSession *s, NSString *body, NSDictionary *args, WKContentWorl
         value = r;
         if (e) failure = e.userInfo[@"WKJavaScriptExceptionMessage"] ?: e.localizedDescription;
         done = YES;
+        CKWake();
     }];
     if (!CKPump(deadline, ^BOOL { return done; })) failure = @"timeout";
     if (err) *err = failure;
-    return failure ? nil : CKDecode(value);
+    return failure ? nil : value;
+}
+/* The body must resolve to a JSON string or null. */
+static id CKCall(CKSession *s, NSString *body, NSDictionary *args, WKContentWorld *world, NSDate *deadline, NSString **err) {
+    return CKDecode(CKCallRaw(s, body, args, world, deadline, err));
+}
+/* Evaluate `expr` with the helpers as `__h`. They are sent only to a document
+ * that does not have them yet; without them nothing in `expr` runs. */
+static id CKWithHelpers(CKSession *s, NSString *expr, NSDictionary *args, NSDate *deadline, NSString **err) {
+    NSString *body = [NSString stringWithFormat:@"const __h = window.__ckh; if (!__h) return 0; return JSON.stringify(%@);", expr];
+    id raw = CKCallRaw(s, body, args, WKContentWorld.defaultClientWorld, deadline, err);
+    if ([raw isKindOfClass:[NSNumber class]]) {
+        body = [NSString stringWithFormat:@"%s\nconst __h = window.__ckh; return JSON.stringify(%@);", CK_JS_HELPERS, expr];
+        raw = CKCallRaw(s, body, args, WKContentWorld.defaultClientWorld, deadline, err);
+    }
+    return CKDecode(raw);
 }
 static id CKHelper(CKSession *s, NSString *expr, NSDictionary *args, NSDate *deadline, NSString **err) {
-    NSString *body = [NSString stringWithFormat:@"%s\nreturn JSON.stringify(window.__ckh.%@);", CK_JS_HELPERS, expr];
-    return CKCall(s, body, args, WKContentWorld.defaultClientWorld, deadline, err);
+    return CKWithHelpers(s, [@"__h." stringByAppendingString:expr], args, deadline, err);
 }
 static BOOL CKWaitSelector(CKSession *s, NSString *target, NSDate *deadline) {
     for (;;) {
@@ -273,7 +296,7 @@ static id CKEval(CKSession *s, NSString *src, NSDate *deadline, NSString **err) 
 
 static NSArray<NSHTTPCookie *> *CKAllCookies(CKSession *s, NSDate *deadline) {
     __block NSArray *out = nil;
-    [s.web.configuration.websiteDataStore.httpCookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *c) { out = c; }];
+    [s.web.configuration.websiteDataStore.httpCookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *c) { out = c; CKWake(); }];
     CKPump(deadline, ^BOOL { return out != nil; });
     return out ?: @[];
 }
@@ -297,7 +320,7 @@ static void CKSetCookies(CKSession *s, NSArray *cookies, NSDate *deadline) {
         NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:p];
         if (!cookie) continue;
         waiting++;
-        [s.web.configuration.websiteDataStore.httpCookieStore setCookie:cookie completionHandler:^{ waiting--; }];
+        [s.web.configuration.websiteDataStore.httpCookieStore setCookie:cookie completionHandler:^{ if (--waiting == 0) CKWake(); }];
     }
     CKPump(deadline, ^BOOL { return waiting == 0; });
 }
@@ -320,8 +343,13 @@ static BOOL CKWaitIdle(CKSession *s, NSDate *deadline) {
     NSDate *quietSince = [NSDate date];
     double last = -1;
     while (deadline.timeIntervalSinceNow > 0) {
+        /* The counter lives in the page world and state() in ours: ask both at once. */
+        __block id busy = nil;
+        [s.web callAsyncJavaScript:@"return window.__ckNet ? window.__ckNet.inflight : 0;" arguments:@{} inFrame:nil
+                    inContentWorld:WKContentWorld.pageWorld completionHandler:^(id r, NSError *e) { busy = r ?: @0; CKWake(); }];
         NSDictionary *st = CKHelper(s, @"state()", @{}, deadline, NULL);
-        id inflight = CKCall(s, @"return JSON.stringify(window.__ckNet ? window.__ckNet.inflight : 0);", @{}, WKContentWorld.pageWorld, deadline, NULL);
+        CKPump(deadline, ^BOOL { return busy != nil; });
+        id inflight = busy;
         double count = [st isKindOfClass:[NSDictionary class]] ? CKNum(st, @"resources", 0) : 0;
         if (count != last || [inflight doubleValue] > 0 || s.web.loading) quietSince = [NSDate date];
         last = count;
@@ -413,12 +441,18 @@ static NSData *CKImage(CKSession *s, NSRect rect, BOOL jpeg, double quality, NSD
         image = i;
         failure = e.localizedDescription;
         done = YES;
+        CKWake();
     }];
     if (!CKPump(deadline, ^BOOL { return done; })) failure = @"timeout";
     CGImageRef cg = image ? [image CGImageForProposedRect:NULL context:nil hints:nil] : NULL;
     if (!cg) { *err = failure ?: @"no image"; return nil; }
 
     NSInteger w = MAX(1, llround(rect.size.width * s.dpr)), h = MAX(1, llround(rect.size.height * s.dpr));
+    NSBitmapImageFileType type = jpeg ? NSBitmapImageFileTypeJPEG : NSBitmapImageFileTypePNG;
+    NSDictionary *props = jpeg ? @{NSImageCompressionFactor: @(quality)} : @{};
+    /* A snapshot already at the asked size is encoded as it is, without a redraw. */
+    if ((NSInteger)CGImageGetWidth(cg) == w && (NSInteger)CGImageGetHeight(cg) == h)
+        return [[[NSBitmapImageRep alloc] initWithCGImage:cg] representationUsingType:type properties:props];
     NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:w pixelsHigh:h
         bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
     NSGraphicsContext *gc = rep ? [NSGraphicsContext graphicsContextWithBitmapImageRep:rep] : nil;
@@ -426,8 +460,7 @@ static NSData *CKImage(CKSession *s, NSRect rect, BOOL jpeg, double quality, NSD
     CGContextSetInterpolationQuality(gc.CGContext, kCGInterpolationHigh);
     CGContextDrawImage(gc.CGContext, CGRectMake(0, 0, w, h), cg);
     [gc flushGraphics];
-    return [rep representationUsingType:jpeg ? NSBitmapImageFileTypeJPEG : NSBitmapImageFileTypePNG
-                             properties:jpeg ? @{NSImageCompressionFactor: @(quality)} : @{}];
+    return [rep representationUsingType:type properties:props];
 }
 
 static NSString *CKDeliver(NSData *data, NSString *path, BOOL base64, NSString *kind, NSMutableDictionary *resp) {
@@ -492,6 +525,7 @@ static NSString *CKPDF(CKSession *s, NSDictionary *req, NSDate *deadline, NSMuta
         data = d;
         failure = e.localizedDescription;
         done = YES;
+        CKWake();
     }];
     if (!CKPump(deadline, ^BOOL { return done; })) failure = @"timeout";
     if (!data) return [@"pdf: " stringByAppendingString:failure ?: @"no data"];
@@ -530,9 +564,19 @@ static NSDictionary *CKRun(CKSession *s, NSDictionary *req) {
         if (jsErr) error = [@"eval: " stringByAppendingString:jsErr];
         resp[@"eval_result"] = v ?: [NSNull null];
     }
-    if (CKFlag(req, @"want_html", YES)) resp[@"html"] = CKHelper(s, @"html()", @{}, out, NULL) ?: @"";
-    if (CKFlag(req, @"want_snapshot", NO)) resp[@"snapshot"] = CKHelper(s, @"snapshot()", @{}, out, NULL) ?: [NSNull null];
-    NSDictionary *audit = CKFlag(req, @"want_audit", NO) ? CKHelper(s, @"audit()", @{}, out, NULL) : nil;
+    /* One hop for all the page reads, in this order (snapshot() marks the DOM).
+     * One that throws is null without losing the others. */
+    BOOL wantHtml = CKFlag(req, @"want_html", YES), wantSnapshot = CKFlag(req, @"want_snapshot", NO);
+    NSString *reads = [NSString stringWithFormat:@"((t) => ({%@%@%@state: t(() => __h.state())}))((f) => { try { return f(); } catch (e) { return null; } })",
+        wantHtml ? @"html: t(() => __h.html()), " : @"",
+        wantSnapshot ? @"snapshot: t(() => __h.snapshot()), " : @"",
+        CKFlag(req, @"want_audit", NO) ? @"audit: t(() => __h.audit()), " : @""];
+    NSDictionary *page = CKWithHelpers(s, reads, @{}, out, NULL);
+    if (![page isKindOfClass:[NSDictionary class]]) page = @{};
+    id (^read)(NSString *) = ^id (NSString *k) { id v = page[k]; return v == [NSNull null] ? nil : v; };
+    if (wantHtml) resp[@"html"] = read(@"html") ?: @"";
+    if (wantSnapshot) resp[@"snapshot"] = read(@"snapshot") ?: [NSNull null];
+    NSDictionary *audit = read(@"audit");
     NSString *capture = CKScreenshot(s, req, out, resp);
     if (!error) error = capture;
     capture = CKPDF(s, req, out, resp);
@@ -558,7 +602,7 @@ static NSDictionary *CKRun(CKSession *s, NSDictionary *req) {
     }
     if (CKFlag(req, @"want_cookies", YES)) resp[@"cookies"] = CKCookieJSON(CKAllCookies(s, out));
 
-    NSDictionary *state = CKHelper(s, @"state()", @{}, out, NULL);
+    NSDictionary *state = read(@"state");
     resp[@"title"] = [state isKindOfClass:[NSDictionary class]] ? CKStr(state, @"title") : (s.web.title ?: @"");
     resp[@"url"] = s.web.URL.absoluteString ?: @"";
     resp[@"status"] = @(s.status);
@@ -639,7 +683,10 @@ static NSString *CKJSString(JSStringRef s) {
 char *ck_jsc_eval_json(const char *script) {
     if (!script) return CKError(@"no_script");
     @autoreleasepool {
-        JSGlobalContextRef ctx = JSGlobalContextCreate(NULL);
+        /* The VM is kept; every call still gets fresh globals. */
+        static JSContextGroupRef group;
+        if (!group) group = JSContextGroupCreate();
+        JSGlobalContextRef ctx = JSGlobalContextCreateInGroup(group, NULL);
         JSStringRef source = JSStringCreateWithUTF8CString(script);
         JSValueRef thrown = NULL;
         JSValueRef value = JSEvaluateScript(ctx, source, NULL, NULL, 1, &thrown);

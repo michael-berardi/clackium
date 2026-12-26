@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0 — 2026-12-26
+
+- **Full-Stack Performance Hill-Climb (Headless + Desktop + Web Apps):**
+  - **Headless WebKit & Pure-Clack Engine:** Event-driven `CFRunLoopStop` async wakeups, zero-copy `CGImage` PNG encoding, deferred offscreen `NSWindow` backing store, one-time `CK_JS_HELPERS` injection, coalesced post-navigation JS reads, shared JSC VM reuse, no-op cookie jar fast path, single-pass `main_root()` extraction, cached CSS/regex spec compilation, `HashSet`-backed crawler deduplication with bounded worker pool, and `-O3` native builds — cutting cold screenshot memory footprint in half (**30.0 MiB** vs 64.3 MiB stock Chrome, **275 ms** vs 624 ms), fast Markdown to **22 ms**, and 200-page crawl to **86 ms** (~2,300 pages/sec).
+  - **Desktop & Web App Runtime:** Decoupled base64 favicons out of 22 Hz tab/bookmark/history IPC snapshots into a shared client map + incremental `faviconDelta` updates (cutting tab-progress IPC payloads by >100×), shared `WKProcessPool` across tabs, cached `WKUserScript` singletons (fixing page context-menu script persistence too), eliminated synchronous forced reflows in Smart Dark Mode `frozen()` and background-tab timers, O(1) `Set` tracker lookup + throttled overflow sweeps in Ad & Tracker Shield, and async background favicon cache warm-load.
+- **Real Favicons Everywhere (No Letter Fallback):** Fixed async bookmark/history reload and `toggleBookmark` wiping icons, added HTML `<head>` `<link rel="icon">` fallback probing, in-flight callback coalescing, subdomain-to-apex fallback, 512-entry LRU with bookmark host pinning, and full bookmark + recent history prefetching.
+- **Bookmark Folders & Liquid Glass Bookmark Feedback:** Added bookmark folders across Start Page tiles, Bookmarks popover, and Settings → Bookmarks (`addBookmarkFolder`, `renameBookmarkFolder`, `deleteBookmarkFolder`, `moveBookmark`, `editBookmark`), plus a native click-through AppKit Liquid Glass `Added to Bookmarks` / `Removed from Bookmarks` feedback pill over live pages and Start Page.
+- **Start Page Right-Click Context Menus & Cleaner Footer:** Added Liquid Glass right-click context menus for Start Page Web App tiles (*Open Web App*, *Open in New Tab*, *Copy App URL*, *Reveal in Finder*, *Remove Web App*), Favorite tiles (*Open*, *Open in New Tab*, *Open in Private Window*, *Copy Link*, *Edit Bookmark…*, *Remove from Bookmarks*), and Folder tiles; removed the Start Page `Shield Active · Smart Dark Mode` status bubble.
+
 ## 0.2.9 — 2026-12-26
 
 - **Sidebar header alignment & reclaimed space:** Vertically centered Back, Forward, Reload, Downloads, and Toggle Sidebar dead-on with the macOS stoplight buttons (`--lights-cy`, dynamically synced from AppKit `standardWindowButton` metrics) in both Docked and Compact Hover-Peek modes, added a clean 14px gap past the green stoplight button, and tightened vertical rhythm above the address pill and tab list.

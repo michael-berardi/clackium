@@ -211,11 +211,13 @@ WKUserScript *CKShieldUserScript(void) {
         "var _p={setTargeting:function(){return _p},enableSingleRequest:function(){},collapseEmptyDivs:function(){},refresh:function(){},addEventListener:function(){},setPrivacySettings:function(){},disableInitialLoad:function(){}};"
         "window.googletag={cmd:{push:function(f){try{if(typeof f==='function')f()}catch(e){}}},pubads:function(){return _p},defineSlot:function(){return _s},defineOutOfPageSlot:function(){return _s},sizeMapping:function(){var m={addSize:function(){return m},build:function(){return[]}};return m},enableServices:function(){},display:function(){},pubadsReady:true};}"
         "if(window.admiral===undefined)window.admiral=function(){};"
+        "var TS=new Set(T);"
+        "var matchT=function(h){var p=h.toLowerCase();while(p){if(TS.has(p))return p;var i=p.indexOf('.');if(i<0)break;p=p.slice(i+1);}return '';};"
         "var under=function(h,d){return h===d||h.endsWith('.'+d)};"
         "var send=navigator.sendBeacon;"
         "if(typeof send==='function'){navigator.sendBeacon=function(url,data){"
-        "try{if(!off()){var h=new URL(url,document.baseURI).hostname;"
-        "if(T.some(function(d){return under(h,d)&&!under(location.hostname,d)})){count++;post();return true}}}catch(e){}"
+        "try{if(!off()){var h=new URL(url,document.baseURI).hostname;var d=matchT(h);"
+        "if(d&&!under(location.hostname,d)){count++;post();return true}}}catch(e){}"
         "return send.apply(navigator,arguments)}}"
         "var S='ins.adsbygoogle,[id^=\"google_ads_iframe\"],[id^=\"div-gpt-ad\"],[data-ad-slot],.OUTBRAIN,[id^=\"taboola-\"],"
         "[data-component=\"ad-slot\"],[class*=\"AdSlot\"],.ad-slot,.ad-unit,.ad-slot-container,.ad-slot-header,.duet--ad,.m-ad,.dotcom-ad,.advertisement';"
@@ -235,14 +237,14 @@ WKUserScript *CKShieldUserScript(void) {
         "w.style.setProperty('display','none','important');"
         "w.style.setProperty('min-height','0','important');"
         "w.style.setProperty('height','0','important');cur=w}};"
-        "var seen=new WeakSet(),checkedO=new WeakSet(),checkedSp=new WeakSet(),pending=[],overflow=false,queued=false,didInit=false,lastScroll=0,sweepTimer=0;"
+        "var seen=new WeakSet(),checkedO=new WeakSet(),checkedSp=new WeakSet(),pending=[],overflow=false,queued=false,didInit=false,lastScroll=0,lastFull=0,sweepTimer=0;"
         "var isX=/(^|\\.)(x|twitter)\\.com$/i.test(location.hostname);"
         "var markScroll=function(){lastScroll=Date.now()};"
         "try{window.addEventListener('wheel',markScroll,{passive:true,capture:true});window.addEventListener('scroll',markScroll,{passive:true,capture:true});}catch(e){}"
         "var hideNag=function(el){el.style.setProperty('display','none','important');count++;"
         "if(document.documentElement){document.documentElement.classList.remove('sp-message-open');document.documentElement.style.removeProperty('overflow');}"
         "if(document.body){document.body.classList.remove('sp-message-open','modal-open');if(getComputedStyle(document.body).overflow==='hidden')document.body.style.setProperty('overflow','auto','important');}};"
-        "var O='dialog,[role=\"dialog\"],[role=\"alertdialog\"],[aria-modal=\"true\"],[id*=\"consent\" i],[id*=\"cookie\" i],[id*=\"sp_message\" i],[id*=\"onetrust\" i],[id*=\"admiral\" i],[class*=\"consent\" i],[class*=\"cookie\" i],[class*=\"adblock\" i],[class*=\"modal\" i],body>div,body>section,body>aside';"
+        "var O='dialog,[role=\"dialog\"],[role=\"alertdialog\"],[aria-modal=\"true\"],[id*=\"consent\" i],[id*=\"cookie\" i],[id*=\"sp_message\" i],[id*=\"onetrust\" i],[id*=\"admiral\" i],[class*=\"consent\" i],[class*=\"cookie\" i],[class*=\"adblock\" i],[class*=\"modal\" i]';"
         "var isXAdArt=function(art){if(art.closest('[data-testid=\"placementTracking\"]'))return true;"
         "var els=art.querySelectorAll('span,div');for(var si=0;si<els.length;si++){var sp=els[si];"
         "if(sp.childElementCount>0||sp.closest('[data-testid=\"tweetText\"]'))continue;"
@@ -272,8 +274,8 @@ WKUserScript *CKShieldUserScript(void) {
         "var stgt=sp.closest('[data-testid=\"trend\"]')||sp.closest('div[tabindex=\"0\"]')||sp.closest('[role=\"link\"]');"
         "if(!stgt||stgt.dataset.ckXAd==='1')continue;stgt.dataset.ckXAd='1';stgt.style.setProperty('display','none','important');"
         "if(!seen.has(stgt)){seen.add(stgt);count++;}}}}};"
-        "var sweep=function(){queued=false;sweepTimer=0;try{if(off())return;var n=count;"
-        "var full=!didInit||overflow;didInit=true;overflow=false;"
+        "var sweep=function(){queued=false;sweepTimer=0;try{if(off()||document.hidden)return;var n=count;var now=Date.now();"
+        "var full=!didInit||(overflow&&(now-lastFull>1200));if(full)lastFull=now;didInit=true;overflow=false;"
         "var roots=full?[document.documentElement]:pending.splice(0,pending.length);"
         "if(!roots.length)return;"
         "if(isX){sweepX(roots);if(count!==n)post();return;}"
@@ -307,9 +309,14 @@ WKUserScript *CKShieldUserScript(void) {
         "var start=function(){try{new MutationObserver(onMut).observe(document.documentElement,{childList:true,subtree:true});sweep()}catch(e){}};"
         "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});else start();"
         "}catch(e){}})();";
-    return [[WKUserScript alloc] initWithSource:[NSString stringWithFormat:@"%@%@%@", head, hosts, body]
-                                  injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                               forMainFrameOnly:YES];
+    static WKUserScript *cached = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cached = [[WKUserScript alloc] initWithSource:[NSString stringWithFormat:@"%@%@%@", head, hosts, body]
+                                        injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                     forMainFrameOnly:YES];
+    });
+    return cached;
 }
 
 void CKShieldCompileRuleList(NSArray<NSString *> *disabledHosts,

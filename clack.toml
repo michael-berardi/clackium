@@ -1,6 +1,6 @@
 [package]
 name = "clackium"
-version = "0.2.9"
+version = "0.3.0"
 description = "Fast native web browser in Clack: minimalist desktop app and headless engine for QA testing, scraping, and agentic web automation."
 license = "Apache-2.0"
 repository = "https://github.com/michael-berardi/clackium"
@@ -12,7 +12,7 @@ gui = []
 [dependencies]
 
 [build]
-c_flags = ["-Iplatform", "-O2"]
+c_flags = ["-Iplatform", "-O3"]
 c_sources = ["platform/clackium_bridge.c", "platform/clackium_http.c", "platform/clackium_chrome_db.c"]
 macos_frameworks = ["Cocoa", "WebKit", "JavaScriptCore", "Security", "CoreFoundation", "QuartzCore"]
 macos_c_sources = ["platform/macos/clackium_webkit.m"]

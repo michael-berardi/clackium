@@ -21,7 +21,7 @@ mod webapp;
 
 use serde_json::{json, Value};
 
-const VERSION: &str = "0.2.9";
+const VERSION: &str = "0.3.0";
 
 fn print_help() {
     println!("Clackium {} — fast native browser in Clack (desktop + headless QA/agent engine)", VERSION);
@@ -208,6 +208,9 @@ fn load_page_html(url: &str, use_js: bool, args: &[String], jar: &mut cookies::C
 fn save_changes(jar: &mut cookies::CookieJar, path: &str, before: &[cookies::Cookie]) -> Result<(), String> {
     let updates = cookies::changed_cookies(before, &jar.cookies);
     let removals = cookies::gone_cookies(before, &jar.cookies);
+    if updates.is_empty() && removals.is_empty() {
+        return Ok(());
+    }
     jar.save_merged_with_removals(path, &updates, &removals)
 }
 
@@ -1002,5 +1005,7 @@ fn failed_session_replies_exit_non_zero() {
 #[test]
 fn unwritable_jar_is_an_error() {
     let mut jar = cookies::CookieJar::new();
+    assert!(save_changes(&mut jar, "/dev/null/cookies.json", &[]).is_ok());
+    jar.cookies = cookies::CookieJar::from_netscape("a.test\tFALSE\t/\tFALSE\t0\tk\tv");
     assert!(save_changes(&mut jar, "/dev/null/cookies.json", &[]).is_err());
 }

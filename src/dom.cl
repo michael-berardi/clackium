@@ -101,24 +101,31 @@ impl Document {
         id < self.nodes.len() && self.nodes[id].kind == NodeKind::Element
     }
 
-    pub fn get_attr(&self, id: usize, name: &str) -> Option<String> {
+    /// Like `get_attr`, borrowing the value.
+    pub fn get_attr_str<'a>(&'a self, id: usize, name: &str) -> Option<&'a str> {
         if id >= self.nodes.len() {
             return None;
         }
-        for a in self.nodes[id].attrs.iter() {
-            if a.name.eq_ignore_ascii_case(name) {
-                return Some(a.value.clone());
+        let mut i: usize = 0;
+        while i < self.nodes[id].attrs.len() {
+            if self.nodes[id].attrs[i].name.eq_ignore_ascii_case(name) {
+                return Some(self.nodes[id].attrs[i].value.as_str());
             }
+            i += 1;
         }
         None
     }
 
+    pub fn get_attr(&self, id: usize, name: &str) -> Option<String> {
+        self.get_attr_str(id, name).map(|v| v.to_string())
+    }
+
     pub fn has_attr(&self, id: usize, name: &str) -> bool {
-        self.get_attr(id, name).is_some()
+        self.get_attr_str(id, name).is_some()
     }
 
     pub fn has_class(&self, id: usize, cls: &str) -> bool {
-        match self.get_attr(id, "class") {
+        match self.get_attr_str(id, "class") {
             Some(v) => v.split_whitespace().any(|c| c == cls),
             None => false,
         }
@@ -145,6 +152,26 @@ impl Document {
             }
         }
         out
+    }
+
+    /// The first element below `id`, in document order, with this tag; stops there.
+    pub fn find_tag(&self, id: usize, tag: &str) -> Option<usize> {
+        if id >= self.nodes.len() {
+            return None;
+        }
+        let mut stack: Vec<usize> = Vec::new();
+        for c in self.nodes[id].children.iter().rev() {
+            stack.push(*c);
+        }
+        while let Some(n) = stack.pop() {
+            if self.nodes[n].kind == NodeKind::Element && self.nodes[n].tag == tag {
+                return Some(n);
+            }
+            for c in self.nodes[n].children.iter().rev() {
+                stack.push(*c);
+            }
+        }
+        None
     }
 
     pub fn text_content(&self, id: usize) -> String {
@@ -239,12 +266,7 @@ impl Document {
     }
 
     pub fn first_by_tag(&self, tag: &str) -> Option<usize> {
-        for n in self.descendants(self.root) {
-            if self.nodes[n].kind == NodeKind::Element && self.nodes[n].tag == tag {
-                return Some(n);
-            }
-        }
-        None
+        self.find_tag(self.root, tag)
     }
 
     /// Text of the first `<title>` outside inline SVG, whitespace collapsed.

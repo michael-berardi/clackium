@@ -1,5 +1,6 @@
-// Clackium Native First-Party Favicon Resolver & Persistent Host Cache.
+// Clackium Native First-Party Favicon Resolver & Persistent LRU Host Cache.
 // Fetches site favicons directly from each origin (SVG, ICO, PNG, WebP, GIF),
+// falls back to parsing HTML <link rel="icon"> when /favicon.ico is absent,
 // normalizes raster icons to crisp 64x64 Retina PNG data URIs, and caches per host
 // so tabs, Start Page favorites, bookmarks, history, and Spotlight always display real icons.
 
@@ -8,11 +9,28 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+typedef void (^CKFavCallback)(NSString * _Nullable dataUrl);
+
+static NSObject *gFavLock = nil;
 static NSMutableDictionary<NSString *, NSString *> *gFavCache = nil;
-static NSMutableSet<NSString *> *gFavInFlight = nil;
-static NSMutableSet<NSString *> *gFavMissed = nil;
+static NSMutableDictionary<NSString *, NSNumber *> *gFavLRU = nil;
+static NSMutableDictionary<NSString *, NSMutableArray<CKFavCallback> *> *gFavInFlight = nil;
+static NSMutableDictionary<NSString *, NSNumber *> *gFavMissedAt = nil;
+static NSMutableSet<NSString *> *gFavPinnedHosts = nil;
 static BOOL gFavLoaded = NO;
 static BOOL gFavSavePending = NO;
+
+static void CKFavInitGlobals(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gFavLock = [NSObject new];
+        gFavCache = [NSMutableDictionary dictionary];
+        gFavLRU = [NSMutableDictionary dictionary];
+        gFavInFlight = [NSMutableDictionary dictionary];
+        gFavMissedAt = [NSMutableDictionary dictionary];
+        gFavPinnedHosts = [NSMutableSet set];
+    });
+}
 
 static NSString *CKFavCachePath(void) {
     NSString *xdg = NSProcessInfo.processInfo.environment[@"XDG_CACHE_HOME"];
@@ -26,60 +44,149 @@ NSString * _Nullable CKFaviconNormalizeHost(NSString * _Nullable raw) {
     if (![raw isKindOfClass:NSString.class]) return nil;
     NSString *s = [[raw lowercaseString] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if ([s hasPrefix:@"www."]) s = [s substringFromIndex:4];
+    else if ([s hasPrefix:@"m."]) s = [s substringFromIndex:2];
+    else if ([s hasPrefix:@"mobile."]) s = [s substringFromIndex:7];
     return s.length ? s : nil;
 }
 
-static void CKFavEnsureLoaded(void) {
-    if (gFavLoaded) return;
-    gFavLoaded = YES;
-    gFavCache = [NSMutableDictionary dictionary];
-    gFavInFlight = [NSMutableSet set];
-    gFavMissed = [NSMutableSet set];
-    NSData *d = [NSData dataWithContentsOfFile:CKFavCachePath()];
-    if (d.length) {
-        id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-        if ([obj isKindOfClass:NSDictionary.class]) {
-            [(NSDictionary *)obj enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
-                (void)stop;
-                if ([k isKindOfClass:NSString.class] && [v isKindOfClass:NSString.class] && [(NSString *)v hasPrefix:@"data:image/"]) {
-                    gFavCache[k] = v;
+static NSString * _Nullable CKFavApexHost(NSString *host) {
+    NSArray<NSString *> *parts = [host componentsSeparatedByString:@"."];
+    if (parts.count < 3) return nil;
+    NSString *last2 = [NSString stringWithFormat:@"%@.%@", parts[parts.count - 2], parts[parts.count - 1]];
+    // Preserve common 2-label public suffixes (co.uk, com.au, org.uk, etc.)
+    NSSet *ccTlds = [NSSet setWithArray:@[@"co.uk", @"org.uk", @"ac.uk", @"com.au", @"com.br", @"co.jp", @"co.nz", @"com.mx"]];
+    if ([ccTlds containsObject:last2]) {
+        if (parts.count < 4) return nil;
+        return [NSString stringWithFormat:@"%@.%@", parts[parts.count - 3], last2];
+    }
+    return last2;
+}
+
+static void CKFavParseDiskData(NSData * _Nullable d) {
+    if (!d.length) return;
+    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if (![obj isKindOfClass:NSDictionary.class]) return;
+    NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+    @synchronized (gFavLock) {
+        [(NSDictionary *)obj enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
+            (void)stop;
+            if ([k isKindOfClass:NSString.class] && [v isKindOfClass:NSString.class] && [(NSString *)v hasPrefix:@"data:image/"]) {
+                NSString *nk = CKFaviconNormalizeHost((NSString *)k);
+                if (nk.length && !gFavCache[nk]) {
+                    gFavCache[nk] = v;
+                    gFavLRU[nk] = @(now);
                 }
-            }];
+            }
+        }];
+    }
+}
+
+static void CKFavEnsureLoaded(void) {
+    CKFavInitGlobals();
+    BOOL needLoad = NO;
+    @synchronized (gFavLock) {
+        if (!gFavLoaded) {
+            gFavLoaded = YES;
+            needLoad = YES;
+        }
+    }
+    if (needLoad) {
+        NSData *d = [NSData dataWithContentsOfFile:CKFavCachePath()];
+        CKFavParseDiskData(d);
+    }
+}
+
+void CKFaviconWarmLoadAsync(void) {
+    CKFavInitGlobals();
+    @synchronized (gFavLock) {
+        if (gFavLoaded) return;
+        gFavLoaded = YES;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSData *d = [NSData dataWithContentsOfFile:CKFavCachePath()];
+        CKFavParseDiskData(d);
+    });
+}
+
+void CKFaviconPinHosts(NSArray<NSString *> * _Nullable hosts) {
+    CKFavInitGlobals();
+    @synchronized (gFavLock) {
+        [gFavPinnedHosts removeAllObjects];
+        for (id h in (hosts ?: @[])) {
+            NSString *nh = CKFaviconNormalizeHost(h);
+            if (nh.length) [gFavPinnedHosts addObject:nh];
         }
     }
 }
 
+NSDictionary<NSString *, NSString *> *CKFaviconCacheSnapshot(void) {
+    CKFavEnsureLoaded();
+    @synchronized (gFavLock) {
+        return [gFavCache copy];
+    }
+}
+
 static void CKFavScheduleSave(void) {
-    if (gFavSavePending) return;
-    gFavSavePending = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        gFavSavePending = NO;
-        NSDictionary *snap = [gFavCache copy];
-        if (snap.count > 256) {
-            NSMutableDictionary *trimmed = [NSMutableDictionary dictionaryWithCapacity:256];
-            NSArray *keys = [snap.allKeys subarrayWithRange:NSMakeRange(0, 256)];
-            for (NSString *k in keys) trimmed[k] = snap[k];
-            snap = trimmed;
-        }
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            NSString *path = CKFavCachePath();
-            NSString *dir = path.stringByDeletingLastPathComponent;
-            [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @(0700)} error:nil];
-            NSData *d = [NSJSONSerialization dataWithJSONObject:snap options:0 error:nil];
-            if (!d) return;
-            NSString *tmp = [NSString stringWithFormat:@"%@.%d.tmp", path, (int)getpid()];
-            if ([d writeToFile:tmp atomically:NO]) {
-                chmod(tmp.fileSystemRepresentation, 0600);
-                rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation);
+    CKFavInitGlobals();
+    @synchronized (gFavLock) {
+        if (gFavSavePending) return;
+        gFavSavePending = YES;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSDictionary<NSString *, NSString *> *snap = nil;
+        @synchronized (gFavLock) {
+            gFavSavePending = NO;
+            if (gFavCache.count <= 512) {
+                snap = [gFavCache copy];
+            } else {
+                // LRU eviction protecting bookmarked/pinned hosts first.
+                NSMutableDictionary<NSString *, NSString *> *trimmed = [NSMutableDictionary dictionaryWithCapacity:512];
+                for (NSString *pk in gFavPinnedHosts) {
+                    if (gFavCache[pk] && trimmed.count < 512) trimmed[pk] = gFavCache[pk];
+                }
+                NSArray<NSString *> *sorted = [gFavCache.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+                    double ta = [gFavLRU[a] doubleValue];
+                    double tb = [gFavLRU[b] doubleValue];
+                    return tb > ta ? NSOrderedDescending : (tb < ta ? NSOrderedAscending : NSOrderedSame);
+                }];
+                for (NSString *k in sorted) {
+                    if (trimmed.count >= 512) break;
+                    if (!trimmed[k]) trimmed[k] = gFavCache[k];
+                }
+                gFavCache = [trimmed mutableCopy];
+                snap = [trimmed copy];
             }
-        });
+        }
+        NSString *path = CKFavCachePath();
+        NSString *dir = path.stringByDeletingLastPathComponent;
+        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @(0700)} error:nil];
+        NSData *d = [NSJSONSerialization dataWithJSONObject:snap options:0 error:nil];
+        if (!d) return;
+        NSString *tmp = [NSString stringWithFormat:@"%@.%d.tmp", path, (int)getpid()];
+        if ([d writeToFile:tmp atomically:NO]) {
+            chmod(tmp.fileSystemRepresentation, 0600);
+            rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation);
+        }
     });
 }
 
 NSString * _Nullable CKFaviconCachedForHost(NSString * _Nullable host) {
     CKFavEnsureLoaded();
     NSString *h = CKFaviconNormalizeHost(host);
-    return h ? gFavCache[h] : nil;
+    if (!h.length) return nil;
+    @synchronized (gFavLock) {
+        NSString *v = gFavCache[h];
+        if (v.length) {
+            gFavLRU[h] = @(CFAbsoluteTimeGetCurrent());
+            return v;
+        }
+        NSString *apex = CKFavApexHost(h);
+        if (apex.length) {
+            NSString *av = gFavCache[apex];
+            if (av.length) return av;
+        }
+    }
+    return nil;
 }
 
 NSString * _Nullable CKFaviconCachedForURL(NSString * _Nullable urlStr) {
@@ -89,19 +196,19 @@ NSString * _Nullable CKFaviconCachedForURL(NSString * _Nullable urlStr) {
 }
 
 static NSString * _Nullable CKFaviconDataToURI(NSData *data, NSString * _Nullable mimeType) {
-    if (!data.length || data.length > 1024 * 1024) return nil;
+    if (!data.length || data.length > 2 * 1024 * 1024) return nil;
     NSString *ml = (mimeType ?: @"").lowercaseString;
 
     // SVG check (inline vector data URI — crisp at every DPI)
     BOOL looksSVG = [ml containsString:@"svg"];
-    if (!looksSVG && data.length < 65536) {
+    if (!looksSVG && data.length <= 98304) {
         NSUInteger headLen = MIN((NSUInteger)512, data.length);
         NSString *head = [[NSString alloc] initWithBytes:data.bytes length:headLen encoding:NSUTF8StringEncoding];
         if (head && [head rangeOfString:@"<svg" options:NSCaseInsensitiveSearch].location != NSNotFound) {
             looksSVG = YES;
         }
     }
-    if (looksSVG && data.length <= 65536) {
+    if (looksSVG && data.length <= 98304) {
         NSString *b64 = [data base64EncodedStringWithOptions:0];
         return b64.length ? [@"data:image/svg+xml;base64," stringByAppendingString:b64] : nil;
     }
@@ -196,7 +303,7 @@ static NSString * _Nullable CKFaviconDataToURI(NSData *data, NSString * _Nullabl
         }
     }
     NSData *png = [bmp representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-    if (!png.length || png.length > 65536) return nil;
+    if (!png.length || png.length > 98304) return nil;
     NSString *b64 = [png base64EncodedStringWithOptions:0];
     return b64.length ? [@"data:image/png;base64," stringByAppendingString:b64] : nil;
 }
@@ -206,8 +313,10 @@ static NSURLSession *CKFavSession(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-        cfg.timeoutIntervalForRequest = 6.0;
-        cfg.timeoutIntervalForResource = 10.0;
+        cfg.timeoutIntervalForRequest = 3.5;
+        cfg.timeoutIntervalForResource = 7.0;
+        cfg.HTTPMaximumConnectionsPerHost = 4;
+        cfg.URLCache = [[NSURLCache alloc] initWithMemoryCapacity:4 * 1024 * 1024 diskCapacity:0 directoryURL:nil];
         cfg.HTTPAdditionalHeaders = @{
             @"User-Agent": @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15",
             @"Accept": @"image/png,image/svg+xml,image/webp,image/x-icon,image/*,*/*;q=0.8"
@@ -215,6 +324,71 @@ static NSURLSession *CKFavSession(void) {
         sess = [NSURLSession sessionWithConfiguration:cfg];
     });
     return sess;
+}
+
+// Parse <link rel="...icon..." href="..."> from HTML <head> when direct /favicon.* probes miss.
+static NSArray<NSString *> *CKFavParseHTMLLinks(NSData *htmlData, NSURL *baseURL) {
+    if (!htmlData.length || !baseURL) return @[];
+    NSUInteger cap = MIN(htmlData.length, (NSUInteger)49152);
+    NSString *html = [[NSString alloc] initWithBytes:htmlData.bytes length:cap encoding:NSUTF8StringEncoding];
+    if (!html) html = [[NSString alloc] initWithBytes:htmlData.bytes length:cap encoding:NSISOLatin1StringEncoding];
+    if (!html.length) return @[];
+
+    NSRegularExpression *linkRe = [NSRegularExpression regularExpressionWithPattern:@"<link\\b[^>]*>" options:NSRegularExpressionCaseInsensitive error:nil];
+    NSRegularExpression *relRe = [NSRegularExpression regularExpressionWithPattern:@"\\brel\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))" options:NSRegularExpressionCaseInsensitive error:nil];
+    NSRegularExpression *hrefRe = [NSRegularExpression regularExpressionWithPattern:@"\\bhref\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))" options:NSRegularExpressionCaseInsensitive error:nil];
+    if (!linkRe || !relRe || !hrefRe) return @[];
+
+    NSMutableArray<NSDictionary *> *scored = [NSMutableArray array];
+    NSArray<NSTextCheckingResult *> *matches = [linkRe matchesInString:html options:0 range:NSMakeRange(0, html.length)];
+    for (NSTextCheckingResult *m in matches) {
+        NSString *tag = [html substringWithRange:m.range];
+        NSTextCheckingResult *rm = [relRe firstMatchInString:tag options:0 range:NSMakeRange(0, tag.length)];
+        NSTextCheckingResult *hm = [hrefRe firstMatchInString:tag options:0 range:NSMakeRange(0, tag.length)];
+        if (!rm || !hm) continue;
+        NSString *rel = @"";
+        for (NSUInteger g = 1; g <= 3; g++) {
+            NSRange r = [rm rangeAtIndex:g];
+            if (r.location != NSNotFound) { rel = [tag substringWithRange:r].lowercaseString; break; }
+        }
+        if (![rel containsString:@"icon"] || [rel containsString:@"mask-icon"]) continue;
+        NSString *href = @"";
+        for (NSUInteger g = 1; g <= 3; g++) {
+            NSRange r = [hm rangeAtIndex:g];
+            if (r.location != NSNotFound) { href = [tag substringWithRange:r]; break; }
+        }
+        href = [href stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!href.length) continue;
+        NSString *resolved = nil;
+        if ([href hasPrefix:@"data:image/"]) {
+            resolved = href;
+        } else {
+            NSURL *u = [NSURL URLWithString:href relativeToURL:baseURL].absoluteURL;
+            if (u && ([u.scheme.lowercaseString isEqualToString:@"https"] || [u.scheme.lowercaseString isEqualToString:@"http"])) {
+                resolved = u.absoluteString;
+            }
+        }
+        if (!resolved.length) continue;
+        NSInteger sc = 50;
+        if ([rel containsString:@"apple-touch"]) sc += 15;
+        if ([resolved.lowercaseString containsString:@".svg"]) sc += 30;
+        if ([resolved.lowercaseString containsString:@".png"]) sc += 20;
+        [scored addObject:@{@"u": resolved, @"sc": @(sc)}];
+    }
+    [scored sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [b[@"sc"] compare:a[@"sc"]];
+    }];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSDictionary *d in scored) {
+        NSString *u = d[@"u"];
+        if (![seen containsObject:u]) {
+            [seen addObject:u];
+            [out addObject:u];
+            if (out.count >= 5) break;
+        }
+    }
+    return out;
 }
 
 static void CKFavTryCandidates(NSArray<NSString *> *candidates, NSUInteger index,
@@ -225,7 +399,7 @@ static void CKFavTryCandidates(NSArray<NSString *> *candidates, NSUInteger index
     }
     NSString *raw = candidates[index];
     if ([raw hasPrefix:@"data:image/"]) {
-        if (raw.length <= 65536) { done(raw); return; }
+        if (raw.length <= 98304) { done(raw); return; }
         CKFavTryCandidates(candidates, index + 1, done);
         return;
     }
@@ -247,6 +421,25 @@ static void CKFavTryCandidates(NSArray<NSString *> *candidates, NSUInteger index
     }] resume];
 }
 
+static void CKFavFinishHost(NSString *host, NSString * _Nullable dataUrl) {
+    NSArray<CKFavCallback> *cbs = nil;
+    @synchronized (gFavLock) {
+        cbs = [gFavInFlight[host] copy];
+        [gFavInFlight removeObjectForKey:host];
+        if (dataUrl.length) {
+            gFavCache[host] = dataUrl;
+            gFavLRU[host] = @(CFAbsoluteTimeGetCurrent());
+            [gFavMissedAt removeObjectForKey:host];
+        } else {
+            gFavMissedAt[host] = @(CFAbsoluteTimeGetCurrent());
+        }
+    }
+    if (dataUrl.length) CKFavScheduleSave();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (CKFavCallback cb in cbs) cb(dataUrl);
+    });
+}
+
 void CKFaviconResolveForHost(NSString * _Nullable rawHost,
                              NSString * _Nullable originURL,
                              NSArray<NSString *> * _Nullable pageCandidates,
@@ -258,15 +451,26 @@ void CKFaviconResolveForHost(NSString * _Nullable rawHost,
         dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
         return;
     }
-    NSString *existing = gFavCache[host];
-    if (existing.length && !forceRefresh) {
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(existing); });
-        return;
+    @synchronized (gFavLock) {
+        NSString *existing = gFavCache[host];
+        if (existing.length && !forceRefresh) {
+            gFavLRU[host] = @(CFAbsoluteTimeGetCurrent());
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(existing); });
+            return;
+        }
+        NSMutableArray<CKFavCallback> *waiters = gFavInFlight[host];
+        if (waiters) {
+            [waiters addObject:[completion copy]];
+            return;
+        }
+        // Negative-cache misses for 5 minutes (not forever) unless pageCandidates or forceRefresh are provided.
+        NSNumber *missedAt = gFavMissedAt[host];
+        if (!forceRefresh && (!pageCandidates || !pageCandidates.count) && missedAt && (CFAbsoluteTimeGetCurrent() - missedAt.doubleValue) < 300.0) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
+            return;
+        }
+        gFavInFlight[host] = [NSMutableArray arrayWithObject:[completion copy]];
     }
-    if ([gFavInFlight containsObject:host]) return;
-    if (!forceRefresh && (!pageCandidates || !pageCandidates.count) && [gFavMissed containsObject:host]) return;
-
-    [gFavInFlight addObject:host];
 
     NSMutableArray<NSString *> *list = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
@@ -276,28 +480,41 @@ void CKFaviconResolveForHost(NSString * _Nullable rawHost,
         [list addObject:s];
     };
     for (NSString *c in (pageCandidates ?: @[])) addURL(c);
-    if (originURL.length) {
-        NSString *base = [originURL hasSuffix:@"/"] ? [originURL substringToIndex:originURL.length - 1] : originURL;
-        addURL([base stringByAppendingString:@"/favicon.ico"]);
-        addURL([base stringByAppendingString:@"/apple-touch-icon.png"]);
-    } else {
-        addURL([NSString stringWithFormat:@"https://%@/favicon.ico", rawHost ?: host]);
-        addURL([NSString stringWithFormat:@"https://%@/apple-touch-icon.png", rawHost ?: host]);
-    }
 
+    NSString *base = nil;
+    if (originURL.length) {
+        base = [originURL hasSuffix:@"/"] ? [originURL substringToIndex:originURL.length - 1] : originURL;
+    } else {
+        base = [NSString stringWithFormat:@"https://%@", rawHost ?: host];
+    }
+    addURL([base stringByAppendingString:@"/favicon.ico"]);
+    addURL([base stringByAppendingString:@"/favicon.svg"]);
+    addURL([base stringByAppendingString:@"/icon.svg"]);
+    addURL([base stringByAppendingString:@"/apple-touch-icon.png"]);
+
+    BOOL allowHtmlFallback = (!pageCandidates || pageCandidates.count == 0);
     CKFavTryCandidates(list, 0, ^(NSString * _Nullable dataUrl) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [gFavInFlight removeObject:host];
-            if (dataUrl.length) {
-                gFavCache[host] = dataUrl;
-                [gFavMissed removeObject:host];
-                CKFavScheduleSave();
-                completion(dataUrl);
-            } else {
-                [gFavMissed addObject:host];
-                completion(nil);
+        if (dataUrl.length || !allowHtmlFallback) {
+            CKFavFinishHost(host, dataUrl);
+            return;
+        }
+        // Direct probes missed: fetch HTML <head> to discover <link rel="icon"> on CDN/custom paths.
+        NSURL *pageURL = [NSURL URLWithString:[base stringByAppendingString:@"/"]];
+        if (!pageURL) { CKFavFinishHost(host, nil); return; }
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:pageURL];
+        [req setValue:@"text/html,application/xhtml+xml;q=0.9,*/*;q=0.5" forHTTPHeaderField:@"Accept"];
+        [[CKFavSession() dataTaskWithRequest:req completionHandler:^(NSData * _Nullable htmlData, NSURLResponse * _Nullable resp, NSError * _Nullable err) {
+            if (err || !htmlData.length) { CKFavFinishHost(host, nil); return; }
+            NSArray<NSString *> *htmlCands = CKFavParseHTMLLinks(htmlData, resp.URL ?: pageURL);
+            NSMutableArray<NSString *> *fresh = [NSMutableArray array];
+            for (NSString *c in htmlCands) {
+                if (![seen containsObject:c]) [fresh addObject:c];
             }
-        });
+            if (!fresh.count) { CKFavFinishHost(host, nil); return; }
+            CKFavTryCandidates(fresh, 0, ^(NSString * _Nullable htmlIcon) {
+                CKFavFinishHost(host, htmlIcon);
+            });
+        }] resume];
     });
 }
 

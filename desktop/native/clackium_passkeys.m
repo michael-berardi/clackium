@@ -588,7 +588,12 @@ WKUserScript *CKPasskeyUserScript(void) {
         @"const fnGet=o=>o&&o.publicKey?callNative('get',o):(origGet?origGet(o):Promise.reject(new DOMException('Unsupported','NotSupportedError')));"
         @"if(creds){try{Object.defineProperty(creds,'create',{value:fnCreate,configurable:true,writable:true});Object.defineProperty(creds,'get',{value:fnGet,configurable:true,writable:true});}catch(e){try{creds.create=fnCreate;creds.get=fnGet;}catch(e2){}}}"
         @"})();";
-    return [[WKUserScript alloc] initWithSource:js injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
+    static WKUserScript *cached = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cached = [[WKUserScript alloc] initWithSource:js injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
+    });
+    return cached;
 }
 
 // ---- Zero-PIN Saved Passwords Vault (macOS Keychain + Chrome Login Data Offline Import + Apple CSV Import) ----
@@ -833,7 +838,12 @@ WKUserScript *CKAutofillUserScript(void) {
         @"curInput=t;try{post({op:'query',nonce});}catch(err){}}},true);"
         @"document.addEventListener('focusout',()=>later(hide,180),true);"
         @"})();";
-    return [[WKUserScript alloc] initWithSource:js injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
+    static WKUserScript *cached = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cached = [[WKUserScript alloc] initWithSource:js injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
+    });
+    return cached;
 }
 
 // Last real mouse press, so a script posting 'fill' by itself gets nothing.

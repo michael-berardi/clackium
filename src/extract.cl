@@ -35,13 +35,17 @@ fn is_hidden(doc: &Document, id: usize) -> bool {
     if matches!(tag.as_str(), "head" | "script" | "style" | "noscript" | "template" | "svg" | "iframe" | "object" | "canvas" | "title" | "meta" | "link") {
         return true;
     }
-    if doc.has_attr(id, "hidden") || attr(doc, id, "aria-hidden") == "true" {
+    if doc.has_attr(id, "hidden") || doc.get_attr_str(id, "aria-hidden") == Some("true") {
         return true;
     }
-    if tag == "input" && attr(doc, id, "type").to_lowercase() == "hidden" {
+    if tag == "input" && doc.get_attr_str(id, "type").map_or(false, |t| t.eq_ignore_ascii_case("hidden")) {
         return true;
     }
-    let style: String = attr(doc, id, "style").to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+    let raw = doc.get_attr_str(id, "style").unwrap_or("");
+    if !raw.contains(":") {
+        return false;
+    }
+    let style: String = raw.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
     style.contains("display:none") || style.contains("visibility:hidden")
 }
 
@@ -65,7 +69,7 @@ fn is_boilerplate(doc: &Document, id: usize) -> bool {
     if matches!(role.as_str(), "navigation" | "banner" | "contentinfo" | "complementary" | "search") {
         return true;
     }
-    tag == "header" && elements(doc, id).iter().all(|n| doc.nodes[*n].tag != "h1")
+    tag == "header" && doc.find_tag(id, "h1").is_none()
 }
 
 fn visible_len(doc: &Document, id: usize) -> usize {
@@ -93,6 +97,31 @@ fn main_root(doc: &Document) -> usize {
     let articles: Vec<usize> = all.iter().copied().filter(|n| doc.nodes[*n].tag == "article" && !inside_hidden(doc, *n)).collect::<Vec<usize>>();
     if articles.len() == 1 && visible_len(doc, articles[0]) >= 140 {
         return articles[0];
+    }
+    // Visible and linked text of every element in one pass, children before parents.
+    let mut shown: Vec<usize> = vec![0; doc.nodes.len()];
+    let mut anchored: Vec<usize> = vec![0; doc.nodes.len()];
+    let mut order = all.clone();
+    order.insert(0, body);
+    for n in order.iter().rev() {
+        let mut total: usize = 0;
+        let mut linked: usize = 0;
+        for c in doc.nodes[*n].children.iter() {
+            let child = &doc.nodes[*c];
+            if child.kind == NodeKind::Text {
+                total += child.text.trim().len();
+            } else if child.kind == NodeKind::Element {
+                if !is_hidden(doc, *c) {
+                    total += shown[*c];
+                }
+                linked += anchored[*c];
+                if child.tag == "a" {
+                    linked += shown[*c];
+                }
+            }
+        }
+        shown[*n] = total;
+        anchored[*n] = linked;
     }
     let mut scores: Vec<f64> = Vec::new();
     for _ in 0..doc.nodes.len() {
@@ -132,13 +161,8 @@ fn main_root(doc: &Document) -> usize {
                 break;
             }
         }
-        let mut linked: usize = 0;
-        for a in elements(doc, *n) {
-            if doc.nodes[a].tag == "a" {
-                linked += visible_len(doc, a);
-            }
-        }
-        let total = visible_len(doc, *n).max(1);
+        let linked = anchored[*n];
+        let total = shown[*n].max(1);
         score = score * (1.0 - (linked.min(total) as f64 / total as f64));
         scores[*n] = score;
         if score > best_score {
@@ -329,7 +353,7 @@ fn colspan(doc: &Document, cell: usize) -> usize {
 
 /// False when the table is only layout and was not rendered as a grid.
 fn render_table(doc: &Document, id: usize, ctx: &Ctx, out: &mut Vec<String>) -> bool {
-    if attr(doc, id, "role") == "presentation" || elements(doc, id).iter().any(|n| doc.nodes[*n].tag == "table") {
+    if attr(doc, id, "role") == "presentation" || doc.find_tag(id, "table").is_some() {
         return false;
     }
     let mut grid: Vec<Vec<String>> = Vec::new();
@@ -1227,18 +1251,16 @@ fn spec_value(doc: &Document, node: usize, spec: &serde_json::Value, base: &str,
     if selector.trim().is_empty() {
         found.push(node);
     } else {
-        if !crate::css::is_valid_selector(&selector) {
-            return Err(format!("invalid selector: {}", selector));
-        }
-        if all {
-            found = crate::css::query_selector_all(doc, node, &selector);
-        } else if let Some(n) = crate::css::query_selector(doc, node, &selector) {
-            found.push(n);
-        }
+        found = match crate::css::try_query(doc, node, &selector, all) {
+            Some(f) => f,
+            None => return Err(format!("invalid selector: {}", selector)),
+        };
     }
+    // Compiled for the first value that needs it, then shared by the rest.
+    let mut re: Option<Regex> = None;
     let mut values: Vec<serde_json::Value> = Vec::new();
     for n in found {
-        values.push(node_value(doc, n, spec, &attr_name, base, depth)?);
+        values.push(node_value(doc, n, spec, &attr_name, base, depth, &mut re)?);
         if !all {
             break;
         }
@@ -1252,7 +1274,7 @@ fn spec_value(doc: &Document, node: usize, spec: &serde_json::Value, base: &str,
     }
 }
 
-fn node_value(doc: &Document, n: usize, spec: &serde_json::Value, attr_name: &str, base: &str, depth: usize) -> Result<serde_json::Value, String> {
+fn node_value(doc: &Document, n: usize, spec: &serde_json::Value, attr_name: &str, base: &str, depth: usize, cache: &mut Option<Regex>) -> Result<serde_json::Value, String> {
     if let Some(fields) = spec.get("fields") {
         return spec_fields(doc, n, fields, base, depth + 1);
     }
@@ -1282,7 +1304,13 @@ fn node_value(doc: &Document, n: usize, spec: &serde_json::Value, attr_name: &st
         squash(&doc.text_content(n))
     };
     if let Some(pattern) = spec_str(spec, "regex") {
-        let re = regex_compile(&pattern)?;
+        if cache.is_none() {
+            *cache = Some(regex_compile(&pattern)?);
+        }
+        let re = match cache {
+            Some(re) => re,
+            None => return Err(format!("invalid regex: {}", pattern)),
+        };
         if let Some(with) = spec_str(spec, "replace") {
             value = regex_replace(&re, &value, &with)?;
         } else {

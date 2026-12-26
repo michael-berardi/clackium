@@ -245,6 +245,7 @@ impl Parser {
             let f = self.peek();
             if f == 'i' || f == 'I' {
                 s.insensitive = true;
+                s.value = s.value.to_lowercase();
                 self.i += 1;
             } else if f == 's' || f == 'S' {
                 self.i += 1;
@@ -366,6 +367,27 @@ fn siblings(doc: &Document, id: usize, same_tag: bool) -> Vec<usize> {
     out
 }
 
+/// Position of `id` among its element siblings and how many there are, without a list.
+fn place(doc: &Document, id: usize, same_tag: bool) -> (usize, usize) {
+    let mut at: usize = 0;
+    let mut len: usize = 0;
+    match doc.nodes[id].parent {
+        Some(p) => {
+            for c in doc.nodes[p].children.iter() {
+                let n = &doc.nodes[*c];
+                if n.kind == NodeKind::Element && (!same_tag || n.tag == doc.nodes[id].tag) {
+                    if *c == id {
+                        at = len;
+                    }
+                    len += 1;
+                }
+            }
+        }
+        None => len = 1,
+    }
+    (at, len)
+}
+
 fn position(list: &Vec<usize>, id: usize) -> usize {
     for (i, x) in list.iter().enumerate() {
         if *x == id {
@@ -376,22 +398,24 @@ fn position(list: &Vec<usize>, id: usize) -> usize {
 }
 
 fn attr_matches(doc: &Document, id: usize, s: &Simple) -> bool {
-    let actual = match doc.get_attr(id, &s.name) {
+    let actual = match doc.get_attr_str(id, &s.name) {
         Some(v) => v,
         None => return false,
     };
     if s.op == ' ' {
         return true;
     }
-    let v = if s.insensitive { actual.to_lowercase() } else { actual };
-    let w = if s.insensitive { s.value.to_lowercase() } else { s.value.clone() };
+    let lower = if s.insensitive { actual.to_lowercase() } else { String::new() };
+    let v: &str = if s.insensitive { lower.as_str() } else { actual };
+    // Already lower-cased by the parser when insensitive.
+    let w: &str = s.value.as_str();
     match s.op {
         '=' => v == w,
         '~' => v.split_whitespace().any(|t| t == w),
-        '|' => v == w || v.starts_with(&format!("{}-", w)),
-        '^' => !w.is_empty() && v.starts_with(&w),
-        '$' => !w.is_empty() && v.ends_with(&w),
-        '*' => !w.is_empty() && v.contains(&w),
+        '|' => v.strip_prefix(w).map_or(false, |rest| rest.is_empty() || rest.starts_with("-")),
+        '^' => !w.is_empty() && v.starts_with(w),
+        '$' => !w.is_empty() && v.ends_with(w),
+        '*' => !w.is_empty() && v.contains(w),
         _ => false,
     }
 }
@@ -416,21 +440,21 @@ fn is_disabled(doc: &Document, id: usize) -> bool {
 }
 
 fn pseudo_matches(doc: &Document, id: usize, s: &Simple) -> bool {
-    let tag = doc.nodes[id].tag.clone();
+    let tag = doc.nodes[id].tag.as_str();
     match s.name.as_str() {
         "root" | "scope" => element_parent(doc, id).is_none(),
-        "first-child" => position(&siblings(doc, id, false), id) == 0,
+        "first-child" => place(doc, id, false).0 == 0,
         "last-child" => {
-            let l = siblings(doc, id, false);
-            position(&l, id) + 1 == l.len()
+            let (at, len) = place(doc, id, false);
+            at + 1 == len
         }
-        "only-child" => siblings(doc, id, false).len() == 1,
-        "first-of-type" => position(&siblings(doc, id, true), id) == 0,
+        "only-child" => place(doc, id, false).1 == 1,
+        "first-of-type" => place(doc, id, true).0 == 0,
         "last-of-type" => {
-            let l = siblings(doc, id, true);
-            position(&l, id) + 1 == l.len()
+            let (at, len) = place(doc, id, true);
+            at + 1 == len
         }
-        "only-of-type" => siblings(doc, id, true).len() == 1,
+        "only-of-type" => place(doc, id, true).1 == 1,
         "empty" => doc.nodes[id].children.iter().all(|c| doc.nodes[*c].kind == NodeKind::Comment),
         "checked" => {
             if tag == "option" {
@@ -441,16 +465,15 @@ fn pseudo_matches(doc: &Document, id: usize, s: &Simple) -> bool {
             }
         }
         "disabled" => is_disabled(doc, id),
-        "enabled" => matches!(tag.as_str(), "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset") && !is_disabled(doc, id),
+        "enabled" => matches!(tag, "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset") && !is_disabled(doc, id),
         "contains" => doc.text_content(id).contains(&s.value),
         _ => false,
     }
 }
 
 fn nth_matches(doc: &Document, id: usize, s: &Simple) -> bool {
-    let list = siblings(doc, id, s.name.ends_with("of-type"));
-    let at = position(&list, id);
-    let index: i64 = if s.name.starts_with("nth-last") { (list.len() - at) as i64 } else { (at + 1) as i64 };
+    let (at, len) = place(doc, id, s.name.ends_with("of-type"));
+    let index: i64 = if s.name.starts_with("nth-last") { (len - at) as i64 } else { (at + 1) as i64 };
     if s.a == 0 {
         return index == s.b;
     }
@@ -481,7 +504,7 @@ fn simple_matches(doc: &Document, id: usize, s: &Simple) -> bool {
     match s.kind {
         Kind::Universal => true,
         Kind::Tag => doc.nodes[id].tag.eq_ignore_ascii_case(&s.name),
-        Kind::Id => doc.id_attr(id) == Some(s.name.clone()),
+        Kind::Id => doc.get_attr_str(id, "id") == Some(s.name.as_str()),
         Kind::Class => doc.has_class(id, &s.name),
         Kind::Attribute => attr_matches(doc, id, s),
         Kind::Pseudo => pseudo_matches(doc, id, s),
@@ -559,16 +582,46 @@ pub fn matches_selector(doc: &Document, node_id: usize, selector: &str) -> bool 
 
 /// First matching descendant of `root` in document order; None also for an invalid selector.
 pub fn query_selector(doc: &Document, root: usize, selector: &str) -> Option<usize> {
-    let list = match compile(selector) {
-        Some(l) => l,
-        None => return None,
-    };
-    for n in doc.descendants(root) {
-        if doc.nodes[n].kind == NodeKind::Element && list_matches(doc, n, &list) {
+    match compile(selector) {
+        Some(list) => first_match(doc, root, &list),
+        None => None,
+    }
+}
+
+/// Walks in document order and stops at the first match.
+fn first_match(doc: &Document, root: usize, list: &Vec<Complex>) -> Option<usize> {
+    if root >= doc.nodes.len() {
+        return None;
+    }
+    let mut stack: Vec<usize> = Vec::new();
+    for c in doc.nodes[root].children.iter().rev() {
+        stack.push(*c);
+    }
+    while let Some(n) = stack.pop() {
+        if doc.nodes[n].kind == NodeKind::Element && list_matches(doc, n, list) {
             return Some(n);
+        }
+        for c in doc.nodes[n].children.iter().rev() {
+            stack.push(*c);
         }
     }
     None
+}
+
+/// The first match, or every match, from one parse; None for an invalid selector.
+pub fn try_query(doc: &Document, root: usize, selector: &str, all: bool) -> Option<Vec<usize>> {
+    let list = compile(selector)?;
+    let mut out: Vec<usize> = Vec::new();
+    if all {
+        for n in doc.descendants(root) {
+            if doc.nodes[n].kind == NodeKind::Element && list_matches(doc, n, &list) {
+                out.push(n);
+            }
+        }
+    } else if let Some(n) = first_match(doc, root, &list) {
+        out.push(n);
+    }
+    Some(out)
 }
 
 pub fn query_selector_all(doc: &Document, root: usize, selector: &str) -> Vec<usize> {

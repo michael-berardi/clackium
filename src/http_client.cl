@@ -266,13 +266,14 @@ fn crawl_one(url: String, depth: usize, timeout_ms: i64, format: String, mut jar
     }
     let doc = crate::html::parse_html(&res.body);
     page.title = doc.title();
+    let mut found: std::collections::HashSet<String> = std::collections::HashSet::new();
     for i in 0..doc.nodes.len() {
         if !doc.nodes[i].tag.eq_ignore_ascii_case("a") {
             continue;
         }
         if let Some(href) = doc.get_attr(doc.nodes[i].id, "href") {
             let link = without_fragment(&crate::html::resolve_url(&res.final_url, href.trim()));
-            if (link.starts_with("http://") || link.starts_with("https://")) && !page.links.contains(&link) {
+            if (link.starts_with("http://") || link.starts_with("https://")) && found.insert(link.clone()) {
                 page.links.push(link);
             }
         }
@@ -303,7 +304,9 @@ pub fn crawl(start_url: &str, opts: &CrawlOptions, jar: Option<&crate::cookies::
     let start = without_fragment(start_url);
     let width = std::cmp::min(std::cmp::max(opts.concurrency, 1), 32);
     let mut origin = origin_of(&start);
-    let mut seen: Vec<String> = vec![start.clone()];
+    let base_jar = std::sync::Arc::new(base_jar);
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    seen.insert(start.clone());
     let mut frontier: Vec<String> = vec![start.clone()];
     let mut pages: Vec<Page> = Vec::new();
     let mut depth: usize = 0;
@@ -311,40 +314,55 @@ pub fn crawl(start_url: &str, opts: &CrawlOptions, jar: Option<&crate::cookies::
         let mut next: Vec<String> = Vec::new();
         let mut at: usize = 0;
         while at < frontier.len() && pages.len() < opts.max_pages {
-            let take = std::cmp::min(std::cmp::min(width, frontier.len() - at), opts.max_pages - pages.len());
+            // At most `width` workers take the next URL as soon as they are free.
+            let take = std::cmp::min(frontier.len() - at, opts.max_pages - pages.len());
+            let queue: std::sync::Arc<Vec<String>> = std::sync::Arc::new(frontier[at..at + take].to_vec());
+            let cursor = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let mut handles = Vec::new();
-            for i in at..at + take {
-                let url = frontier[i].clone();
+            for _ in 0..std::cmp::min(width, take) {
+                let urls = queue.clone();
+                let next_url = cursor.clone();
                 let format = opts.format.clone();
                 let timeout = opts.timeout_ms;
                 let cookies = base_jar.clone();
                 let d = depth;
-                handles.push(std::thread::spawn(move || crawl_one(url, d, timeout, format, cookies)));
+                handles.push(std::thread::spawn(move || {
+                    let mut done: Vec<(usize, Page)> = Vec::new();
+                    loop {
+                        let i = next_url.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if i >= urls.len() {
+                            break;
+                        }
+                        let jar: crate::cookies::CookieJar = (*cookies).clone();
+                        done.push((i, crawl_one(urls[i].clone(), d, timeout, format.clone(), jar)));
+                    }
+                    done
+                }));
             }
             at += take;
+            let mut batch: Vec<(usize, Page)> = Vec::new();
             for h in handles {
-                let page = match h.join() {
-                    Ok(p) => p,
-                    Err(_) => {
-                        eprintln!("clackium: crawl worker failed at depth {}", depth);
-                        continue;
-                    }
-                };
+                match h.join() {
+                    Ok(done) => batch.extend(done),
+                    Err(_) => eprintln!("clackium: crawl worker failed at depth {}", depth),
+                }
+            }
+            // Results are read in frontier order, whatever order they arrived in.
+            batch.sort_by_key(|p| p.0);
+            for (_, page) in batch {
                 // The start page may redirect to its canonical origin.
                 if depth == 0 && page.ok {
                     origin = origin_of(&page.final_url);
                 }
                 let landed = without_fragment(&page.final_url);
-                if !seen.contains(&landed) {
-                    seen.push(landed);
-                }
+                seen.insert(landed);
                 if depth < opts.max_depth {
                     for link in &page.links {
                         if opts.same_origin && origin_of(link) != origin {
                             continue;
                         }
                         if !seen.contains(link) {
-                            seen.push(link.clone());
+                            seen.insert(link.clone());
                             next.push(link.clone());
                         }
                     }

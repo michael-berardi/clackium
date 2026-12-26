@@ -5,6 +5,16 @@ use crate::dom::{Attr, Document, NodeKind};
 const MAX_DEPTH: usize = 512;
 
 fn named_entity(name: &str) -> Option<u32> {
+    // The common ones first, before the Latin-1 scan.
+    match name {
+        "amp" => return Some(38),
+        "lt" => return Some(60),
+        "gt" => return Some(62),
+        "quot" => return Some(34),
+        "apos" => return Some(39),
+        "nbsp" => return Some(160),
+        _ => {}
+    }
     let latin1 = "nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml";
     for (i, n) in latin1.split_whitespace().enumerate() {
         if n == name {
@@ -229,8 +239,8 @@ impl Builder {
         }
     }
 
-    fn current_tag(&self) -> String {
-        self.doc.nodes[self.current()].tag.clone()
+    fn current_tag(&self) -> &str {
+        self.doc.nodes[self.current()].tag.as_str()
     }
 
     fn ensure_html(&mut self, attrs: Vec<Attr>) {
@@ -277,12 +287,12 @@ impl Builder {
         let mut i = self.stack.len();
         while i > 0 {
             i -= 1;
-            let tag = self.doc.nodes[self.stack[i]].tag.clone();
-            if targets.contains(&tag.as_str()) {
+            let tag = self.doc.nodes[self.stack[i]].tag.as_str();
+            if targets.contains(&tag) {
                 self.stack.truncate(i);
                 return true;
             }
-            if stops.contains(&tag.as_str()) || tag == "html" || tag == "body" {
+            if stops.contains(&tag) || tag == "html" || tag == "body" {
                 return false;
             }
         }
@@ -313,7 +323,7 @@ impl Builder {
             self.close_in_scope(&["a"], &["table", "td", "th", "div", "li", "template"]);
         } else if tag == "button" {
             self.close_in_scope(&["button"], &["form", "table", "template"]);
-        } else if is_heading(tag) && is_heading(&self.current_tag()) {
+        } else if is_heading(tag) && is_heading(self.current_tag()) {
             self.stack.pop();
         }
     }
@@ -363,8 +373,8 @@ impl Builder {
         let mut i = self.stack.len();
         while i > 0 {
             i -= 1;
-            let t = self.doc.nodes[self.stack[i]].tag.clone();
-            if t == tag || (is_heading(tag) && is_heading(&t)) {
+            let t = self.doc.nodes[self.stack[i]].tag.as_str();
+            if t == tag || (is_heading(tag) && is_heading(t)) {
                 self.stack.truncate(i);
                 return;
             }
@@ -434,10 +444,12 @@ fn starts_at(s: &Vec<char>, at: usize, lit: &str) -> bool {
     true
 }
 
+/// `lit` starts with punctuation, so most positions are ruled out by one compare.
 fn find_from(s: &Vec<char>, from: usize, lit: &str) -> usize {
+    let first = lit.chars().next().unwrap_or('<');
     let mut i = from;
     while i < s.len() {
-        if starts_at(s, i, lit) {
+        if s[i] == first && starts_at(s, i, lit) {
             return i;
         }
         i += 1;
@@ -504,6 +516,7 @@ pub fn parse_html(input: &str) -> Document {
             j += 1;
         }
         let mut attrs: Vec<Attr> = Vec::new();
+        // Only a tag with many attributes pays for a set of their names.
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut self_closing = false;
         let mut closed = false;
@@ -553,8 +566,19 @@ pub fn parse_html(input: &str) -> Document {
                     }
                 }
             }
-            if attrs.len() < MAX_ATTRS && seen.insert(name.clone()) {
-                attrs.push(Attr { name: name, value: decode_with(&value, true) });
+            let fresh = if attrs.len() < 8 {
+                !attrs.iter().any(|a| a.name == name)
+            } else {
+                if seen.is_empty() {
+                    for a in attrs.iter() {
+                        seen.insert(a.name.clone());
+                    }
+                }
+                seen.insert(name.clone())
+            };
+            if attrs.len() < MAX_ATTRS && fresh {
+                let value = if value.contains("&") { decode_with(&value, true) } else { value };
+                attrs.push(Attr { name: name, value: value });
             }
         }
         i = j;

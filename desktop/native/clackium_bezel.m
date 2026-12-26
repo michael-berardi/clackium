@@ -34,6 +34,7 @@ extern WKUserScript *CKWebAppDetectorUserScript(void);
 extern NSArray<NSDictionary *> *CKWebAppList(void);
 extern NSDictionary *CKWebAppInstallSync(NSDictionary *opts);
 extern BOOL CKWebAppOpen(NSString *idOrName);
+extern BOOL CKWebAppReveal(NSString *idOrName);
 extern NSDictionary *CKWebAppRemove(NSString *idOrName);
 extern NSDictionary *CKWebAppRefreshAll(void);
 extern WKUserScript *CKPasskeyUserScript(void);
@@ -48,6 +49,9 @@ extern NSString * _Nullable CKFaviconCachedForHost(NSString * _Nullable host);
 extern NSString * _Nullable CKFaviconCachedForURL(NSString * _Nullable urlStr);
 extern void CKFaviconResolveForHost(NSString * _Nullable rawHost, NSString * _Nullable originURL, NSArray<NSString *> * _Nullable pageCandidates, BOOL forceRefresh, void (^completion)(NSString * _Nullable dataUrl));
 extern void CKFaviconPrefetchForURL(NSString *urlStr, void (^completion)(NSString * _Nullable dataUrl));
+extern void CKFaviconWarmLoadAsync(void);
+extern void CKFaviconPinHosts(NSArray<NSString *> * _Nullable hosts);
+extern NSDictionary<NSString *, NSString *> *CKFaviconCacheSnapshot(void);
 extern void CKUpdaterInstallAndRelaunch(NSString *repo, NSString *version, void (^onStatus)(NSString *stage, double progress, NSString *status), void (^onBeforeRelaunch)(void), void (^onError)(NSString *errMsg));
 
 static NSString *CKSafariUserAgent(void) {
@@ -67,7 +71,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKVersion = @"0.2.9";
+static NSString *const CKVersion = @"0.3.0";
 static NSString *const CKDefaultRepo = @"michael-berardi/clackium";
 static NSString *const CKBridgeExtensionId = @"olmfodaelmnacdidmenfknoojoifchbl";
 
@@ -362,6 +366,13 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
 
 // ---- Main Native Controller ----
 
+// Click-through native Liquid Glass pill for instant bookmark feedback over any live page or Start Page.
+@interface CKGlassBannerView : NSVisualEffectView
+@end
+@implementation CKGlassBannerView
+- (NSView * _Nullable)hitTest:(NSPoint)point { (void)point; return nil; }
+@end
+
 @interface CKBezelController : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate>
 @property(nonatomic, weak, nullable) NSWindow *bezelWindow;
 @property(nonatomic, weak, nullable) WKWebView *chromeWebView;
@@ -411,6 +422,11 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
 @property(nonatomic, copy, nullable) void (^onShieldReady)(void);
 
 @property(nonatomic, strong) NSMutableArray<NSDictionary *> *bookmarks;
+@property(nonatomic, strong) NSMutableArray<NSString *> *bookmarkFolders;
+@property(nonatomic, strong) WKProcessPool *sharedProcessPool;
+@property(nonatomic, strong, nullable) CKGlassBannerView *glassBanner;
+@property(nonatomic) NSUInteger glassBannerSeq;
+@property(nonatomic, copy, nullable) NSString *lastTabsEmitJSON;
 @property(nonatomic, strong) NSMutableArray<NSDictionary *> *history;
 @property(nonatomic, strong) NSMutableArray<NSMutableDictionary *> *downloads;
 @property(nonatomic, strong) NSMapTable<WKDownload *, NSMutableDictionary *> *activeDownloads;
@@ -455,6 +471,9 @@ static CKBezelController * _Nullable gCtrl = nil;
     _profileBoot = (getenv("CLACKIUM_PROFILE_BOOT") != NULL);
     _bootT0 = CFAbsoluteTimeGetCurrent();
     _bookmarks = [NSMutableArray new];
+    _bookmarkFolders = [NSMutableArray new];
+    _sharedProcessPool = [WKProcessPool new];
+    CKFaviconWarmLoadAsync();
     _history = [NSMutableArray new];
     _downloads = [NSMutableArray new];
     _activeDownloads = [NSMapTable strongToStrongObjectsMapTable];
@@ -545,11 +564,20 @@ static CKBezelController * _Nullable gCtrl = nil;
         __weak CKBezelController *wself = self;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             id bm = CKReadJSONFile([dir stringByAppendingPathComponent:@"bookmarks.json"]);
+            id bf = CKReadJSONFile([dir stringByAppendingPathComponent:@"bookmark_folders.json"]);
             id hi = CKReadJSONFile([dir stringByAppendingPathComponent:@"history.json"]);
             id dl = CKReadJSONFile([dir stringByAppendingPathComponent:@"downloads.json"]);
+            NSDictionary *favs = CKFaviconCacheSnapshot();
             dispatch_async(dispatch_get_main_queue(), ^{
                 CKBezelController *st = wself;
                 if (!st) return;
+                if ([bf isKindOfClass:NSArray.class]) {
+                    for (id f in bf) {
+                        if ([f isKindOfClass:NSString.class] && [(NSString *)f length] && ![st.bookmarkFolders containsObject:f]) {
+                            [st.bookmarkFolders addObject:f];
+                        }
+                    }
+                }
                 if ([bm isKindOfClass:NSArray.class]) {
                     NSMutableSet *seenU = [NSMutableSet new];
                     for (NSDictionary *x in st.bookmarks) if (x[@"url"]) [seenU addObject:x[@"url"]];
@@ -557,6 +585,8 @@ static CKBezelController * _Nullable gCtrl = nil;
                         if ([it isKindOfClass:NSDictionary.class] && it[@"url"] && ![seenU containsObject:it[@"url"]]) {
                             [st.bookmarks addObject:it];
                             [seenU addObject:it[@"url"]];
+                            NSString *fld = [it[@"folder"] isKindOfClass:NSString.class] ? it[@"folder"] : @"";
+                            if (fld.length && ![st.bookmarkFolders containsObject:fld]) [st.bookmarkFolders addObject:fld];
                         }
                     }
                 }
@@ -576,9 +606,17 @@ static CKBezelController * _Nullable gCtrl = nil;
                     }
                 }
                 st.dataLoaded = YES;
+                [st syncPinnedFaviconHosts];
                 if (st.readyForEvents) {
-                    [st emitPartialState:@{@"bookmarks": [st.bookmarks copy], @"history": [st.history copy], @"downloads": [st.downloads copy]}];
+                    [st emitPartialState:@{
+                        @"bookmarks": [st bookmarksSnapshot],
+                        @"bookmarkFolders": [st.bookmarkFolders copy],
+                        @"history": [st historySnapshot],
+                        @"downloads": [st.downloads copy],
+                        @"favicons": favs ?: @{}
+                    }];
                 }
+                [st prefetchBookmarkFavicons];
             });
         });
     }
@@ -708,6 +746,116 @@ static CKBezelController * _Nullable gCtrl = nil;
     NSString *path = [CKDataDir() stringByAppendingPathComponent:@"bookmarks.json"];
     NSArray *snap = [self.bookmarks copy];
     dispatch_async(self.ioQueue, ^{ CKWriteJSONFile(path, snap); });
+}
+
+- (void)saveBookmarkFolders {
+    if (self.selfWebApp || self.privateMode || !self.dataLoaded) return;
+    NSString *path = [CKDataDir() stringByAppendingPathComponent:@"bookmark_folders.json"];
+    NSArray *snap = [self.bookmarkFolders copy];
+    dispatch_async(self.ioQueue, ^{ CKWriteJSONFile(path, snap); });
+}
+
+- (void)syncPinnedFaviconHosts {
+    NSMutableArray<NSString *> *hosts = [NSMutableArray arrayWithCapacity:self.bookmarks.count];
+    for (NSDictionary *b in self.bookmarks) {
+        NSString *u = [b[@"url"] isKindOfClass:NSString.class] ? b[@"url"] : nil;
+        NSURL *parsed = u.length ? [NSURL URLWithString:u] : nil;
+        if (parsed.host.length) [hosts addObject:parsed.host];
+    }
+    CKFaviconPinHosts(hosts);
+}
+
+- (void)showGlassBannerAdded:(BOOL)added title:(NSString *)pageTitle {
+    NSWindow *win = self.bezelWindow;
+    NSView *cv = win.contentView;
+    if (!win || !cv) return;
+    self.glassBannerSeq++;
+    NSUInteger seq = self.glassBannerSeq;
+    if (self.glassBanner) {
+        [self.glassBanner removeFromSuperview];
+        self.glassBanner = nil;
+    }
+    NSString *heading = added ? @"Added to Bookmarks" : @"Removed from Bookmarks";
+    NSString *sub = (pageTitle.length > 0 && ![pageTitle isEqualToString:@"about:blank"]) ? pageTitle : @"";
+    if (sub.length > 34) sub = [[sub substringToIndex:33] stringByAppendingString:@"…"];
+
+    CKGlassBannerView *pill = [[CKGlassBannerView alloc] initWithFrame:NSZeroRect];
+    pill.material = self.systemIsDark ? NSVisualEffectMaterialHUDWindow : NSVisualEffectMaterialPopover;
+    pill.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+    pill.state = NSVisualEffectStateActive;
+    pill.wantsLayer = YES;
+    pill.layer.cornerRadius = 18.0;
+    pill.layer.masksToBounds = YES;
+    pill.layer.borderWidth = 1.0;
+    pill.layer.borderColor = self.systemIsDark
+        ? [NSColor colorWithWhite:1.0 alpha:0.20].CGColor
+        : [NSColor colorWithWhite:0.0 alpha:0.12].CGColor;
+
+    NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(13, 10, 16, 16)];
+    if (@available(macOS 11.0, *)) {
+        NSImage *sym = [NSImage imageWithSystemSymbolName:(added ? @"star.fill" : @"star") accessibilityDescription:heading];
+        NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:13 weight:NSFontWeightSemibold];
+        iv.image = [sym imageWithSymbolConfiguration:cfg];
+        iv.contentTintColor = added
+            ? [NSColor colorWithSRGBRed:1.0 green:0.78 blue:0.24 alpha:1.0]
+            : (self.systemIsDark ? [NSColor colorWithWhite:0.78 alpha:1.0] : [NSColor colorWithWhite:0.35 alpha:1.0]);
+    }
+    [pill addSubview:iv];
+
+    NSTextField *lbl = [NSTextField labelWithString:heading];
+    lbl.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
+    lbl.textColor = self.systemIsDark ? [NSColor colorWithWhite:0.97 alpha:1.0] : [NSColor colorWithWhite:0.10 alpha:1.0];
+    [lbl sizeToFit];
+
+    CGFloat w = 36 + ceil(lbl.frame.size.width) + 16;
+    CGFloat h = 36;
+    lbl.frame = NSMakeRect(34, floor((h - lbl.frame.size.height) * 0.5), ceil(lbl.frame.size.width) + 2, ceil(lbl.frame.size.height));
+    [pill addSubview:lbl];
+
+    if (sub.length) {
+        NSTextField *subLbl = [NSTextField labelWithString:sub];
+        subLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
+        subLbl.textColor = self.systemIsDark ? [NSColor colorWithWhite:0.72 alpha:0.9] : [NSColor colorWithWhite:0.42 alpha:0.95];
+        [subLbl sizeToFit];
+        CGFloat sw = MIN(ceil(subLbl.frame.size.width) + 2, 180.0);
+        subLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+        subLbl.frame = NSMakeRect(34 + ceil(lbl.frame.size.width) + 8, floor((h - subLbl.frame.size.height) * 0.5), sw, ceil(subLbl.frame.size.height));
+        [pill addSubview:subLbl];
+        w += 8 + sw;
+    }
+
+    CGFloat leftBase = (!self.compactMode && !self.selfWebApp) ? 256.0 : 0.0;
+    CGFloat availW = MAX(240.0, cv.bounds.size.width - leftBase);
+    CGFloat px = round(leftBase + (availW - w) * 0.5);
+    CGFloat pyFinal = cv.bounds.size.height - h - 16.0;
+    pill.frame = NSMakeRect(px, pyFinal + 10.0, w, h);
+    pill.alphaValue = 0.0;
+    [cv addSubview:pill positioned:NSWindowAbove relativeTo:nil];
+    self.glassBanner = pill;
+
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.22;
+        ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.22 :1.0 :0.36 :1.0];
+        pill.animator.alphaValue = 1.0;
+        pill.animator.frame = NSMakeRect(px, pyFinal, w, h);
+    } completionHandler:nil];
+
+    __weak CKBezelController *wself = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1850 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        CKBezelController *st = wself;
+        if (!st || st.glassBannerSeq != seq || st.glassBanner != pill) return;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.20;
+            ctx.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+            pill.animator.alphaValue = 0.0;
+            pill.animator.frame = NSMakeRect(px, pyFinal + 8.0, w, h);
+        } completionHandler:^{
+            if (st.glassBanner == pill) {
+                [pill removeFromSuperview];
+                st.glassBanner = nil;
+            }
+        }];
+    });
 }
 
 - (void)saveHistory {
@@ -1398,7 +1546,14 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
 
 - (void)installUserScriptsOnController:(WKUserContentController *)ucc {
     if (!ucc) return;
+    static WKUserScript *ctxScript = nil;
+    static dispatch_once_t ctxOnce;
+    dispatch_once(&ctxOnce, ^{
+        NSString *ctxJS = @"document.addEventListener('contextmenu',function(e){try{var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;var im=e.target&&e.target.closest?e.target.closest('img[src]'):null;window.webkit.messageHandlers.clackiumCtx.postMessage({link:a?a.href:'',img:im?(im.currentSrc||im.src):''});}catch(_){}},true);";
+        ctxScript = [[WKUserScript alloc] initWithSource:ctxJS injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO];
+    });
     [ucc removeAllUserScripts];
+    [ucc addUserScript:ctxScript];
     if (self.shieldEnabled) {
         [ucc addUserScript:CKShieldUserScript()];
     }
@@ -1453,8 +1608,6 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         [ucc addScriptMessageHandler:self name:@"clackiumAutofill"];
         [ucc addScriptMessageHandler:self name:@"clackiumDarkMode"];
         [ucc addScriptMessageHandler:self name:@"clackiumCtx"];
-        NSString *ctxJS = @"document.addEventListener('contextmenu',function(e){try{var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;var im=e.target&&e.target.closest?e.target.closest('img[src]'):null;window.webkit.messageHandlers.clackiumCtx.postMessage({link:a?a.href:'',img:im?(im.currentSrc||im.src):''});}catch(_){}},true);";
-        [ucc addUserScript:[[WKUserScript alloc] initWithSource:ctxJS injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]];
         if (self.shieldEnabled && self.shieldRuleList) {
             [ucc addContentRuleList:self.shieldRuleList];
         }
@@ -1464,6 +1617,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
 
 - (WKWebViewConfiguration *)makeTabConfigForHost:(NSString * _Nullable)host {
     WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
+    cfg.processPool = self.sharedProcessPool;
     cfg.websiteDataStore = self.store;
     cfg.allowsAirPlayForMediaPlayback = YES;
     cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
@@ -1668,7 +1822,9 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
                 tab.blockedCount = 0;
             }
         } else if ([keyPath isEqualToString:@"estimatedProgress"]) {
-            tab.progress = wv.estimatedProgress;
+            double np = wv.estimatedProgress;
+            if (fabs(np - tab.progress) < 0.04 && np > 0.01 && np < 0.99) return;
+            tab.progress = np;
         } else if ([keyPath isEqualToString:@"loading"]) {
             tab.loading = wv.isLoading;
             if (!wv.isLoading) tab.progress = 1.0;
@@ -1676,10 +1832,15 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         if (!self.tabEmitScheduled) {
             self.tabEmitScheduled = YES;
             __weak CKBezelController *wself = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 if (!wself) return;
                 wself.tabEmitScheduled = NO;
-                [wself emitPartialState:@{@"tabs": [wself tabsSnapshot], @"activeTabId": wself.activeTabId ?: @""}];
+                NSDictionary *patch = @{@"tabs": [wself tabsSnapshot], @"activeTabId": wself.activeTabId ?: @""};
+                NSString *json = CKToJSONString(patch);
+                if (![json isEqualToString:wself.lastTabsEmitJSON]) {
+                    wself.lastTabsEmitJSON = json;
+                    if (wself.readyForEvents) bezel_emit_event_to("main", "state", json.UTF8String);
+                }
             });
         }
     }
@@ -1963,7 +2124,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         NSString *cachedNow = CKFaviconCachedForHost(hostNow);
         if (cachedNow.length) tab.favicon = cachedNow;
         __weak CKBezelController *wFav = self;
-        NSString *extractJS = @"(()=>{try{const links=[...document.querySelectorAll('link[rel*=\"icon\" i]')].map(l=>{const sz=parseInt((l.getAttribute('sizes')||'').split('x')[0],10)||0;const rel=(l.rel||'').toLowerCase();const med=(l.media||'').trim();const medBonus=med?(matchMedia(med).matches?80:-120):0;const sc=(rel.includes('apple-touch')?20:0)+(rel.includes('icon')?50:0)+(/svg/i.test(l.type||l.href)?40:0)+Math.min(sz,128)+medBonus;return{href:l.href,sc};}).filter(x=>x.href&&/^https?:|^data:image\\//i.test(x.href));links.sort((a,b)=>b.sc-a.sc);return links.slice(0,5).map(x=>x.href);}catch(_){return [];}})()";
+        NSString *extractJS = @"(()=>{try{const links=[...document.querySelectorAll('link[rel*=\"icon\" i]')].map(l=>{const sz=parseInt((l.getAttribute('sizes')||'').split('x')[0],10)||0;const rel=(l.rel||'').toLowerCase();const med=(l.media||'').trim();const medBonus=med?(matchMedia(med).matches?80:-120):0;if(rel.includes('mask-icon'))return{href:'',sc:-999};const sc=(rel.includes('apple-touch')?20:0)+(rel.includes('icon')?50:0)+(/svg/i.test(l.type||l.href)?40:0)+Math.min(sz,128)+medBonus;return{href:l.href,sc};}).filter(x=>x.href&&/^https?:|^data:image\\//i.test(x.href));links.sort((a,b)=>b.sc-a.sc);return links.slice(0,5).map(x=>x.href);}catch(_){return [];}})()";
         [webView evaluateJavaScript:extractJS completionHandler:^(id res, NSError *err) {
             (void)err;
             NSArray *cands = [res isKindOfClass:NSArray.class] ? (NSArray *)res : @[];
@@ -2330,7 +2491,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
             @"progress": @(t.progress),
             @"canGoBack": @(t.webView.canGoBack),
             @"canGoForward": @(t.webView.canGoForward),
-            @"favicon": t.favicon ?: @"",
+            @"favicon": @"",
             @"blockedCount": @(t.blockedCount),
             @"shieldPaused": @([self isShieldPausedForHost:host]),
             @"darkModeActive": @([self isDarkActiveForHost:host]),
@@ -2362,29 +2523,39 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
 - (void)applyFavicon:(NSString *)dataUrl forHost:(NSString *)rawHost {
     NSString *norm = CKFaviconNormalizeHost(rawHost);
     if (!norm.length || !dataUrl.length) return;
-    BOOL tabChanged = NO;
     for (CKBezelTab *t in self.tabs) {
         NSURL *tu = [NSURL URLWithString:t.url ?: @""];
-        if ([CKFaviconNormalizeHost(tu.host) isEqualToString:norm] && ![t.favicon isEqualToString:dataUrl]) {
-            t.favicon = dataUrl;
-            tabChanged = YES;
-        }
+        if ([CKFaviconNormalizeHost(tu.host) isEqualToString:norm]) t.favicon = dataUrl;
     }
-    NSMutableDictionary *patch = [NSMutableDictionary dictionary];
-    if (tabChanged) patch[@"tabs"] = [self tabsSnapshot];
-    patch[@"bookmarks"] = [self bookmarksSnapshot];
-    patch[@"history"] = [self historySnapshot];
-    [self emitPartialState:patch];
+    // Emit only the tiny delta for this host (~6KB once instead of re-serializing all tabs/bookmarks/history!).
+    [self emitPartialState:@{@"faviconDelta": @{norm: dataUrl}}];
 }
 
 - (void)prefetchBookmarkFavicons {
     if (self.privateMode || self.selfWebApp) return;
-    NSArray *bms = [self.bookmarks copy];
-    NSUInteger limit = MIN((NSUInteger)16, bms.count);
+    NSMutableArray<NSString *> *urls = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenHosts = [NSMutableSet set];
+    for (NSDictionary *b in [self.bookmarks copy]) {
+        NSString *u = [b[@"url"] isKindOfClass:NSString.class] ? b[@"url"] : @"";
+        NSURL *parsed = u.length ? [NSURL URLWithString:u] : nil;
+        NSString *norm = CKFaviconNormalizeHost(parsed.host);
+        if (!norm.length || [seenHosts containsObject:norm]) continue;
+        [seenHosts addObject:norm];
+        if (!CKFaviconCachedForHost(parsed.host).length) [urls addObject:u];
+    }
+    NSUInteger histCount = 0;
+    for (NSDictionary *h in [self.history copy]) {
+        if (histCount >= 24) break;
+        NSString *u = [h[@"url"] isKindOfClass:NSString.class] ? h[@"url"] : @"";
+        NSURL *parsed = u.length ? [NSURL URLWithString:u] : nil;
+        NSString *norm = CKFaviconNormalizeHost(parsed.host);
+        if (!norm.length || [seenHosts containsObject:norm]) continue;
+        [seenHosts addObject:norm];
+        histCount++;
+        if (!CKFaviconCachedForHost(parsed.host).length) [urls addObject:u];
+    }
     __weak CKBezelController *wself = self;
-    for (NSUInteger i = 0; i < limit; i++) {
-        NSString *u = [bms[i][@"url"] isKindOfClass:NSString.class] ? bms[i][@"url"] : @"";
-        if (!u.length || CKFaviconCachedForURL(u).length) continue;
+    for (NSString *u in urls) {
         NSURL *parsed = [NSURL URLWithString:u];
         NSString *host = parsed.host;
         if (!host.length) continue;
@@ -2396,26 +2567,12 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
 }
 
 - (NSArray<NSDictionary *> *)bookmarksSnapshot {
-    NSMutableArray *out = [NSMutableArray arrayWithCapacity:self.bookmarks.count];
-    for (NSDictionary *b in self.bookmarks) {
-        NSMutableDictionary *d = [b mutableCopy];
-        NSString *fav = CKFaviconCachedForURL(b[@"url"]);
-        if (fav.length) d[@"favicon"] = fav;
-        [out addObject:d];
-    }
-    return out;
+    return [self.bookmarks copy];
 }
 
 - (NSArray<NSDictionary *> *)historySnapshot {
     NSUInteger n = MIN((NSUInteger)80, self.history.count);
-    NSMutableArray *out = [NSMutableArray arrayWithCapacity:n];
-    for (NSUInteger i = 0; i < n; i++) {
-        NSMutableDictionary *d = [self.history[i] mutableCopy];
-        NSString *fav = CKFaviconCachedForURL(d[@"url"]);
-        if (fav.length) d[@"favicon"] = fav;
-        [out addObject:d];
-    }
-    return out;
+    return n > 0 ? [self.history subarrayWithRange:NSMakeRange(0, n)] : @[];
 }
 
 - (NSDictionary *)fullSnapshot {
@@ -2434,6 +2591,8 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         @"tabs": [self tabsSnapshot],
         @"activeTabId": self.activeTabId ?: @"",
         @"bookmarks": [self bookmarksSnapshot],
+        @"bookmarkFolders": [self.bookmarkFolders copy],
+        @"favicons": CKFaviconCacheSnapshot(),
         @"history": [self historySnapshot],
         @"downloads": [self.downloads copy],
         @"webapps": CKWebAppList(),
@@ -3013,6 +3172,10 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
             BOOL ok = CKWebAppOpen(p[@"id"] ?: p[@"name"] ?: @"");
             return CKDupJSON(@{@"ok": @(ok)});
         }
+        if ([op isEqualToString:@"reveal"]) {
+            BOOL ok = CKWebAppReveal(p[@"id"] ?: p[@"name"] ?: @"");
+            return CKDupJSON(@{@"ok": @(ok)});
+        }
         if ([op isEqualToString:@"remove"]) {
             NSDictionary *res = CKWebAppRemove(p[@"id"] ?: p[@"name"] ?: @"");
             [self emitPartialState:@{@"webapps": res[@"webapps"] ?: @[]}];
@@ -3112,14 +3275,127 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         if ([op isEqualToString:@"toggleBookmark"]) {
             NSString *url = [p[@"url"] isKindOfClass:NSString.class] ? p[@"url"] : ([self activeTab].url ?: @"");
             NSString *title = [p[@"title"] isKindOfClass:NSString.class] ? p[@"title"] : ([self activeTab].title ?: url);
+            NSString *folder = [p[@"folder"] isKindOfClass:NSString.class] ? [p[@"folder"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : @"";
             NSUInteger idx = [self.bookmarks indexOfObjectPassingTest:^BOOL(NSDictionary *b, NSUInteger i, BOOL *stop) {
                 return [b[@"url"] isEqualToString:url];
             }];
-            if (idx != NSNotFound) [self.bookmarks removeObjectAtIndex:idx];
-            else if (url.length && ![url isEqualToString:@"about:blank"]) [self.bookmarks insertObject:@{@"title": title, @"url": url} atIndex:0];
+            BOOL added = NO;
+            if (idx != NSNotFound) {
+                if (!title.length || [title isEqualToString:url]) {
+                    NSString *bt = self.bookmarks[idx][@"title"];
+                    if (bt.length) title = bt;
+                }
+                [self.bookmarks removeObjectAtIndex:idx];
+            } else if (url.length && ![url isEqualToString:@"about:blank"]) {
+                added = YES;
+                NSMutableDictionary *entry = [@{@"title": title, @"url": url} mutableCopy];
+                if (folder.length) {
+                    entry[@"folder"] = folder;
+                    if (![self.bookmarkFolders containsObject:folder]) {
+                        [self.bookmarkFolders addObject:folder];
+                        [self saveBookmarkFolders];
+                    }
+                }
+                [self.bookmarks insertObject:entry atIndex:0];
+                NSURL *pu = [NSURL URLWithString:url];
+                if (pu.host.length && !CKFaviconCachedForHost(pu.host).length) {
+                    NSString *h = pu.host;
+                    __weak CKBezelController *wself = self;
+                    CKFaviconPrefetchForURL(url, ^(NSString * _Nullable dataUrl) {
+                        if (wself && dataUrl.length) [wself applyFavicon:dataUrl forHost:h];
+                    });
+                }
+            }
             [self saveBookmarks];
-            [self emitPartialState:@{@"bookmarks": [self.bookmarks copy]}];
-            return CKDupJSON(@{@"ok": @YES, @"bookmarks": [self.bookmarks copy]});
+            [self syncPinnedFaviconHosts];
+            [self showGlassBannerAdded:added title:title];
+            NSDictionary *snap = @{
+                @"bookmarks": [self bookmarksSnapshot],
+                @"bookmarkFolders": [self.bookmarkFolders copy],
+                @"bookmarkFeedback": @{@"added": @(added), @"title": title ?: @""}
+            };
+            [self emitPartialState:snap];
+            return CKDupJSON(@{@"ok": @YES, @"added": @(added), @"bookmarks": [self bookmarksSnapshot], @"bookmarkFolders": [self.bookmarkFolders copy]});
+        }
+        if ([op isEqualToString:@"addBookmarkFolder"]) {
+            NSString *name = [p[@"name"] isKindOfClass:NSString.class] ? [p[@"name"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : @"";
+            if (!name.length) return CKDupJSON(@{@"ok": @NO, @"error": @"Folder name is required"});
+            if (![self.bookmarkFolders containsObject:name]) {
+                [self.bookmarkFolders addObject:name];
+                [self saveBookmarkFolders];
+            }
+            [self emitPartialState:@{@"bookmarkFolders": [self.bookmarkFolders copy]}];
+            return CKDupJSON(@{@"ok": @YES, @"bookmarkFolders": [self.bookmarkFolders copy]});
+        }
+        if ([op isEqualToString:@"renameBookmarkFolder"]) {
+            NSString *oldName = [p[@"oldName"] isKindOfClass:NSString.class] ? p[@"oldName"] : @"";
+            NSString *newName = [p[@"newName"] isKindOfClass:NSString.class] ? [p[@"newName"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : @"";
+            if (!oldName.length || !newName.length) return CKDupJSON(@{@"ok": @NO, @"error": @"Folder name is required"});
+            NSUInteger fi = [self.bookmarkFolders indexOfObject:oldName];
+            if (fi != NSNotFound) {
+                if ([self.bookmarkFolders containsObject:newName] && ![oldName isEqualToString:newName]) {
+                    [self.bookmarkFolders removeObjectAtIndex:fi];
+                } else {
+                    self.bookmarkFolders[fi] = newName;
+                }
+            }
+            for (NSUInteger i = 0; i < self.bookmarks.count; i++) {
+                NSDictionary *b = self.bookmarks[i];
+                if ([b[@"folder"] isEqualToString:oldName]) {
+                    NSMutableDictionary *m = [b mutableCopy];
+                    m[@"folder"] = newName;
+                    self.bookmarks[i] = m;
+                }
+            }
+            [self saveBookmarkFolders];
+            [self saveBookmarks];
+            [self emitPartialState:@{@"bookmarks": [self bookmarksSnapshot], @"bookmarkFolders": [self.bookmarkFolders copy]}];
+            return CKDupJSON(@{@"ok": @YES, @"bookmarks": [self bookmarksSnapshot], @"bookmarkFolders": [self.bookmarkFolders copy]});
+        }
+        if ([op isEqualToString:@"deleteBookmarkFolder"]) {
+            NSString *name = [p[@"name"] isKindOfClass:NSString.class] ? p[@"name"] : @"";
+            [self.bookmarkFolders removeObject:name];
+            for (NSUInteger i = 0; i < self.bookmarks.count; i++) {
+                NSDictionary *b = self.bookmarks[i];
+                if ([b[@"folder"] isEqualToString:name]) {
+                    NSMutableDictionary *m = [b mutableCopy];
+                    [m removeObjectForKey:@"folder"];
+                    self.bookmarks[i] = m;
+                }
+            }
+            [self saveBookmarkFolders];
+            [self saveBookmarks];
+            [self emitPartialState:@{@"bookmarks": [self bookmarksSnapshot], @"bookmarkFolders": [self.bookmarkFolders copy]}];
+            return CKDupJSON(@{@"ok": @YES, @"bookmarks": [self bookmarksSnapshot], @"bookmarkFolders": [self.bookmarkFolders copy]});
+        }
+        if ([op isEqualToString:@"moveBookmark"] || [op isEqualToString:@"editBookmark"]) {
+            NSString *matchUrl = [p[@"oldUrl"] isKindOfClass:NSString.class] && [(NSString *)p[@"oldUrl"] length] ? p[@"oldUrl"] : ([p[@"url"] isKindOfClass:NSString.class] ? p[@"url"] : @"");
+            NSString *newUrl = [p[@"url"] isKindOfClass:NSString.class] && [(NSString *)p[@"url"] length] ? p[@"url"] : matchUrl;
+            NSString *newTitle = [p[@"title"] isKindOfClass:NSString.class] ? [p[@"title"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
+            NSString *folder = [p[@"folder"] isKindOfClass:NSString.class] ? [p[@"folder"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
+            NSUInteger idx = [self.bookmarks indexOfObjectPassingTest:^BOOL(NSDictionary *b, NSUInteger i, BOOL *stop) {
+                return [b[@"url"] isEqualToString:matchUrl];
+            }];
+            if (idx != NSNotFound) {
+                NSMutableDictionary *m = [self.bookmarks[idx] mutableCopy];
+                if (newUrl.length) m[@"url"] = newUrl;
+                if (newTitle.length) m[@"title"] = newTitle;
+                if (folder != nil) {
+                    if (folder.length) {
+                        m[@"folder"] = folder;
+                        if (![self.bookmarkFolders containsObject:folder]) {
+                            [self.bookmarkFolders addObject:folder];
+                            [self saveBookmarkFolders];
+                        }
+                    } else {
+                        [m removeObjectForKey:@"folder"];
+                    }
+                }
+                self.bookmarks[idx] = m;
+                [self saveBookmarks];
+                [self emitPartialState:@{@"bookmarks": [self bookmarksSnapshot], @"bookmarkFolders": [self.bookmarkFolders copy]}];
+            }
+            return CKDupJSON(@{@"ok": @YES, @"bookmarks": [self bookmarksSnapshot], @"bookmarkFolders": [self.bookmarkFolders copy]});
         }
         if ([op isEqualToString:@"clearHistory"]) {
             [self.history removeAllObjects];
@@ -3189,11 +3465,15 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         }
         if ([op isEqualToString:@"newWindow"] || [op isEqualToString:@"newPrivateWindow"]) {
             BOOL priv = [op isEqualToString:@"newPrivateWindow"];
+            NSString *openUrl = [p[@"url"] isKindOfClass:NSString.class] ? p[@"url"] : @"";
             NSString *exe = NSProcessInfo.processInfo.arguments.firstObject;
             if (exe.length) {
                 NSTask *t = [NSTask new];
                 t.executableURL = [NSURL fileURLWithPath:exe];
-                t.arguments = priv ? @[@"--private"] : @[];
+                NSMutableArray *args = [NSMutableArray array];
+                if (priv) [args addObject:@"--private"];
+                if (openUrl.length) [args addObject:openUrl];
+                t.arguments = args;
                 [t launchAndReturnError:nil];
             }
             return CKDupJSON(@{@"ok": @YES});

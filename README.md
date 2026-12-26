@@ -1,25 +1,25 @@
 # Clackium
 
-A minimalist native macOS browser and headless agent engine — together in 2.0 MB.
+A minimalist native macOS browser and headless agent engine — together in 2.4 MB.
 
-**750× smaller than Chrome** (2.0 MB vs. 1.5 GB). **2× faster cold screenshots** (288 ms vs. 565 ms). **48% less RAM** than headless Chrome on the single-page JavaScript benchmark. One-click standalone Web Apps with zero Chromium.
+**625× smaller than Chrome** (2.4 MB vs. 1.5 GB). **2.3× faster cold screenshots** (275 ms vs. 624 ms) using **53% less RAM** (30.0 MiB vs. 64.3 MiB). **~2,300 pages/sec** pure-Clack crawler. One-click standalone Web Apps with zero Chromium.
 
 [Website](https://paretocybernetics.com/projects/clackium/) · [Benchmarks](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Chrome Bridge](docs/CHROME_BRIDGE.md) · [CDP & WebDriver](docs/CDP.md) · [MCP Tools](docs/MCP.md) · [Releases](https://github.com/michael-berardi/clackium/releases)
 
-Automated QA, site crawls, and AI agents normally burn 1.5 GB of disk and hundreds of megabytes of RAM on headless Chrome — and still cannot access your signed-in sessions. Clackium replaces both with a **699 KB Liquid Glass desktop browser** powered by [Bezel](https://github.com/michael-berardi/bezel) and a **1.3 MB headless binary** written in [Clack](https://github.com/michael-berardi/clack), combining offscreen native WebKit rendering with a pure-Clack HTML5/CSS4 extraction engine.
+Automated QA, site crawls, and AI agents normally burn 1.5 GB of disk and hundreds of megabytes of RAM on headless Chrome — and still cannot access your signed-in sessions. Clackium replaces both with a **1.0 MB Liquid Glass desktop browser** powered by [Bezel](https://github.com/michael-berardi/bezel) and a **1.4 MB headless binary** written in [Clack](https://github.com/michael-berardi/clack), combining offscreen native WebKit rendering with a pure-Clack HTML5/CSS4 extraction engine.
 
 ## Benchmarks: Clackium vs. Stock Headless Chrome
 
 Measured on Apple silicon (December 26, 2026) via `bench/run_bench.sh` against stock Google Chrome (`--headless=new`, local fixtures, median of 5 runs):
 
-| Workload | Clackium 0.2.0 | Headless Chrome | Advantage |
+| Workload | Clackium 0.3.0 | Headless Chrome | Advantage |
 |---|---:|---:|---:|
-| Size on disk | **2.0 MB** (1.3 MB CLI + 699 KB UI) | 1.5 GB | **750× smaller** |
-| Cold 1280×720 PNG (JS on) | **288 ms** (59.3 MiB) | 565 ms (64.3 MiB) | **2.0× faster** |
-| Single-page HTML (JS on) | **559 ms** (30.6 MiB) | 962 ms (59.4 MiB) | **1.7× faster, 48% less RAM** |
-| Warm session screenshot | **117 ms** | — | Persistent offscreen session |
-| Fast Markdown (no JS) | **39 ms** (13.7 MiB) | — | Pure-Clack HTML5/CSS4 |
-| 200-page crawl (8 workers) | **221 ms** (24.7 MiB) | — | ~900 pages/sec |
+| Size on disk | **2.4 MB** (1.4 MB CLI + 1.0 MB UI) | 1.5 GB | **625× smaller** |
+| Cold 1280×720 PNG (JS on) | **275 ms** (30.0 MiB) | 624 ms (64.3 MiB) | **2.3× faster, 53% less RAM** |
+| Single-page HTML (JS on) | **326 ms** (28.7 MiB) | 529 ms (59.0 MiB) | **1.6× faster, 51% less RAM** |
+| Warm session screenshot | **105 ms** | — | Persistent offscreen session |
+| Fast Markdown (no JS) | **22 ms** (12.8 MiB) | — | Pure-Clack HTML5/CSS4 |
+| 200-page crawl (8 workers) | **86 ms** (21.1 MiB) | — | ~2,300 pages/sec |
 
 [Full benchmarks and reproduction script](docs/BENCHMARKS.md)
 
