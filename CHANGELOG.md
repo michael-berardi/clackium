@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.6 — 2026-12-26
+
+### Scrolling, Link Clicking, Security & Performance Overhaul
+- **Smooth Native Discrete Mouse-Wheel Scrolling (App-Wide & X.com):** Added a `CKWebView` subclass with 120Hz time-based smooth discrete mouse-wheel interpolation (window-local cursor hit-testing for inner scroll containers, low-speed macOS HID acceleration floor, instant direction-reversal reset, and untouched trackpad/zoom pass-through), restored WebKit's opaque `drawsBackground = YES` fast-scroll compositing path on navigation commit, and added instant scroll-to-dismiss for hover overlays.
+- **Zero-Jank X.com & SPA Scrolling:** Made Clackium's Ad & Tracker Shield `MutationObserver` strictly incremental with `WeakSet` overlay caching, overflow recovery, scroll-pause deferral, and virtualizer-safe X.com promoted tweet/trend hiding (never `display:none` on positioned `cellInnerDiv` wrappers); switched Smart Dark Mode to root-only attribute observation on native-dark sites and `attributeOldValue` color-only style diffs on themed sites (0 transition freezes on virtualized `transform` updates, 4ms sync budget, `WeakRef` pruning).
+- **Complete Link Clicking Fixes:** Fixed `target="_blank"` and `window.open('', '_blank')` links by returning real tab `WKWebView`s sharing WebKit's `WKWebViewConfiguration` (preserving POST forms, `Referer`, and `window.opener`), tightened OAuth popup detection (no false matches on `"sso"` substrings or blank links), added `Cmd+Click` and middle-click (`buttonNumber == 4`) new-tab support, fixed URL-bar blur dropping tab/Favorite clicks, fixed top-edge click-vs-drag threshold, gated `CKShieldStripURL` to fresh `GET` navigations so Back/Forward and auth redirects never break, added gesture-gated `mailto:`/`tel:` scheme forwarding, added WebKit file-upload/JS-dialog/error/crash handlers, and routed Web App external links cleanly to Clackium.
+- **Clean Browser Architecture (Separate from Bezel):** Moved Clackium's desktop app source from `bezel/` to `desktop/` and removed duplicate legacy `platform/macos/clackium_{gui.m,shield.h,darkmode.h}` files — Ad Shield and Smart Dark Mode live solely in Clackium's browser engine (never in the Bezel framework).
+- **Security & Stability:** Derived Passkey and Autofill origins/hosts strictly from WebKit `WKFrameInfo.securityOrigin` (fail-closed, public-suffix `rpId` checks, nonce-gated click-to-fill, popup support), fixed KVO `@"loading"` key and blocked-ad counter, guarded Web Apps and private windows from overwriting browser bookmarks/history/settings, eliminated 4-second `bridge status` subprocess polling in favor of zero-subprocess `stat()` jar watching, cached `CKWebAppList()` by mtime, and debounced/offloaded JSON persistence off the main thread.
+- **Visual Polish:** Fixed dock Shield badge containment and dark/light contrast, centered Start Page and Private Start Page grids with the search pill, flush-aligned the compact peek sidebar to `top: 0`, centered the dock download progress ring, and improved Downloads drawer filename legibility (7/7 mirror screenshots passed visual QA).
+
 ## 0.2.5 — 2026-12-26
 
 ### Fixed

@@ -23,7 +23,22 @@ static NSString *CKWebAppsInstallDir(void) {
     return [NSHomeDirectory() stringByAppendingPathComponent:@"Applications/Clackium Apps"];
 }
 
-static NSString *CKWebAppSlug(NSString *name) {
+// FNV-1a, for stable slug suffixes only.
+static NSString *CKWebAppShortHash(NSString *s) {
+    uint32_t h = 2166136261u;
+    for (const char *p = s.UTF8String; p && *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
+    return [NSString stringWithFormat:@"%08x", h];
+}
+
+static BOOL CKWebAppHasNonLatin(NSString *name) {
+    for (NSUInteger i = 0; i < name.length; i++) {
+        unichar c = [name characterAtIndex:i];
+        if (c > 127 && [NSCharacterSet.alphanumericCharacterSet characterIsMember:c]) return YES;
+    }
+    return !name.length;
+}
+
+static NSString *CKWebAppSlug(NSString *name, NSString *url) {
     NSMutableString *out = [NSMutableString new];
     NSString *low = name.lowercaseString ?: @"app";
     BOOL lastDash = NO;
@@ -38,9 +53,13 @@ static NSString *CKWebAppSlug(NSString *name) {
         }
     }
     while ([out hasSuffix:@"-"]) [out deleteCharactersInRange:NSMakeRange(out.length - 1, 1)];
-    if (!out.length) return @"webapp";
-    if (out.length > 48) return [out substringToIndex:48];
-    return out;
+    NSString *slug = out.length > 48 ? [out substringToIndex:48] : out;
+    if (!slug.length) slug = @"webapp";
+    // Non-Latin letters are dropped above, so disambiguate with a stable hash.
+    if ([slug isEqualToString:@"webapp"] || CKWebAppHasNonLatin(name)) {
+        return [NSString stringWithFormat:@"%@-%@", slug, CKWebAppShortHash([NSString stringWithFormat:@"%@\n%@", name, url])];
+    }
+    return slug;
 }
 
 static NSString *CKWebAppSafeFileName(NSString *name) {
@@ -508,7 +527,15 @@ static BOOL CKAddAppToDock(NSString *appPath) {
     return t.terminationStatus == 0;
 }
 
-NSArray<NSDictionary *> *CKWebAppList(void) {
+// In-memory list cache: decoding and encoding every icon is too slow for each navigation.
+static NSArray<NSDictionary *> * _Nullable gWebAppList;
+static NSString * _Nullable gWebAppListKey;
+
+static void CKWebAppInvalidateList(void) {
+    @synchronized (NSFileManager.class) { gWebAppList = nil; }
+}
+
+static NSArray<NSDictionary *> *CKWebAppReadList(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *regPath = CKWebAppsRegistryPath();
     NSMutableArray<NSDictionary *> *out = [NSMutableArray new];
@@ -549,6 +576,23 @@ NSArray<NSDictionary *> *CKWebAppList(void) {
     return out;
 }
 
+
+NSArray<NSDictionary *> *CKWebAppList(void) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    // The registry mtime is included so writes by another Clackium process are seen too.
+    NSString *key = [NSString stringWithFormat:@"%f|%f|%@",
+        [fm attributesOfItemAtPath:CKWebAppsInstallDir() error:nil].fileModificationDate.timeIntervalSinceReferenceDate,
+        [fm attributesOfItemAtPath:CKWebAppsRegistryPath() error:nil].fileModificationDate.timeIntervalSinceReferenceDate,
+        CKWebAppsRegistryPath()];
+    @synchronized (NSFileManager.class) {
+        if (!gWebAppList || ![gWebAppListKey isEqualToString:key]) {
+            gWebAppList = [CKWebAppReadList() copy];
+            gWebAppListKey = key;
+        }
+        return gWebAppList;
+    }
+}
+
 static void CKWebAppSaveRegistry(NSArray<NSDictionary *> *apps) {
     NSString *dir = CKWebAppsDataDir();
     [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -560,6 +604,7 @@ static void CKWebAppSaveRegistry(NSArray<NSDictionary *> *apps) {
     }
     NSData *data = [NSJSONSerialization dataWithJSONObject:clean options:NSJSONWritingPrettyPrinted error:nil];
     if (data) [data writeToFile:CKWebAppsRegistryPath() atomically:YES];
+    CKWebAppInvalidateList();
 }
 
 // Install a standalone native Clackium Web App .app bundle (call on background queue).
@@ -571,7 +616,7 @@ NSDictionary *CKWebAppInstallSync(NSDictionary *opts) {
     if (!u || !u.host.length) return @{@"ok": @NO, @"error": @"invalid URL"};
 
     NSString *name = CKWebAppSafeFileName(rawName);
-    NSString *slug = CKWebAppSlug(name);
+    NSString *slug = CKWebAppSlug(name, rawUrl);
     NSString *host = u.host.lowercaseString ?: @"";
     NSString *scope = [opts[@"scope"] isKindOfClass:NSString.class] && [opts[@"scope"] length]
         ? opts[@"scope"]
@@ -600,6 +645,12 @@ NSDictionary *CKWebAppInstallSync(NSDictionary *opts) {
     [fm createDirectoryAtPath:installDir withIntermediateDirectories:YES attributes:nil error:nil];
 
     NSString *appPath = [installDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.app", name]];
+    // Never replace a different app's bundle that happens to share the display name (e.g. the "Web App" fallback).
+    NSData *oldData = [NSData dataWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Contents/Resources/webapp.json"]];
+    id oldCfg = oldData.length ? [NSJSONSerialization JSONObjectWithData:oldData options:0 error:nil] : nil;
+    if (CKWebAppHasNonLatin(name) && [oldCfg isKindOfClass:NSDictionary.class] && ![oldCfg[@"id"] isEqual:slug]) {
+        appPath = [installDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@ (%@).app", name, slug]];
+    }
     NSString *tmpApp = [installDir stringByAppendingPathComponent:[NSString stringWithFormat:@".%@.staging-%@.app", slug, NSUUID.UUID.UUIDString]];
     NSString *macosDir = [tmpApp stringByAppendingPathComponent:@"Contents/MacOS"];
     NSString *resDir = [tmpApp stringByAppendingPathComponent:@"Contents/Resources"];
@@ -682,6 +733,7 @@ NSDictionary *CKWebAppInstallSync(NSDictionary *opts) {
     }
 
     // Update registry
+    CKWebAppInvalidateList();
     NSMutableArray<NSDictionary *> *list = [CKWebAppList() mutableCopy];
     NSPredicate *keep = [NSPredicate predicateWithBlock:^BOOL(NSDictionary *e, NSDictionary *b) {
         return ![e[@"id"] isEqualToString:slug] && ![e[@"appPath"] isEqualToString:appPath];
@@ -763,6 +815,7 @@ NSDictionary *CKWebAppRefreshAll(void) {
         [cs waitUntilExit];
         updated++;
     }
+    CKWebAppInvalidateList();
     return @{@"ok": @YES, @"updated": @(updated)};
 }
 

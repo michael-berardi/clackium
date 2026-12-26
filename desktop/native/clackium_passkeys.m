@@ -23,6 +23,7 @@
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <AuthenticationServices/AuthenticationServices.h>
 #import <sqlite3.h>
+#import <objc/runtime.h>
 #include <sys/stat.h>
 
 NS_ASSUME_NONNULL_BEGIN
@@ -256,30 +257,72 @@ static NSMutableArray<CKSecurityKeyDelegate *> *gActiveSKDelegates = nil;
 }
 @end
 
+// ---- Origin / domain checks ----
+
+static BOOL CKIsIPHost(NSString *h) {
+    if ([h containsString:@":"]) return YES;
+    return [h rangeOfString:@"^[0-9]+(\\.[0-9]+){3}$" options:NSRegularExpressionSearch].location != NSNotFound;
+}
+
+// Single labels and common shared suffixes can never own a credential.
+static BOOL CKIsPublicSuffix(NSString *h) {
+    NSArray<NSString *> *p = [h componentsSeparatedByString:@"."];
+    if (p.count < 2) return YES;
+    if (p.count != 2) return NO;
+    static NSSet *shared, *second;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        shared = [NSSet setWithArray:@[@"github.io", @"gitlab.io", @"pages.dev", @"workers.dev", @"web.app",
+            @"firebaseapp.com", @"herokuapp.com", @"netlify.app", @"vercel.app", @"appspot.com",
+            @"cloudfront.net", @"azurewebsites.net", @"blogspot.com"]];
+        second = [NSSet setWithArray:@[@"co", @"com", @"net", @"org", @"gov", @"edu", @"ac", @"or", @"ne", @"go"]];
+    });
+    return [shared containsObject:h] || (p[1].length == 2 && [second containsObject:p[0]]);
+}
+
+// WebAuthn: rpId equals the origin host, or is a registrable parent domain of it.
+static BOOL CKRPIDAllowed(NSString *host, NSString *rpId) {
+    if ([host isEqualToString:rpId]) return [host isEqualToString:@"localhost"] || CKIsIPHost(host) || !CKIsPublicSuffix(host);
+    if (CKIsIPHost(host) || CKIsPublicSuffix(rpId) || [rpId hasPrefix:@"."]) return NO;
+    return [host hasSuffix:[@"." stringByAppendingString:rpId]];
+}
+
+static NSString *CKJSONString(NSString *s) {
+    NSData *d = [NSJSONSerialization dataWithJSONObject:s options:NSJSONWritingFragmentsAllowed error:nil];
+    return d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : @"\"\"";
+}
+
 // ---- WebAuthn Request Handler (called from clackium_bezel.m) ----
 
-void CKHandlePasskeyMessage(NSDictionary *msg, WKWebView *webView, NSWindow * _Nullable window) {
+void CKHandlePasskeyMessage(NSDictionary *msg, WKWebView *webView, WKFrameInfo * _Nullable frameInfo, NSWindow * _Nullable window) {
     NSString *reqId = [msg[@"reqId"] isKindOfClass:NSString.class] ? msg[@"reqId"] : @"";
     NSString *op = [msg[@"op"] isKindOfClass:NSString.class] ? msg[@"op"] : @"";
-    NSString *origin = [msg[@"origin"] isKindOfClass:NSString.class] ? msg[@"origin"] : @"";
     NSDictionary *opts = [msg[@"publicKey"] isKindOfClass:NSDictionary.class] ? msg[@"publicKey"] : @{};
-    if (!reqId.length) return;
+    // Fail closed: origin comes only from WebKit, never from the message body.
+    if (!reqId.length || !frameInfo || !frameInfo.isMainFrame) return;
+    WKSecurityOrigin *so = frameInfo.securityOrigin;
+    NSString *scheme = so.protocol.lowercaseString ?: @"";
+    NSString *host = so.host.lowercaseString ?: @"";
+    if (!host.length) return;
+    NSString *originHost = [host containsString:@":"] && ![host hasPrefix:@"["] ? [NSString stringWithFormat:@"[%@]", host] : host;
+    NSString *origin = [NSString stringWithFormat:@"%@://%@", scheme, originHost];
+    NSInteger defaultPort = [scheme isEqualToString:@"https"] ? 443 : 80;
+    if (so.port > 0 && so.port != defaultPort) origin = [origin stringByAppendingFormat:@":%ld", (long)so.port];
 
     void (^reply)(NSDictionary * _Nullable, NSString * _Nullable) = ^(NSDictionary * _Nullable result, NSString * _Nullable err) {
         NSDictionary *payload = err ? @{@"ok": @NO, @"error": err} : @{@"ok": @YES, @"result": result ?: @{}};
         NSData *jd = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
         NSString *jstr = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"{\"ok\":false,\"error\":\"encode\"}";
-        NSString *js = [NSString stringWithFormat:@"window.__clackiumPasskeyResolve && window.__clackiumPasskeyResolve(%@, %@);",
-                        [NSString stringWithFormat:@"\"%@\"", [reqId stringByReplacingOccurrencesOfString:@"\"" withString:@""]],
-                        jstr];
+        // The origin check keeps a late reply out of a page the view has since navigated to.
+        NSString *js = [NSString stringWithFormat:@"location.origin === %@ && window.__clackiumPasskeyResolve && window.__clackiumPasskeyResolve(%@, %@);",
+                        CKJSONString(origin), CKJSONString(reqId), jstr];
         dispatch_async(dispatch_get_main_queue(), ^{
             [webView evaluateJavaScript:js completionHandler:nil];
         });
     };
 
-    NSURL *origURL = [NSURL URLWithString:origin];
-    NSString *host = origURL.host.lowercaseString ?: @"";
-    if (!host.length) { reply(nil, @"SecurityError: invalid origin"); return; }
+    BOOL secure = [scheme isEqualToString:@"https"] || ([scheme isEqualToString:@"http"] && [host isEqualToString:@"localhost"]);
+    if (!secure) { reply(nil, @"SecurityError: invalid origin"); return; }
 
     NSString *rpId = host;
     if ([op isEqualToString:@"create"]) {
@@ -288,8 +331,8 @@ void CKHandlePasskeyMessage(NSDictionary *msg, WKWebView *webView, NSWindow * _N
     } else {
         if ([opts[@"rpId"] isKindOfClass:NSString.class] && [opts[@"rpId"] length]) rpId = [opts[@"rpId"] lowercaseString];
     }
-    // Enforce RP ID matches origin host or registrable suffix
-    if (![host isEqualToString:rpId] && ![host hasSuffix:[@"." stringByAppendingString:rpId]]) {
+    // RP ID must be the origin host or a registrable parent domain of it
+    if (!CKRPIDAllowed(host, rpId)) {
         reply(nil, @"SecurityError: rpId does not match origin");
         return;
     }
@@ -537,7 +580,7 @@ WKUserScript *CKPasskeyUserScript(void) {
         @"store:(c)=>creds.store?creds.store(c):Promise.resolve(c),preventSilentAccess:()=>creds.preventSilentAccess?creds.preventSilentAccess():Promise.resolve()};"
         @"try{Object.defineProperty(navigator,'credentials',{value:patched,configurable:true});}catch(e){try{navigator.credentials.create=patched.create;navigator.credentials.get=patched.get;}catch(e2){}}"
         @"})();";
-    return [[WKUserScript alloc] initWithSource:js injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO];
+    return [[WKUserScript alloc] initWithSource:js injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
 }
 
 // ---- Zero-PIN Saved Passwords Vault (macOS Keychain + Chrome Login Data Offline Import + Apple CSV Import) ----
@@ -569,16 +612,28 @@ static BOOL CKSaveCredentialToKeychain(NSString *host, NSString *username, NSStr
     return SecItemAdd((__bridge CFDictionaryRef)add, NULL) == errSecSuccess;
 }
 
-NSArray<NSDictionary *> *CKPasswordsForHost(NSString *rawHost) {
-    NSString *h = rawHost.lowercaseString ?: @"";
+static NSString *CKNormalizeHost(NSString *raw) {
+    NSString *h = raw.lowercaseString ?: @"";
+    if ([h hasSuffix:@"."]) h = [h substringToIndex:h.length - 1];
     if ([h hasPrefix:@"www."]) h = [h substringFromIndex:4];
+    return h;
+}
+
+// Exact host, or the page is a subdomain of the stored registrable host. Never the reverse.
+static BOOL CKCredentialHostMatches(NSString *pageHost, NSString *storedHost) {
+    if ([pageHost isEqualToString:storedHost]) return [pageHost isEqualToString:@"localhost"] || [pageHost containsString:@"."] || CKIsIPHost(pageHost);
+    if (CKIsIPHost(pageHost) || CKIsIPHost(storedHost) || CKIsPublicSuffix(storedHost)) return NO;
+    return [pageHost hasSuffix:[@"." stringByAppendingString:storedHost]];
+}
+
+NSArray<NSDictionary *> *CKPasswordsForHost(NSString *rawHost) {
+    NSString *h = CKNormalizeHost(rawHost);
     if (!h.length) return @[];
     NSDictionary *q = @{
         (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
         (__bridge id)kSecAttrService: CKPasswordService,
         (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll,
-        (__bridge id)kSecReturnAttributes: @YES,
-        (__bridge id)kSecReturnData: @YES
+        (__bridge id)kSecReturnAttributes: @YES
     };
     CFTypeRef res = NULL;
     if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &res) != errSecSuccess || !res) return @[];
@@ -586,17 +641,31 @@ NSArray<NSDictionary *> *CKPasswordsForHost(NSString *rawHost) {
     NSMutableArray *out = [NSMutableArray new];
     for (NSDictionary *it in items) {
         NSString *acct = it[(__bridge id)kSecAttrAccount];
-        NSData *pwData = it[(__bridge id)kSecValueData];
-        if (![acct isKindOfClass:NSString.class] || !pwData.length) continue;
+        if (![acct isKindOfClass:NSString.class]) continue;
         NSArray *parts = [acct componentsSeparatedByString:@"\t"];
         if (parts.count < 2) continue;
-        NSString *itemHost = parts[0];
-        if (![h isEqualToString:itemHost] && ![h hasSuffix:[@"." stringByAppendingString:itemHost]] && ![itemHost hasSuffix:[@"." stringByAppendingString:h]]) continue;
-        NSString *pw = [[NSString alloc] initWithData:pwData encoding:NSUTF8StringEncoding];
-        if (!pw.length) continue;
-        [out addObject:@{@"host": itemHost, @"username": parts[1], @"password": pw}];
+        NSString *itemHost = CKNormalizeHost(parts[0]);
+        if (!CKCredentialHostMatches(h, itemHost)) continue;
+        // Secrets are not read here; see CKPasswordForAccount.
+        NSDictionary *entry = @{@"host": itemHost, @"username": parts[1], @"account": acct};
+        if ([itemHost isEqualToString:h]) [out insertObject:entry atIndex:0];
+        else [out addObject:entry];
     }
     return out;
+}
+
+static NSString * _Nullable CKPasswordForAccount(NSString *account) {
+    NSDictionary *q = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: CKPasswordService,
+        (__bridge id)kSecAttrAccount: account,
+        (__bridge id)kSecReturnData: @YES,
+        (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne
+    };
+    CFTypeRef res = NULL;
+    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &res) != errSecSuccess || !res) return nil;
+    NSData *data = (__bridge_transfer NSData *)res;
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
 
 NSInteger CKPasswordTotalCount(void) {
@@ -728,46 +797,113 @@ NSDictionary *CKImportChromeLoginsOffline(void) {
 }
 
 // ---- Zero-PIN Password Autofill UserScript ----
+//
+// The page only ever sees usernames until the user clicks a suggestion. The chosen
+// password is then written into the focused form from an isolated content world.
 
 WKUserScript *CKAutofillUserScript(void) {
+    // Runs at document start so every built-in below is captured before page code can replace it.
     NSString *js = @"(function(){'use strict';"
-        @"if(window.__clackiumAutofill)return;window.__clackiumAutofill=true;"
+        @"if(window.__clackiumAutofillShow)return;"
+        @"const h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.clackiumAutofill;if(!h)return;"
+        @"const post=h.postMessage.bind(h),later=window.setTimeout.bind(window),attach=Element.prototype.attachShadow;"
+        @"const nonce=Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16)).join('-');"
         @"let bar=null,curInput=null;"
         @"const hide=()=>{if(bar){bar.remove();bar=null;}};"
-        @"const fill=(u,p)=>{if(!curInput)return;const form=curInput.form||curInput.closest('form')||document;"
-        @"const pw=curInput.type==='password'?curInput:form.querySelector('input[type=password]');"
-        @"const user=curInput.type==='password'?form.querySelector('input[type=email],input[type=text],input[name*=user i],input[name*=email i],input[autocomplete*=user]'):curInput;"
-        @"const set=(el,val)=>{if(!el)return;const d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value');d&&d.set?d.set.call(el,val):el.value=val;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));};"
-        @"if(user)set(user,u);if(pw)set(pw,p);hide();};"
-        @"window.__clackiumAutofillShow=items=>{hide();if(!curInput||!items||!items.length)return;"
+        @"const show=(n,users)=>{if(n!==nonce)return;hide();if(!curInput||!users||!users.length)return;"
         @"const r=curInput.getBoundingClientRect();bar=document.createElement('div');"
-        @"bar.style.cssText='position:fixed;z-index:2147483647;left:'+Math.max(8,r.left)+'px;top:'+Math.min(innerHeight-48,r.bottom+4)+'px;background:rgba(28,30,38,0.95);color:#f2f2f7;border:1px solid rgba(255,255,255,0.16);border-radius:10px;padding:4px;box-shadow:0 10px 30px rgba(0,0,0,0.45);font:12.5px -apple-system,system-ui,sans-serif;display:flex;flex-direction:column;gap:2px;backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);';"
-        @"items.slice(0,4).forEach(it=>{const b=document.createElement('button');b.type='button';b.textContent='Fill '+it.username;"
+        @"const root=attach.call(bar,{mode:'closed'}),list=document.createElement('div');"
+        @"list.style.cssText='position:fixed;z-index:2147483647;left:'+Math.max(8,r.left)+'px;top:'+Math.min(innerHeight-48,r.bottom+4)+'px;background:rgba(28,30,38,0.95);color:#f2f2f7;border:1px solid rgba(255,255,255,0.16);border-radius:10px;padding:4px;box-shadow:0 10px 30px rgba(0,0,0,0.45);font:12.5px -apple-system,system-ui,sans-serif;display:flex;flex-direction:column;gap:2px;backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);';"
+        @"users.slice(0,4).forEach((u,i)=>{const b=document.createElement('button');b.type='button';b.textContent='Fill '+u;"
         @"b.style.cssText='text-align:left;padding:6px 10px;border:0;border-radius:7px;background:transparent;color:#f2f2f7;cursor:pointer;font:inherit;';"
         @"b.onmouseenter=()=>b.style.background='rgba(75,116,255,0.28)';b.onmouseleave=()=>b.style.background='transparent';"
-        @"b.onmousedown=e=>{e.preventDefault();fill(it.username,it.password);};bar.appendChild(b);});"
-        @"document.documentElement.appendChild(bar);};"
+        @"b.onmousedown=e=>{if(!e.isTrusted)return;e.preventDefault();post({op:'fill',nonce,index:i});hide();};list.appendChild(b);});"
+        @"root.appendChild(list);document.documentElement.appendChild(bar);};"
+        @"Object.defineProperty(window,'__clackiumAutofillShow',{value:show});"
         @"document.addEventListener('focusin',e=>{const t=e.target;if(!t||t.tagName!=='INPUT')return;"
         @"if(t.type==='password'||/user|email|login/i.test((t.name||'')+' '+(t.autocomplete||'')+' '+(t.id||''))){"
-        @"curInput=t;try{window.webkit.messageHandlers.clackiumAutofill.postMessage({op:'query',host:location.hostname});}catch(err){}}},true);"
-        @"document.addEventListener('focusout',()=>setTimeout(hide,180),true);"
+        @"curInput=t;try{post({op:'query',nonce});}catch(err){}}},true);"
+        @"document.addEventListener('focusout',()=>later(hide,180),true);"
         @"})();";
-    return [[WKUserScript alloc] initWithSource:js injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:YES];
+    return [[WKUserScript alloc] initWithSource:js injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
 }
 
-void CKHandleAutofillMessage(NSDictionary *msg, WKWebView *webView) {
+// Last real mouse press, so a script posting 'fill' by itself gets nothing.
+static __weak NSWindow *gClickWindow;
+static NSPoint gClickPoint;
+static NSTimeInterval gClickTime;
+static char CKAutofillStateKey;
+
+static void CKWatchClicks(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *e) {
+            gClickWindow = e.window;
+            gClickPoint = e.locationInWindow;
+            gClickTime = NSProcessInfo.processInfo.systemUptime;
+            return e;
+        }];
+    });
+}
+
+static BOOL CKConsumeClickIn(WKWebView *webView) {
+    NSWindow *win = webView.window;
+    if (!win || win != gClickWindow || NSProcessInfo.processInfo.systemUptime - gClickTime > 1.5) return NO;
+    NSView *hit = [win.contentView hitTest:gClickPoint];
+    if (![hit isDescendantOf:webView]) return NO;
+    gClickTime = 0;
+    return YES;
+}
+
+void CKHandleAutofillMessage(NSDictionary *msg, WKWebView *webView, WKFrameInfo * _Nullable frameInfo) {
+    if (!frameInfo || !frameInfo.isMainFrame) return;
+    NSString *scheme = frameInfo.securityOrigin.protocol.lowercaseString ?: @"";
+    NSString *host = frameInfo.securityOrigin.host.lowercaseString ?: @"";
+    if (!host.length || !([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"])) return;
     NSString *op = [msg[@"op"] isKindOfClass:NSString.class] ? msg[@"op"] : @"";
+    NSString *nonce = [msg[@"nonce"] isKindOfClass:NSString.class] ? msg[@"nonce"] : @"";
+    if (!nonce.length) return;
+    NSString *origin = [NSString stringWithFormat:@"%@://%@:%ld", scheme, host, (long)frameInfo.securityOrigin.port];
+
     if ([op isEqualToString:@"query"]) {
-        NSString *host = [msg[@"host"] isKindOfClass:NSString.class] ? msg[@"host"] : webView.URL.host;
-        NSArray *creds = CKPasswordsForHost(host ?: @"");
+        CKWatchClicks();
+        NSArray<NSDictionary *> *creds = CKPasswordsForHost(host);
+        objc_setAssociatedObject(webView, &CKAutofillStateKey, @{@"nonce": nonce, @"origin": origin, @"creds": creds}, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (!creds.count) return;
-        NSData *jd = [NSJSONSerialization dataWithJSONObject:creds options:0 error:nil];
-        NSString *jstr = jd ? [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] : @"[]";
-        NSString *js = [NSString stringWithFormat:@"window.__clackiumAutofillShow && window.__clackiumAutofillShow(%@);", jstr];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [webView evaluateJavaScript:js completionHandler:nil];
-        });
+        NSData *jd = [NSJSONSerialization dataWithJSONObject:[creds valueForKey:@"username"] options:0 error:nil];
+        if (!jd) return;
+        NSString *js = [NSString stringWithFormat:@"window.__clackiumAutofillShow && window.__clackiumAutofillShow(%@, %@);",
+                        CKJSONString(nonce), [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding]];
+        [webView evaluateJavaScript:js completionHandler:nil];
+        return;
     }
+
+    if (![op isEqualToString:@"fill"]) return;
+    NSDictionary *state = objc_getAssociatedObject(webView, &CKAutofillStateKey);
+    NSNumber *index = [msg[@"index"] isKindOfClass:NSNumber.class] ? msg[@"index"] : nil;
+    if (!index || ![state[@"nonce"] isEqualToString:nonce] || ![state[@"origin"] isEqualToString:origin]) return;
+    NSArray<NSDictionary *> *creds = state[@"creds"];
+    if (index.integerValue < 0 || (NSUInteger)index.integerValue >= creds.count) return;
+    if (!CKConsumeClickIn(webView)) return;
+    NSDictionary *cred = creds[(NSUInteger)index.integerValue];
+    NSString *password = CKPasswordForAccount(cred[@"account"]);
+    if (!password.length) { NSLog(@"Clackium autofill: Keychain did not return the password for %@", cred[@"host"]); return; }
+
+    NSString *body =
+        @"if(location.protocol!==proto||location.hostname.replace(/^\\[|\\]$/g,'')!==host.replace(/^\\[|\\]$/g,''))return false;"
+        @"const cur=document.activeElement;if(!cur||cur.tagName!=='INPUT')return false;"
+        @"const form=cur.form||cur.closest('form')||document;"
+        @"const pw=cur.type==='password'?cur:form.querySelector('input[type=password]');"
+        @"const user=cur.type==='password'?form.querySelector('input[type=email],input[type=text],input[name*=user i],input[name*=email i],input[autocomplete*=user]'):cur;"
+        @"const set=(el,val)=>{if(!el)return;Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,val);el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));};"
+        @"set(user,u);set(pw,p);return true;";
+    [webView callAsyncJavaScript:body
+                       arguments:@{@"u": cred[@"username"], @"p": password, @"proto": [scheme stringByAppendingString:@":"], @"host": host}
+                         inFrame:frameInfo
+                  inContentWorld:[WKContentWorld worldWithName:@"ClackiumAutofill"]
+               completionHandler:^(id _Nullable result, NSError * _Nullable error) {
+        if (error) NSLog(@"Clackium autofill failed: %@", error.localizedDescription);
+    }];
 }
 
 

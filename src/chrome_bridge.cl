@@ -404,7 +404,7 @@ pub fn extension_path() -> Result<String, String> {
                 Ok(p) => p.display().to_string(),
                 Err(_) => place.clone(),
             };
-            let pem_path = format!("{}/extension-public-key.pem", real);
+            let pem_path = format!("{}/extension-public-key.spki.txt", real);
             if std::path::Path::new(&pem_path).exists() {
                 if let (Ok(raw_m), Ok(raw_p)) = (std::fs::read_to_string(&mf), std::fs::read_to_string(&pem_path)) {
                     if !raw_m.contains("\"key\"") {

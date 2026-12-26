@@ -1,5 +1,5 @@
 //! Desktop browser launcher & Bezel mirror entry points.
-//! The desktop browser UI runs on Bezel (bezel/bezel.toml -> Clackium.app/Contents/MacOS/clackium-desktop).
+//! The desktop browser UI runs on Bezel (desktop/bezel.toml -> Clackium.app/Contents/MacOS/clackium-desktop).
 
 fn data_dir_from(explicit: &str, home: &str) -> String {
     if !explicit.is_empty() {

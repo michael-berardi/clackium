@@ -24,7 +24,7 @@ bin="$root/.clack-out/clackium"
 [ -x "$bin" ] || { echo "bundle_macos_app: build produced no $bin" >&2; exit 1; }
 
 desktop_bin="$root/.clack-out/clackium-desktop"
-bezel build --release -o "$desktop_bin" "$root/bezel"
+bezel build --release -o "$desktop_bin" "$root/desktop"
 [ -x "$desktop_bin" ] || { echo "bundle_macos_app: bezel build produced no $desktop_bin" >&2; exit 1; }
 
 work="$(mktemp -d)"
@@ -266,8 +266,8 @@ install -m 755 "$desktop_bin" "$app/Contents/MacOS/clackium-desktop"
 install -m 755 "$bin" "$app/Contents/MacOS/clackium"
 if [ -d "$root/chrome-bridge" ]; then
   cp -R "$root/chrome-bridge" "$app/Contents/Resources/chrome-bridge"
-  if [ -f "$app/Contents/Resources/chrome-bridge/extension-public-key.pem" ]; then
-    ext_key=$(grep -v '^-----' "$app/Contents/Resources/chrome-bridge/extension-public-key.pem" | tr -d '\r\n')
+  if [ -f "$app/Contents/Resources/chrome-bridge/extension-public-key.spki.txt" ]; then
+    ext_key=$(grep -v '^-----' "$app/Contents/Resources/chrome-bridge/extension-public-key.spki.txt" | tr -d '\r\n')
     clack -e "
       let p = \"$app/Contents/Resources/chrome-bridge/manifest.json\";
       let raw = std::fs::read_to_string(p).unwrap();
@@ -280,7 +280,7 @@ if [ -d "$root/chrome-bridge" ]; then
       }
       std::fs::write(p, out.join(\"\\n\") + \"\\n\").unwrap();
     "
-    rm -f "$app/Contents/Resources/chrome-bridge/extension-public-key.pem"
+    rm -f "$app/Contents/Resources/chrome-bridge/extension-public-key.spki.txt"
   fi
 fi
 

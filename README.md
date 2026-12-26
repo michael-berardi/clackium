@@ -49,7 +49,7 @@ Build from source (requires Clack 0.10.0+ and Bezel 0.7.1+):
 git clone https://github.com/michael-berardi/clackium.git
 cd clackium
 clack build --release .
-bezel build --release -o .clack-out/clackium-desktop bezel
+bezel build --release -o .clack-out/clackium-desktop desktop
 ```
 
 ## First use

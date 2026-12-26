@@ -107,7 +107,7 @@
       const rect = {
         x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height),
         radius: 0,
-        visible: !!t && !isBlank(t.url)
+        visible: !!t && (!isBlank(t.url) || !!t.loading)
       };
       const key = JSON.stringify(rect);
       if (key === lastLayout || mirror) return;
@@ -115,8 +115,15 @@
       call('native.layout', rect);
     });
   }
-  let overlayOpen = false;
+  // Coalesced in a microtask: closing reaches native at once, close-then-open never flickers.
+  let overlayOpen = false, overlayQueued = false;
   function syncOverlay() {
+    if (overlayQueued) return;
+    overlayQueued = true;
+    queueMicrotask(flushOverlay);
+  }
+  function flushOverlay() {
+    overlayQueued = false;
     const want = !!(ui.spot || ui.modal || ui.popover || ui.peek || ui.appbar || ui.find);
     if (want === overlayOpen) return;
     overlayOpen = want;
@@ -124,18 +131,18 @@
     call('native.overlay', { open: want });
   }
 
-  // Exit animation first; the native page returns on top only afterwards.
+  // The exit animation is cosmetic: callers sync the overlay as soon as closing begins.
   const timers = new WeakMap();
   function show(el) {
     clearTimeout(timers.get(el));
     el.classList.remove('leaving');
     el.hidden = false;
   }
-  function hide(el, done) {
-    if (el.hidden) { if (done) done(); return; }
+  function hide(el) {
+    if (el.hidden) return;
     el.classList.add('leaving');
     clearTimeout(timers.get(el));
-    timers.set(el, setTimeout(() => { el.hidden = true; el.classList.remove('leaving'); if (done) done(); }, mirror ? 0 : 170));
+    timers.set(el, setTimeout(() => { el.hidden = true; el.classList.remove('leaving'); }, mirror ? 0 : 170));
   }
   function scrim() {
     const s = $('scrim');
@@ -144,11 +151,11 @@
   }
   function closeOverlays(keepFind) {
     const wasOpen = ui.spot || ui.modal || ui.popover;
-    if (ui.spot) { ui.spot = false; hide($('spot'), syncOverlay); }
-    if (ui.modal) { ui.modal = null; ui.install = null; hide($('modal'), syncOverlay); }
-    if (ui.popover) { ui.popover = null; hide($('popover'), syncOverlay); }
+    if (ui.spot) { ui.spot = false; hide($('spot')); }
+    if (ui.modal) { ui.modal = null; ui.install = null; hide($('modal')); }
+    if (ui.popover) { ui.popover = null; hide($('popover')); }
     if (ui.find && !keepFind) closeFind();
-    if (wasOpen) { scrim(); render(); }
+    if (wasOpen) { scrim(); syncOverlay(); render(); }
   }
 
   // ---------- render ----------
@@ -157,15 +164,33 @@
     const list = $('tablist');
     const focused = document.activeElement && list.contains(document.activeElement) ? document.activeElement.dataset.key : null;
     const first = knownTabs.size === 0;
-    list.replaceChildren(...state.tabs.map((t) => {
+    // Nodes are updated in place so a progress tick can never swallow a click.
+    const nodes = new Map([...list.children].map((el) => [el.dataset.id, el]));
+    state.tabs.forEach((t, index) => {
+      const id = String(t.id);
       const title = t.title || bare(t.host) || 'New Tab';
-      return h('div', { class: `tab${t.id === state.activeTabId ? ' active' : ''}${t.loading ? ' loading' : ''}${!first && !knownTabs.has(t.id) ? ' enter' : ''}` },
-        h('button', { class: 'tab-main', role: 'tab', 'aria-selected': String(t.id === state.activeTabId), title, 'data-key': 's' + t.id, on: { click: () => selectTab(t.id), auxclick: (e) => { if (e.button === 1) closeTab(t.id); } } },
-          mono(t.host || title, t.favicon), h('span', { class: 'tab-title' }, title)),
-        h('button', { class: 'btn mini close', title: 'Close Tab (⌘W)', 'aria-label': 'Close ' + title, 'data-key': 'c' + t.id, on: { click: () => closeTab(t.id) } }, icon('x')));
-    }));
+      let el = nodes.get(id);
+      nodes.delete(id);
+      if (!el) {
+        el = h('div', { class: 'tab' + (!first && !knownTabs.has(t.id) ? ' enter' : ''), 'data-id': id },
+          h('button', { class: 'tab-main', role: 'tab', 'data-key': 's' + id, on: { click: () => selectTab(t.id), auxclick: (e) => { if (e.button === 1) closeTab(t.id); } } },
+            h('span', { class: 'fav' }), h('span', { class: 'tab-title' })),
+          h('button', { class: 'btn mini close', title: 'Close Tab (⌘W)', 'data-key': 'c' + id, on: { click: () => closeTab(t.id) } }, icon('x')));
+      }
+      el.classList.toggle('active', t.id === state.activeTabId);
+      el.classList.toggle('loading', !!t.loading);
+      const [main, close] = el.children;
+      main.setAttribute('aria-selected', String(t.id === state.activeTabId));
+      main.title = title;
+      close.setAttribute('aria-label', 'Close ' + title);
+      if (main.lastElementChild.textContent !== title) main.lastElementChild.textContent = title;
+      const favKey = JSON.stringify([t.host || title, t.favicon || '']);
+      if (el.favKey !== favKey) { el.favKey = favKey; main.firstElementChild.replaceWith(mono(t.host || title, t.favicon)); }
+      if (list.children[index] !== el) list.insertBefore(el, list.children[index] || null);
+    });
+    nodes.forEach((el) => el.remove());
     knownTabs = new Set(state.tabs.map((t) => t.id));
-    if (focused) { const el = list.querySelector(`[data-key="${CSS.escape(focused)}"]`); if (el) el.focus(); }
+    if (focused && !list.contains(document.activeElement)) { const el = list.querySelector(`[data-key="${CSS.escape(focused)}"]`); if (el) el.focus(); }
     const i = state.tabs.findIndex((t) => t.id === state.activeTabId);
     $('pill').style.opacity = i < 0 ? '0' : '1';
     if (i >= 0) $('pill').style.transform = `translateY(${i * 36}px)`;
@@ -174,6 +199,11 @@
   const installable = () => { const a = tab() && tab().installableApp; return a && a.installable && !a.installed ? a : null; };
   const bookmarked = () => state.bookmarks.some((b) => b.url === pageUrl());
   function setDot(id, on) { $(id).querySelector('.dot').classList.toggle('show', !!on); }
+
+  function showUrl() {
+    const t = tab();
+    $('url').value = t && !isBlank(t.url) ? (bare(t.host) || t.url) : '';
+  }
 
   function render() {
     const t = tab();
@@ -187,8 +217,7 @@
     if (state.mode !== 'webapp' && ui.appbar) { ui.appbar = false; syncOverlay(); }
 
     renderTabs();
-    const input = $('url');
-    if (document.activeElement !== input) input.value = t && !isBlank(t.url) ? (bare(t.host) || t.url) : '';
+    if (document.activeElement !== $('url')) showUrl();
     $('omni-lock').firstElementChild.setAttribute('href', t && /^https:/.test(t.url) ? '#i-lock' : '#i-search');
     const loading = !!(t && t.loading);
     document.querySelectorAll('[data-act="reload"]').forEach((el) => {
@@ -203,6 +232,7 @@
 
     const inst = installable();
     $('install-btn').classList.toggle('show', !!inst);
+    $('star-btn').hidden = !pageUrl();
     $('star-btn').classList.toggle('on', bookmarked());
     $('star-btn').setAttribute('aria-pressed', String(bookmarked()));
 
@@ -285,6 +315,24 @@
     tray.hidden = !ui.downloadsOpen;
     if (!ui.downloadsOpen) return;
     const hasDone = list.some((d) => d.state !== 'active');
+    const shown = list.slice(0, 12);
+    const key = JSON.stringify([active.length, hasDone, shown.map((d) => [d.id, d.state, d.filename, d.path, d.error, d.totalBytes > 0])]);
+    const progressText = (d) => {
+      const r = fmtBytes(d.receivedBytes), tot = fmtBytes(d.totalBytes);
+      const p = d.totalBytes > 0 ? Math.round((d.progress || 0) * 100) + '%' : '';
+      return tot ? `${r || '0 B'} / ${tot} · ${p}` : (r ? `${r} · Downloading` : 'Starting…');
+    };
+    const barPct = (d) => Math.max(4, Math.min(100, Math.round((d.progress || 0) * 100)));
+    if (tray.renderKey === key) {
+      tray.querySelectorAll('.dl-item').forEach((el, i) => {
+        const d = shown[i];
+        if (d.state !== 'active') return;
+        el.querySelector('.dl-sub').textContent = progressText(d);
+        if (d.totalBytes > 0) el.querySelector('.dl-bar i').style.width = barPct(d) + '%';
+      });
+      return;
+    }
+    tray.renderKey = key;
     const head = h('div', { class: 'dl-head' },
       h('h3', null, 'Downloads', active.length ? h('span', { class: 'dl-badge' }, String(active.length)) : null),
       hasDone ? h('button', { type: 'button', class: 'dl-link', on: { click: () => act('native.data', { op: 'clearDownloads' }) } }, 'Clear') : null,
@@ -297,16 +345,14 @@
       ));
       return;
     }
-    const rows = list.slice(0, 12).map((d) => {
+    const rows = shown.map((d) => {
       const isAct = d.state === 'active';
       const isDone = d.state === 'done';
       const isErr = d.state === 'failed' || d.state === 'cancelled';
       const ext = fileExt(d.filename);
       let sub = '';
       if (isAct) {
-        const r = fmtBytes(d.receivedBytes), tot = fmtBytes(d.totalBytes);
-        const p = d.totalBytes > 0 ? Math.round((d.progress || 0) * 100) + '%' : '';
-        sub = tot ? `${r || '0 B'} / ${tot} · ${p}` : (r ? `${r} · Downloading` : 'Starting…');
+        sub = progressText(d);
       } else if (isDone) {
         const sz = fmtBytes(d.totalBytes || d.receivedBytes);
         sub = sz ? `${sz} · Complete` : 'Complete';
@@ -314,13 +360,12 @@
         sub = d.state === 'cancelled' ? 'Cancelled' : (d.error || 'Failed');
       }
       const indet = isAct && !(d.totalBytes > 0);
-      const pct = Math.max(4, Math.min(100, Math.round((d.progress || 0) * 100)));
-      return h('div', { class: 'dl-item' + (isDone ? ' done' : '') },
+      return h('div', { class: 'dl-item' + (isDone ? ' done' : '') + (isAct ? ' active' : '') },
         h('span', { class: 'dl-ext' + (isDone ? ' done' : isErr ? ' err' : '') }, ext),
         h('div', { class: 'dl-meta', title: isDone ? 'Click to open ' + d.filename : d.filename, on: isDone ? { click: () => act('native.data', { op: 'openDownload', path: d.path }) } : {} },
           h('div', { class: 'dl-name' }, d.filename || 'download'),
           h('div', { class: 'dl-sub' }, sub),
-          isAct ? h('div', { class: 'dl-bar' + (indet ? ' indet' : '') }, h('i', { style: indet ? '' : `width:${pct}%` })) : null
+          isAct ? h('div', { class: 'dl-bar' + (indet ? ' indet' : '') }, h('i', { style: indet ? '' : `width:${barPct(d)}%` })) : null
         ),
         h('div', { class: 'dl-acts' },
           isDone ? h('button', { type: 'button', class: 'btn mini', title: 'Show in Finder', 'aria-label': 'Show in Finder', on: { click: () => act('native.data', { op: 'revealDownload', path: d.path }) } }, icon('folder')) : null,
@@ -344,6 +389,13 @@
   function tile(name, src, onClick) {
     return h('button', { class: 'tile', on: { click: onClick } }, mono(name, src, 'mid'), h('span', null, name));
   }
+  // Rebuild only when the serialized items change.
+  function keyed(box, key, build) {
+    const next = JSON.stringify(key);
+    if (box.renderKey === next) return;
+    box.renderKey = next;
+    box.replaceChildren(...build());
+  }
   function renderCanvas() {
     const t = tab();
     const blank = !t || isBlank(t.url);
@@ -361,9 +413,10 @@
         st.textContent = parts.join(' · ') || 'Clackium';
       }
       $('nt-apps-wrap').hidden = !state.webapps.length;
-      $('nt-apps').replaceChildren(...state.webapps.map((a) => tile(a.name, a.iconDataUrl, () => act('native.webapp', { op: 'open', id: a.id }))));
+      keyed($('nt-apps'), state.webapps.map((a) => [a.id, a.name, a.iconDataUrl]), () => state.webapps.map((a) => tile(a.name, a.iconDataUrl, () => act('native.webapp', { op: 'open', id: a.id }))));
+      const marks = state.bookmarks.slice(0, 12);
       $('nt-marks-wrap').hidden = !state.bookmarks.length;
-      $('nt-marks').replaceChildren(...state.bookmarks.slice(0, 12).map((m) => tile(m.title || bare(hostOf(m.url)), '', () => go(m.url))));
+      keyed($('nt-marks'), marks.map((m) => [m.url, m.title]), () => marks.map((m) => tile(m.title || bare(hostOf(m.url)), '', () => go(m.url))));
     }
     const mock = $('mock');
     mock.hidden = !mirror || blank;
@@ -437,8 +490,7 @@
     if (ui.peek === on) return;
     ui.peek = on;
     document.body.classList.toggle('peek', on);
-    if (on) syncOverlay();
-    else peekTimer = setTimeout(syncOverlay, mirror ? 0 : 280);
+    syncOverlay();
   }
   function setAppBar(on) {
     clearTimeout(barTimer);
@@ -446,8 +498,7 @@
     if (ui.appbar === on) return;
     ui.appbar = on;
     document.body.classList.toggle('bar-open', on || (state.mode === 'webapp' && !!ui.popover));
-    if (on) syncOverlay();
-    else barTimer = setTimeout(syncOverlay, mirror ? 0 : 250);
+    syncOverlay();
   }
 
   // ---------- spotlight ----------
@@ -802,7 +853,8 @@
   function closeFind() {
     if (!ui.find) return;
     ui.find = false;
-    hide($('find'), syncOverlay);
+    hide($('find'));
+    syncOverlay();
   }
   function find(backwards) {
     const query = $('find-input').value;
@@ -904,6 +956,22 @@
     if (qa && !qa.disabled) runQa(qa.dataset.qa);
   });
   $('scrim').addEventListener('click', () => closeOverlays());
+  document.addEventListener('mousedown', (e) => {
+    if (ui.peek && !$('sidebar').contains(e.target) && !ui.spot && !ui.modal && !ui.popover) {
+      clearTimeout(peekTimer); ui.peek = false; document.body.classList.remove('peek'); syncOverlay();
+    }
+    if (ui.appbar && !$('appbar').contains(e.target) && !ui.popover && !ui.modal) {
+      clearTimeout(barTimer); ui.appbar = false; document.body.classList.remove('bar-open'); syncOverlay();
+    }
+  }, true);
+  document.addEventListener('wheel', (e) => {
+    if (ui.peek && !$('sidebar').contains(e.target) && !ui.spot && !ui.modal && !ui.popover) {
+      clearTimeout(peekTimer); ui.peek = false; document.body.classList.remove('peek'); syncOverlay();
+    }
+    if (ui.appbar && !$('appbar').contains(e.target) && !ui.popover && !ui.modal) {
+      clearTimeout(barTimer); ui.appbar = false; document.body.classList.remove('bar-open'); syncOverlay();
+    }
+  }, { passive: true, capture: true });
 
   $('omni').addEventListener('submit', (e) => { e.preventDefault(); go($('url').value); });
   const ntForm = $('nt-form');
@@ -917,7 +985,8 @@
     $('url').value = tab() && !isBlank(tab().url) ? tab().url : '';
     $('url').select();
   });
-  $('url').addEventListener('blur', () => render());
+  // Never render() here: blur fires between mousedown and mouseup of the click that caused it.
+  $('url').addEventListener('blur', showUrl);
   $('spot-input').addEventListener('input', (e) => buildSpot(e.target.value));
   $('spot-input').addEventListener('keydown', (e) => {
     if (e.isComposing) return;
@@ -998,7 +1067,7 @@
       { id: 't3', title: 'Google', url: 'https://www.google.com/', host: 'www.google.com', loading: false, progress: 1, canGoBack: false, canGoForward: false, favicon: '', blockedCount: 3, installableApp: null }
     ];
     return {
-      version: '0.2.5', mode: 'browser', appearance: 'dark', compact: false, tabs, activeTabId: 't1',
+      version: '0.2.6', mode: 'browser', appearance: 'dark', compact: false, tabs, activeTabId: 't1',
       webapp: null,
       shield: { enabled: true, ruleCount: 148, disabledHosts: [] },
       darkMode: { mode: 'auto', systemDark: true, effectiveOn: true, disabledHosts: [] },
@@ -1030,7 +1099,7 @@
       ui.downloadsOpen = !!p.downloadsOpen;
       if (p.downloadsOpen && !p.downloads) {
         state.downloads = [
-          { id: 'd1', filename: 'Clackium-0.2.5-macos-arm64.zip', state: 'active', receivedBytes: 620000, totalBytes: 1450000, progress: 0.43, path: '/Users/demo/Downloads/Clackium-0.2.5-macos-arm64.zip' },
+          { id: 'd1', filename: 'Clackium-0.2.6-macos-arm64.zip', state: 'active', receivedBytes: 620000, totalBytes: 1450000, progress: 0.43, path: '/Users/demo/Downloads/Clackium-0.2.5-macos-arm64.zip' },
           { id: 'd2', filename: 'Xcode-Command-Line-Tools.dmg', state: 'done', receivedBytes: 18400000, totalBytes: 18400000, progress: 1, path: '/Users/demo/Downloads/Xcode-Command-Line-Tools.dmg' }
         ];
       }
@@ -1066,6 +1135,12 @@
       if (e.kind === 'peek') setPeek(!!e.open);
       else if (e.kind === 'appbar') setAppBar(!!e.open);
       else if (e.kind === 'corner') document.body.classList.toggle('corner-open', !!e.open);
+      else if (e.kind === 'dismiss') {
+        clearTimeout(peekTimer); clearTimeout(barTimer);
+        ui.peek = false; ui.appbar = false;
+        document.body.classList.remove('peek', 'bar-open');
+        syncOverlay();
+      }
     });
     try {
       apply(await bz.invoke('native.init', {}));
