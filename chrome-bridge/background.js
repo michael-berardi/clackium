@@ -1,7 +1,7 @@
 // Clackium Bridge: talks only to the local native messaging host. No network requests.
 const HOST = "com.clackium.bridge";
 const SAME_SITE_OUT = { strict: "Strict", lax: "Lax", no_restriction: "None", unspecified: "" };
-const SAME_SITE_IN = { Strict: "strict", Lax: "lax", None: "no_restriction" };
+const SAME_SITE_IN = { strict: "strict", lax: "lax", none: "no_restriction", no_restriction: "no_restriction" };
 
 let port = null;
 let connected = false;
@@ -9,8 +9,10 @@ let lastError = "";
 let pending = [];
 let flushTimer = null;
 let pongWaiters = [];
+let initialSynced = false;
 const SET_BATCH = 25;
-const PONG_WAIT_MS = 400;
+const SNAPSHOT_BATCH = 400;
+const PONG_WAIT_MS = 600;
 
 function settlePong() {
   for (const done of pongWaiters.splice(0)) done();
@@ -23,8 +25,8 @@ const waitForPong = () =>
     setTimeout(resolve, PONG_WAIT_MS);
   });
 
-// Off until the user turns it on in the popup.
-const settings = () => chrome.storage.local.get({ live: false, domain: "", synced: 0 });
+// Bi-directional live sync is on by default once installed; toggleable anytime in the popup.
+const settings = () => chrome.storage.local.get({ live: true, domain: "", synced: 0 });
 
 function domainIn(domain, list) {
   const d = domain.replace(/^\./, "").toLowerCase();
@@ -46,15 +48,26 @@ const toWire = (c) => ({
 const cookieUrl = (c) => (c.secure ? "https://" : "http://") + c.domain.replace(/^\./, "") + (c.path || "/");
 
 function toChrome(c) {
-  const d = { url: cookieUrl(c), name: c.name, value: c.value, path: c.path || "/", secure: !!c.secure, httpOnly: !!c.http_only };
-  // A leading dot marks a domain cookie; without one the cookie stays bound to its host.
-  if (c.domain.startsWith(".")) d.domain = c.domain;
+  const isHostPrefix = String(c.name || "").startsWith("__Host-");
+  const secure = !!c.secure || isHostPrefix || String(c.name || "").startsWith("__Secure-");
+  const d = {
+    url: (secure ? "https://" : "http://") + c.domain.replace(/^\./, "") + (isHostPrefix ? "/" : (c.path || "/")),
+    name: c.name,
+    value: c.value,
+    path: isHostPrefix ? "/" : (c.path || "/"),
+    secure,
+    httpOnly: !!c.http_only,
+  };
+  // A leading dot marks a domain cookie; without one (or for __Host- cookies) it stays bound to its host.
+  if (!isHostPrefix && c.domain.startsWith(".")) d.domain = c.domain;
   if (c.expires > 0) d.expirationDate = c.expires;
-  if (SAME_SITE_IN[c.same_site]) d.sameSite = SAME_SITE_IN[c.same_site];
+  const ss = SAME_SITE_IN[String(c.same_site || "").toLowerCase()];
+  if (ss && (ss !== "no_restriction" || secure)) d.sameSite = ss;
   return d;
 }
 
 async function addSynced(n) {
+  if (!n) return;
   const { synced } = await settings();
   await chrome.storage.local.set({ synced: synced + n });
 }
@@ -107,6 +120,11 @@ async function onMessage(msg) {
     connected = true;
     lastError = "";
     settlePong();
+    if (!initialSynced) {
+      initialSynced = true;
+      const { live } = await settings();
+      if (live) syncNow().catch(() => {});
+    }
   } else if (msg.event === "changesSaved" || msg.event === "snapshotSaved") {
     await addSynced(msg.count || 0);
   } else if (typeof msg.op === "string") {
@@ -127,7 +145,15 @@ async function hello() {
 }
 
 function connect() {
-  if (port) return;
+  if (port) {
+    try {
+      port.postMessage({ op: "ping" });
+      return;
+    } catch {
+      port = null;
+      connected = false;
+    }
+  }
   let opened;
   try {
     opened = chrome.runtime.connectNative(HOST);
@@ -139,6 +165,7 @@ function connect() {
       lastError = reason;
       connected = false;
       port = null;
+      initialSynced = false;
       settlePong();
     });
     port = opened;
@@ -172,18 +199,14 @@ chrome.cookies.onChanged.addListener(async ({ removed, cookie, cause }) => {
 
 async function syncNow() {
   connect();
-  if (!port) return { ok: false, error: lastError || "not connected" };
+  if (port && !connected) await waitForPong();
+  if (!port || !connected) return { ok: false, error: lastError || "not connected" };
   const { domain } = await settings();
   const cookies = await getAll(domain);
-  let batch = [];
-  for (const c of cookies) {
-    batch.push(c);
-    if (batch.length === 1000) {
-      port.postMessage({ event: "snapshot", cookies: batch });
-      batch = [];
-    }
+  for (let i = 0; i < cookies.length; i += SNAPSHOT_BATCH) {
+    if (!port) return { ok: false, error: lastError || "disconnected during sync" };
+    port.postMessage({ event: "snapshot", cookies: cookies.slice(i, i + SNAPSHOT_BATCH) });
   }
-  if (batch.length) port.postMessage({ event: "snapshot", cookies: batch });
   return { ok: true, sent: cookies.length };
 }
 
@@ -211,5 +234,8 @@ chrome.alarms.get("reconnect").then((alarm) => {
 });
 chrome.alarms.onAlarm.addListener(connect);
 chrome.runtime.onStartup.addListener(connect);
-chrome.runtime.onInstalled.addListener(connect);
+chrome.runtime.onInstalled.addListener(() => {
+  initialSynced = false;
+  connect();
+});
 connect();

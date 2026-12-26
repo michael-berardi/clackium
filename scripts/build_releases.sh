@@ -5,6 +5,8 @@
 #   3. SHA256SUMS
 set -euo pipefail
 
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' clack.toml | head -n 1)"

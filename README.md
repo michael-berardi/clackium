@@ -4,12 +4,12 @@ A fast native web browser written in Clack — shipping as both a minimalist mac
 
 Teams running automated QA checks, site crawls, or agentic web tasks usually pay hundreds of megabytes of RAM and disk for headless Chromium, while still fighting to reuse logins from their everyday browser. Clackium replaces both: a 1.2 MB headless binary with a pure-Clack HTML5/CSS4 extraction engine plus offscreen native WebKit rendering, and a 1.4 MB Liquid Glass macOS desktop browser with a vertical sidebar, inset rounded canvas, built-in native WebKit ad & tracker shield, smart contextual automatic dark mode, built-in headless QA runner, and one-step bi-directional Chrome cookie bridge.
 
-| Workload (local fixtures, stock Chrome) | Clackium 0.1.2 | Headless Chrome |
+| Workload (local fixtures, stock Chrome) | Clackium 0.1.3 | Headless Chrome |
 | --- | ---: | ---: |
-| Size on disk | 1.5 MB (1.2 MB headless) | 1.5 GB |
-| Cold 1280×720 PNG screenshot (JS on) | 257 ms (51 MiB) | 463 ms (67 MiB) |
-| Single-page HTML (JS on) | 232 ms (21 MiB) | 331 ms (58 MiB) |
-| Warm session screenshot / Fast Markdown | 99 ms / 13 ms (3 MiB) | — |
+| Size on disk | 1.7 MB (1.2 MB headless) | 1.5 GB |
+| Cold 1280×720 PNG screenshot (JS on) | 296 ms | 591 ms |
+| Single-page HTML (JS on) | 230 ms | 373 ms |
+| Warm session screenshot / Fast Markdown | 104 ms / 14 ms | — |
 
 ## Install
 
@@ -52,7 +52,7 @@ clackium mcp
 Bridge logins and cookies with your active Chrome browser:
 
 ```sh
-clackium bridge install-host --extension-id YOUR_EXTENSION_ID
+clackium bridge install-host
 clackium bridge sync
 ```
 

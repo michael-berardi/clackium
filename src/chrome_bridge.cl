@@ -285,7 +285,17 @@ fn bridge_request(mut req: Value) -> Result<Value, String> {
 
 /// State of the bridge as JSON.
 pub fn status_json() -> String {
-    let mut out = json!({ "ok": true, "socket": default_socket_path(), "host_name": HOST_NAME, "running": false, "extension_connected": false });
+    let mut out = json!({
+        "ok": true,
+        "socket": default_socket_path(),
+        "host_name": HOST_NAME,
+        "extension_id": DEFAULT_EXTENSION_ID,
+        "running": false,
+        "extension_connected": false
+    });
+    if let Ok(ep) = extension_path() {
+        out["extension_path"] = json!(ep);
+    }
     out["host_installed"] = json!(any_host_installed());
     match bridge_request(json!({ "op": "status" })) {
         Ok(res) => {
@@ -407,18 +417,18 @@ pub fn install_host(extension_id: &str, browser: &str, bin_path: &str) -> Result
     if !bin_path.starts_with("/") {
         return Err(format!("the binary path must be absolute: {}", bin_path));
     }
-    let mut dirs: Vec<String> = Vec::new();
+    let mut targets: Vec<(String, String)> = Vec::new();
     if browser == "all" {
         for b in ALL_BROWSERS {
-            dirs.push(host_manifest_dir(b)?);
+            targets.push((b.to_string(), host_manifest_dir(b)?));
         }
     } else {
-        dirs.push(host_manifest_dir(browser)?);
+        targets.push((browser.to_string(), host_manifest_dir(browser)?));
     }
     let own = bridge_dir();
     private_dir(&own)?;
     let launcher = format!("{}/native-host.sh", own);
-    write_file(&launcher, &format!("#!/bin/sh\nexec {} bridge host \"$@\"\n", shell_quote(bin_path)), 448)?;
+    write_file(&launcher, &format!("#!/bin/sh\nexec {} bridge host \"$@\"\n", shell_quote(bin_path)), 493)?;
     let manifest = json!({
         "name": HOST_NAME,
         "description": "Clackium cookie bridge",
@@ -426,14 +436,46 @@ pub fn install_host(extension_id: &str, browser: &str, bin_path: &str) -> Result
         "type": "stdio",
         "allowed_origins": vec![format!("chrome-extension://{}/", extension_id)]
     });
+    let all_mode = browser == "all";
+    let custom_dir = !env_or("CLACKIUM_NM_DIR", "".to_string()).is_empty();
     let mut paths: Vec<String> = Vec::new();
-    for dir in &dirs {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {}", dir, e))?;
+    let mut skipped: Vec<String> = Vec::new();
+    let mut last_err = String::new();
+    for (name, dir) in &targets {
+        if all_mode && !custom_dir {
+            let parent_exists = match std::path::Path::new(dir).parent() {
+                Some(p) => p.exists(),
+                None => false,
+            };
+            if !parent_exists {
+                skipped.push(format!("{}: not installed", name));
+                continue;
+            }
+        }
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            let msg = format!("cannot create {}: {}", dir, e);
+            if all_mode {
+                skipped.push(format!("{}: {}", name, msg));
+                last_err = msg;
+                continue;
+            }
+            return Err(msg);
+        }
         let path = format!("{}/{}.json", dir, HOST_NAME);
-        write_file(&path, &manifest.to_string(), 384)?;
+        if let Err(e) = write_file(&path, &manifest.to_string(), 420) {
+            if all_mode {
+                skipped.push(format!("{}: {}", name, e));
+                last_err = e;
+                continue;
+            }
+            return Err(e);
+        }
         paths.push(path);
     }
-    Ok(json!({ "ok": true, "manifest": paths[0].clone(), "manifests": paths.clone(), "launcher": launcher, "extension_id": extension_id }).to_string())
+    if paths.is_empty() {
+        return Err(if last_err.is_empty() { "no supported Chromium browser profile directory found".to_string() } else { last_err });
+    }
+    Ok(json!({ "ok": true, "manifest": paths[0].clone(), "manifests": paths.clone(), "skipped": skipped, "launcher": launcher, "extension_id": extension_id }).to_string())
 }
 
 // ---- native host ----
@@ -620,10 +662,26 @@ fn serve(listener: UnixListener, token: String, state: Arc<Mutex<State>>, rx: Re
     }
 }
 
+fn socket_is_alive(path: &str) -> bool {
+    let stream = match UnixStream::connect(path.to_string()) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    if write_line(&stream, &json!({ "op": "probe" })).is_err() {
+        return false;
+    }
+    match read_line(&stream) {
+        Ok(line) => !line.is_empty(),
+        Err(_) => false,
+    }
+}
+
 fn open_socket() -> Result<(UnixListener, String), String> {
     private_dir(&bridge_dir())?;
     let path = default_socket_path();
-    if UnixStream::connect(path.clone()).is_ok() {
+    if socket_is_alive(&path) {
         return Err("another bridge host already serves the socket".to_string());
     }
     let _ = std::fs::remove_file(&path);
@@ -631,29 +689,47 @@ fn open_socket() -> Result<(UnixListener, String), String> {
     if token.len() != 64 {
         return Err("cannot get random bytes for the token".to_string());
     }
-    write_file(&token_path(), &token, 384)?;
     let listener = UnixListener::bind(path.clone()).map_err(|e| format!("cannot listen on {}: {}", path, e))?;
     if unsafe { ck_cb_chmod(path.clone(), 384) } != 0 {
+        let _ = std::fs::remove_file(&path);
         return Err(format!("cannot make {} private (mode 0600)", path));
     }
+    write_file(&token_path(), &token, 384)?;
     Ok((listener, token))
+}
+
+fn serve_with_standby(state: Arc<Mutex<State>>, owned_token: Arc<Mutex<String>>, rx: Receiver<Value>) {
+    loop {
+        match open_socket() {
+            Ok((listener, token)) => {
+                {
+                    let mut tok = owned_token.lock().unwrap();
+                    *tok = token.clone();
+                }
+                let watched = state.clone();
+                std::thread::spawn(move || watch_jar(watched));
+                serve(listener, token, state, rx);
+                return;
+            }
+            Err(e) => {
+                if !e.contains("already serves") {
+                    eprintln!("clackium bridge: {}", e);
+                }
+                std::thread::sleep(Duration::from_millis(750));
+            }
+        }
+    }
 }
 
 /// Runs the native messaging host on stdin/stdout until the browser closes it. Returns the exit code.
 pub fn run_native_host() -> i32 {
-    let state = Arc::new(Mutex::new(State { live: false, domain: "".to_string(), known: Map::new(), jar_seen: "".to_string() }));
+    let state = Arc::new(Mutex::new(State { live: true, domain: "".to_string(), known: Map::new(), jar_seen: "".to_string() }));
+    let owned_token = Arc::new(Mutex::new(String::new()));
     let (tx, rx) = channel::<Value>();
-    let mut serving = false;
-    match open_socket() {
-        Ok(pair) => {
-            let (listener, token) = pair;
-            serving = true;
-            let shared = state.clone();
-            std::thread::spawn(move || serve(listener, token, shared, rx));
-            let watched = state.clone();
-            std::thread::spawn(move || watch_jar(watched));
-        }
-        Err(e) => eprintln!("clackium bridge: {}", e),
+    {
+        let shared = state.clone();
+        let tok_ref = owned_token.clone();
+        std::thread::spawn(move || serve_with_standby(shared, tok_ref, rx));
     }
     let jar_path = CookieJar::default_path();
     let mut input = std::io::stdin();
@@ -699,7 +775,7 @@ pub fn run_native_host() -> i32 {
             reply = Some(json!({ "event": "snapshotSaved", "count": n }));
         } else if text(&msg, "op") == "ping" {
             reply = Some(json!({ "event": "pong" }));
-        } else if msg["id"].as_i64().unwrap_or(0) > 0 && serving {
+        } else if msg["id"].as_i64().unwrap_or(0) > 0 {
             let _ = tx.send(msg);
         }
         if let Some(r) = reply {
@@ -710,9 +786,14 @@ pub fn run_native_host() -> i32 {
             }
         }
     }
-    if serving {
-        let _ = std::fs::remove_file(&default_socket_path());
-        let _ = std::fs::remove_file(&token_path());
+    // Only remove the socket and token if this process still owns them (never clobber a newer host).
+    let mine = owned_token.lock().unwrap().clone();
+    if !mine.is_empty() {
+        let on_disk = std::fs::read_to_string(&token_path()).unwrap_or("".to_string());
+        if on_disk.trim() == mine {
+            let _ = std::fs::remove_file(&default_socket_path());
+            let _ = std::fs::remove_file(&token_path());
+        }
     }
     code
 }
@@ -1195,5 +1276,31 @@ mod tests {
         let held = vec![flagged.clone()];
         flagged.http_only = true;
         assert_eq!(delta(&held, &[flagged]).len(), 1);
+    }
+
+    #[test]
+    fn install_all_skips_missing_browsers_with_custom_dir() {
+        let dir = format!("{}/clackium-nm-{}", std::env::temp_dir().display(), crate::mcp::random_id());
+        let bdir = format!("{}/bridge", dir);
+        let nmdir = format!("{}/nm", dir);
+        std::env::set_var("CLACKIUM_BRIDGE_DIR", &bdir);
+        std::env::set_var("CLACKIUM_NM_DIR", &nmdir);
+        let out = install_host(DEFAULT_EXTENSION_ID, "all", "/bin/true").unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], json!(true));
+        assert!(v["manifests"].as_array().unwrap().len() >= 1);
+        std::env::remove_var("CLACKIUM_BRIDGE_DIR");
+        std::env::remove_var("CLACKIUM_NM_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_socket_is_not_alive() {
+        let dir = format!("{}/clackium-sock-{}", std::env::temp_dir().display(), crate::mcp::random_id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = format!("{}/stale.sock", dir);
+        std::fs::write(&sock, "stale").unwrap();
+        assert!(!socket_is_alive(&sock));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

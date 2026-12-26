@@ -239,6 +239,13 @@ static ClackString read_cookies(const char *dir) {
             return failure("profile_not_found", "no Cookies database in the browser profile");
         }
     }
+    int probe_fd = open(path, O_RDONLY);
+    if (probe_fd < 0) {
+        if (errno == EPERM || errno == EACCES)
+            return failure("access_denied", "macOS blocked direct read of Chrome Cookies; connect the Clackium Bridge extension in Chrome");
+    } else {
+        close(probe_fd);
+    }
     sqlite3 *db = NULL;
     if (!open_db(path, &db)) return failure("db_open_failed", "the Cookies database cannot be opened (access denied, locked or damaged)");
 
@@ -337,18 +344,49 @@ static ClackString read_cookies(const char *dir) {
 
 #endif
 
-/* `profile` is a profile name ("" means Default) or the path of a profile directory. */
+#ifdef __APPLE__
+static int cookie_db_stat(const char *dir, struct stat *out) {
+    char p[2048];
+    snprintf(p, sizeof p, "%s/Network/Cookies", dir);
+    if (stat(p, out) == 0) return 1;
+    snprintf(p, sizeof p, "%s/Cookies", dir);
+    return stat(p, out) == 0;
+}
+
+static void pick_active_chrome_profile(const char *home, char *out, size_t out_sz) {
+    char best[1800];
+    snprintf(best, sizeof best, "%s/Library/Application Support/Google/Chrome/Default", home ? home : "");
+    struct stat best_st;
+    int have_best = cookie_db_stat(best, &best_st);
+    for (int i = 1; i <= 20; i++) {
+        char cand[1800];
+        snprintf(cand, sizeof cand, "%s/Library/Application Support/Google/Chrome/Profile %d", home ? home : "", i);
+        struct stat st;
+        if (!cookie_db_stat(cand, &st)) continue;
+        if (!have_best || st.st_mtime > best_st.st_mtime || (st.st_mtime == best_st.st_mtime && st.st_size > best_st.st_size)) {
+            snprintf(best, sizeof best, "%s", cand);
+            best_st = st;
+            have_best = 1;
+        }
+    }
+    snprintf(out, out_sz, "%s", best);
+}
+#endif
+
+/* `profile` is a profile name ("" picks the most recently active Chrome profile) or the path of a profile directory. */
 ClackString ck_chrome_read_profile_cookies(ClackString profile) {
 #ifdef __APPLE__
     ClackCStr cs;
     if (!clack_cstr_open(&cs, profile)) return failure("bad_profile", "the profile name holds a NUL byte");
-    const char *name = cs.p[0] ? cs.p : "Default";
     char dir[1800];
-    int n;
-    if (strchr(name, '/')) n = snprintf(dir, sizeof dir, "%s", name);
-    else {
+    int n = 0;
+    if (!cs.p[0]) {
+        pick_active_chrome_profile(getenv("HOME"), dir, sizeof dir);
+    } else if (strchr(cs.p, '/')) {
+        n = snprintf(dir, sizeof dir, "%s", cs.p);
+    } else {
         const char *home = getenv("HOME");
-        n = snprintf(dir, sizeof dir, "%s/Library/Application Support/Google/Chrome/%s", home ? home : "", name);
+        n = snprintf(dir, sizeof dir, "%s/Library/Application Support/Google/Chrome/%s", home ? home : "", cs.p);
     }
     clack_cstr_free(cs.heap);
     if (n < 0 || (size_t)n >= sizeof dir) return failure("bad_profile", "the profile path is too long");

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.3 (2026-12-26)
+
+- **Chrome Bridge Reliability Fixes:**
+  - Fixed `clackium bridge install-host --browser all` failing when uninstalled or macOS-TCC-protected browsers (Brave/Edge) returned `EPERM`; now installs cleanly for every accessible Chromium browser and reports skipped targets.
+  - Fixed MV3 service-worker restart and multi-profile socket race in `clackium bridge host`: standby hosts automatically reclaim `bridge.sock` when a previous host exits, and exiting hosts verify token ownership so they never delete a newer host's socket or token.
+  - Auto-detected the most recently active Chrome profile (`Default`, `Profile 1`..`Profile 20`) for on-disk profile reads instead of hardcoding `Default`, and reported macOS App Data denials explicitly.
+  - Preserved `SameSite=None` and `__Host-` / `__Secure-` cookie semantics in both directions (Chrome extension ↔ Clackium WebKit cookie store), enabled live sync by default in the Chrome extension with an automatic initial snapshot on connect, and imported Chrome cookies with overwrite + live auto-sync on Clackium startup.
+  - Added an interactive **Connect Chrome Bridge** setup sheet in `Clackium.app` with live status polling, one-click extension folder reveal, and automatic sync upon connection.
+- **macOS 14+ Compatibility:** Built macOS Apple silicon release binaries with `MACOSX_DEPLOYMENT_TARGET=14.0` and `LSMinimumSystemVersion` `14.0`.
+- **Fresh Benchmarks:** Re-ran stock benchmarks against Headless Chrome on Clackium 0.1.3.
+
 ## 0.1.2 (2026-12-26)
 
 - **macOS Liquid Glass UI & Microanimations:** Native `NSGlassEffectView` floating surfaces on macOS 26+, unified translucent sidebar with inset rounded webpage canvas, contained omnibar + centered Spotlight command palette in compact mode, custom-drawn borderless SF Symbol controls, and tactile spring microanimations.

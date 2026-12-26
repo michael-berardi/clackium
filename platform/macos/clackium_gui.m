@@ -1193,13 +1193,18 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
 @property(nonatomic, strong) NSButton *checkButton;
 @property(nonatomic, strong) NSSwitch *checkSwitch, *autoSwitch, *shieldSwitch, *darkAutoSwitch;
 @property(nonatomic, strong) NSTextField *bridgeStatusLabel;
+@property(nonatomic, strong) NSPanel *bridgeSheet;
+@property(nonatomic, strong) NSTextField *bridgeSheetStatus;
+@property(nonatomic, strong) NSTimer *bridgeSheetTimer;
 @property(nonatomic, strong) WKContentRuleList *shieldRuleList;
 @property(nonatomic, strong) NSMutableSet<NSString *> *shieldDisabledHosts;
 @property(nonatomic, strong) NSMutableSet<NSString *> *darkDisabledHosts;
 @property(nonatomic, strong) NSMutableSet<NSString *> *darkForcedHosts;
-@property(nonatomic) BOOL shieldEnabled, darkAutoEnabled, bridgeConnected, bridgeHostInstalled;
+@property(nonatomic) BOOL shieldEnabled, darkAutoEnabled, bridgeConnected, bridgeHostInstalled, bridgeDidInitialSync;
 @property(nonatomic, strong) NSTimer *bridgeWatchTimer;
 @property(nonatomic) time_t lastJarMtime;
+@property(nonatomic) long lastJarMtimeNsec;
+@property(nonatomic) off_t lastJarSize;
 @property(nonatomic, strong) NSMutableArray<CKTab *> *tabs;
 @property(nonatomic, strong) NSMutableArray<CKTabItem *> *tabItems;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSImage *> *icons;
@@ -2554,16 +2559,58 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
     [self savePrefs];
     [self syncDarkModeToAllTabs];
 }
+- (NSString *)bridgeTokenPath {
+    NSString *bdir = [NSProcessInfo.processInfo.environment objectForKey:@"CLACKIUM_BRIDGE_DIR"];
+    if (!bdir.length) bdir = [NSHomeDirectory() stringByAppendingPathComponent:@".local/share/clackium/bridge"];
+    return [bdir stringByAppendingPathComponent:@"token"];
+}
+- (void)recordJarStamp {
+    if (!self.jarPath.length) return;
+    struct stat st;
+    if (stat(self.jarPath.fileSystemRepresentation, &st) == 0) {
+        self.lastJarMtime = st.st_mtimespec.tv_sec;
+        self.lastJarMtimeNsec = st.st_mtimespec.tv_nsec;
+        self.lastJarSize = st.st_size;
+    }
+}
+- (BOOL)jarChangedOnDisk {
+    if (!self.jarPath.length) return NO;
+    struct stat st;
+    if (stat(self.jarPath.fileSystemRepresentation, &st) != 0) return NO;
+    return st.st_mtimespec.tv_sec != self.lastJarMtime ||
+           st.st_mtimespec.tv_nsec != self.lastJarMtimeNsec ||
+           st.st_size != self.lastJarSize;
+}
+- (void)updateBridgeLabels {
+    NSString *btext = self.bridgeConnected ? @"Connected to Chrome — live cookie & login sync active"
+        : self.bridgeHostInstalled ? @"Native host ready — load chrome-bridge in Chrome (chrome://extensions)"
+        : @"Not configured — click Install Host";
+    NSColor *bcol = self.bridgeConnected ? [NSColor colorWithSRGBRed:.22 green:.80 blue:.46 alpha:1] : NSColor.secondaryLabelColor;
+    if (self.bridgeStatusLabel) {
+        self.bridgeStatusLabel.stringValue = btext;
+        self.bridgeStatusLabel.textColor = bcol;
+    }
+    if (self.bridgeSheetStatus) {
+        self.bridgeSheetStatus.stringValue = btext;
+        self.bridgeSheetStatus.textColor = bcol;
+    }
+}
 - (void)installBridgeHost:(id)sender {
     [self runCLI:@[@"bridge", @"install-host", @"--browser", @"all"] timeout:15 done:^(int rc, NSData *out, NSString *err) {
         if (rc == 0) {
             self.bridgeHostInstalled = YES;
+            [self updateBridgeLabels];
             [self setStatusText:@"Chrome Bridge host installed — load chrome-bridge in chrome://extensions"];
             [self checkBridgeStatus];
         } else {
             [self setStatusText:[@"Bridge host install failed: " stringByAppendingString:err.length ? err : @"error"]];
         }
     }];
+}
+- (void)copyChromeExtensionsURL:(id)sender {
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:@"chrome://extensions" forType:NSPasteboardTypeString];
+    [self setStatusText:@"Copied chrome://extensions — paste into Chrome address bar"];
 }
 - (void)revealBridgeExtension:(id)sender {
     NSString *bundled = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"chrome-bridge"];
@@ -2580,20 +2627,72 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
         }
     }];
 }
+- (void)closeBridgeSetup:(id)sender {
+    [self.bridgeSheetTimer invalidate];
+    self.bridgeSheetTimer = nil;
+    if (self.bridgeSheet) {
+        [self.window endSheet:self.bridgeSheet];
+        self.bridgeSheet = nil;
+        self.bridgeSheetStatus = nil;
+    }
+}
+- (void)showBridgeSetup:(id)sender {
+    if (self.window.attachedSheet) return;
+    CKFlipped *v = [[CKFlipped alloc] initWithFrame:NSMakeRect(0, 0, 480, 290)];
+    [self label:@"Connect Chrome Login & Cookie Bridge" size:16 weight:NSFontWeightSemibold in:v].frame = NSMakeRect(24, 22, 432, 22);
+    self.bridgeSheetStatus = [self label:@"" size:12 weight:NSFontWeightMedium in:v];
+    self.bridgeSheetStatus.frame = NSMakeRect(24, 50, 432, 18);
+    [self updateBridgeLabels];
+
+    NSString *steps = @"1. Native host is installed automatically for Chrome.\n"
+                      @"2. Open chrome://extensions in Google Chrome and enable Developer mode.\n"
+                      @"3. Click \"Load unpacked\" and select the revealed chrome-bridge folder.\n\n"
+                      @"Clackium detects the extension automatically and syncs your logins live.";
+    NSTextField *body = [self label:steps size:13 weight:NSFontWeightRegular in:v];
+    body.textColor = NSColor.secondaryLabelColor;
+    body.maximumNumberOfLines = 6;
+    body.lineBreakMode = NSLineBreakByWordWrapping;
+    body.frame = NSMakeRect(24, 80, 432, 108);
+
+    NSButton *bCopy = [NSButton buttonWithTitle:@"Copy chrome://extensions" target:self action:@selector(copyChromeExtensionsURL:)];
+    NSButton *bReveal = [CKPrimaryButton buttonWithTitle:@"Reveal chrome-bridge Folder" target:self action:@selector(revealBridgeExtension:)];
+    [bCopy sizeToFit]; [bReveal sizeToFit];
+    bReveal.frame = NSMakeRect(24, 200, bReveal.frame.size.width + 10, 28);
+    bCopy.frame = NSMakeRect(NSMaxX(bReveal.frame) + 10, 200, bCopy.frame.size.width + 10, 28);
+    [v addSubview:bReveal];
+    [v addSubview:bCopy];
+
+    NSButton *bDone = [NSButton buttonWithTitle:@"Close" target:self action:@selector(closeBridgeSetup:)];
+    bDone.keyEquivalent = @"\x1b";
+    bDone.frame = NSMakeRect(376, 244, 80, 28);
+    [v addSubview:bDone];
+
+    self.bridgeSheet = [[NSPanel alloc] initWithContentRect:v.frame styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
+    self.bridgeSheet.title = @"Chrome Bridge";
+    self.bridgeSheet.contentView = v;
+    if (!self.bridgeHostInstalled) [self installBridgeHost:nil];
+    [self checkBridgeStatus];
+    __weak CKBrowser *weak = self;
+    self.bridgeSheetTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *tm) {
+        [weak checkBridgeStatus];
+    }];
+    [self.window beginSheet:self.bridgeSheet completionHandler:nil];
+}
 - (void)checkBridgeStatus {
     if (self.mirror) return;
     [self runCLI:@[@"bridge", @"status"] timeout:10 done:^(int rc, NSData *out, NSString *err) {
         if (rc != 0 || !out.length) return;
         id o = [NSJSONSerialization JSONObjectWithData:out options:0 error:nil];
         if (![o isKindOfClass:NSDictionary.class]) return;
+        BOOL wasConnected = self.bridgeConnected;
         self.bridgeConnected = [o[@"extension_connected"] boolValue];
         self.bridgeHostInstalled = [o[@"host_installed"] boolValue];
         [self refreshUtilityBadges];
-        if (self.bridgeStatusLabel) {
-            self.bridgeStatusLabel.stringValue = self.bridgeConnected ? @"Connected to Chrome"
-                : self.bridgeHostInstalled ? @"Bridge host installed — load extension in chrome://extensions"
-                : @"Not configured";
-            self.bridgeStatusLabel.textColor = self.bridgeConnected ? [NSColor colorWithSRGBRed:.22 green:.80 blue:.46 alpha:1] : NSColor.secondaryLabelColor;
+        [self updateBridgeLabels];
+        if (self.bridgeConnected && (!wasConnected || !self.bridgeDidInitialSync)) {
+            self.bridgeDidInitialSync = YES;
+            if (self.bridgeSheet) [self closeBridgeSetup:nil];
+            if (!self.syncing) [self syncChrome:nil];
         }
     }];
 }
@@ -3024,7 +3123,8 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
             if ([d[@"http_only"] boolValue]) p[@"HttpOnly"] = @"TRUE";
             NSString *ss = [d[@"same_site"] isKindOfClass:NSString.class] ? [d[@"same_site"] lowercaseString] : @"";
             if ([ss isEqualToString:@"lax"]) p[NSHTTPCookieSameSitePolicy] = NSHTTPCookieSameSiteLax;
-            if ([ss isEqualToString:@"strict"]) p[NSHTTPCookieSameSitePolicy] = NSHTTPCookieSameSiteStrict;
+            else if ([ss isEqualToString:@"strict"]) p[NSHTTPCookieSameSitePolicy] = NSHTTPCookieSameSiteStrict;
+            else if ([ss isEqualToString:@"none"] || [ss isEqualToString:@"no_restriction"]) p[NSHTTPCookieSameSitePolicy] = @"None";
             NSHTTPCookie *c = [NSHTTPCookie cookieWithProperties:p];
             if (!c) continue;
             dispatch_group_enter(g);
@@ -3154,23 +3254,30 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
         [self runCLI:@[@"bridge", @"sync", @"--jar", self.jarPath] timeout:60 done:^(int rc, NSData *out, NSString *err) {
             if (rc != 0) {
                 self.syncing = NO;
-                if (!self.bridgeHostInstalled) {
-                    [self installBridgeHost:nil];
+                [self checkBridgeStatus];
+                if (sender != nil && !self.window.attachedSheet) {
+                    [self showBridgeSetup:nil];
                     return;
                 }
                 NSString *why = [[err componentsSeparatedByString:@"; profile:"].firstObject stringByReplacingOccurrencesOfString:@"error: extension: " withString:@""];
-                [self setStatusText:[@"Sync failed: " stringByAppendingString:why.length ? why : [NSString stringWithFormat:@"exit code %d", rc]]];
-                [self checkBridgeStatus];
+                [self setStatusText:[@"Chrome Bridge not connected: " stringByAppendingString:why.length ? why : [NSString stringWithFormat:@"exit code %d", rc]]];
                 return;
             }
+            id res = out.length ? [NSJSONSerialization JSONObjectWithData:out options:0 error:nil] : nil;
+            long fetched = [res isKindOfClass:NSDictionary.class] && [res[@"pulled"] isKindOfClass:NSDictionary.class]
+                ? [res[@"pulled"][@"fetched"] longValue] : 0;
             self.bridgeConnected = YES;
+            self.bridgeDidInitialSync = YES;
             [self refreshUtilityBadges];
+            [self updateBridgeLabels];
             [self importCookiesOverwriting:YES done:^{
                 self.syncing = NO;
-                struct stat st;
-                if (stat(self.jarPath.fileSystemRepresentation, &st) == 0) self.lastJarMtime = st.st_mtime;
-                [self setStatusText:@"Synced with Chrome"];
-                [self reloadPage:nil];
+                [self recordJarStamp];
+                NSString *msg = fetched > 0
+                    ? [NSString stringWithFormat:@"Synced %ld cookies with Chrome", fetched]
+                    : @"Synced with Chrome";
+                [self setStatusText:msg];
+                if (sender != nil || self.tab.web.URL) [self reloadPage:nil];
             }];
         }];
     }];
@@ -3295,18 +3402,21 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
     [NSApp addObserver:self forKeyPath:@"effectiveAppearance" options:0 context:NULL];
     [self rebuildShieldRules:^{
         if (!self.jarPath.length) { start(); return; }
-        [self importCookiesOverwriting:NO done:^{
-            struct stat st;
-            if (stat(self.jarPath.fileSystemRepresentation, &st) == 0) self.lastJarMtime = st.st_mtime;
+        [self importCookiesOverwriting:YES done:^{
+            [self recordJarStamp];
             start();
             [self.store.httpCookieStore addObserver:self];
             [self scheduleCookieExport];
             [self checkBridgeStatus];
-            self.bridgeWatchTimer = [NSTimer scheduledTimerWithTimeInterval:5.0 repeats:YES block:^(NSTimer *tm) {
+            self.bridgeWatchTimer = [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:YES block:^(NSTimer *tm) {
                 if (self.syncing || !self.jarPath.length) return;
-                struct stat st2;
-                if (stat(self.jarPath.fileSystemRepresentation, &st2) == 0 && st2.st_mtime != self.lastJarMtime) {
-                    self.lastJarMtime = st2.st_mtime;
+                struct stat tst;
+                BOOL hasToken = stat(self.bridgeTokenPath.fileSystemRepresentation, &tst) == 0;
+                if (hasToken != self.bridgeConnected) {
+                    [self checkBridgeStatus];
+                }
+                if ([self jarChangedOnDisk]) {
+                    [self recordJarStamp];
                     [self importCookiesOverwriting:YES done:nil];
                 }
             }];

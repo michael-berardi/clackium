@@ -20,7 +20,7 @@ mod gui;
 
 use serde_json::{json, Value};
 
-const VERSION: &str = "0.1.2";
+const VERSION: &str = "0.1.3";
 
 fn print_help() {
     println!("Clackium {} — fast native browser in Clack (desktop + headless QA/agent engine)", VERSION);

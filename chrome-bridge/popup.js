@@ -26,7 +26,7 @@ async function save() {
 }
 
 async function init() {
-  const { live, domain } = await chrome.storage.local.get({ live: false, domain: "" });
+  const { live, domain } = await chrome.storage.local.get({ live: true, domain: "" });
   $("live").checked = live;
   $("domain").value = domain;
   $("id").textContent = chrome.runtime.id;
