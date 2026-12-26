@@ -1,19 +1,39 @@
 # Clackium
 
-A fast native web browser written in Clack and [Bezel](https://github.com/michael-berardi/bezel) — shipping as both a minimalist macOS Liquid Glass desktop browser with standalone Web Apps and a lean headless engine for QA testing, scraping, and AI agents.
+A minimalist native macOS browser and headless agent engine — together in 2.0 MB.
 
-Teams running automated QA checks, site crawls, or agentic web tasks usually pay hundreds of megabytes of RAM and disk for headless Chromium, while still fighting to reuse logins from their everyday browser. Clackium replaces both: a 1.3 MB headless binary with a pure-Clack HTML5/CSS4 extraction engine plus offscreen native WebKit rendering, and a 699 KB Bezel-powered Liquid Glass macOS desktop browser with vertical tabs, one-click standalone Web Apps (zero Chromium), a native WebKit ad and tracker shield, smart contextual automatic dark mode, built-in headless QA runner, and bi-directional Chrome cookie bridge.
+**750× smaller than Chrome** (2.0 MB vs. 1.5 GB). **2× faster cold screenshots** (288 ms vs. 565 ms). **48% less RAM** than headless Chrome on the single-page JavaScript benchmark. One-click standalone Web Apps with zero Chromium.
 
-| Workload (local fixtures, stock Chrome) | Clackium 0.2.0 | Headless Chrome |
-| --- | ---: | ---: |
-| Size on disk | 2.0 MB (1.3 MB headless, 699 KB Bezel UI) | 1.5 GB |
-| Cold 1280×720 PNG screenshot (JS on) | 288 ms | 565 ms |
-| Single-page HTML (JS on) | 559 ms | 962 ms |
-| Warm session screenshot / Fast Markdown | 117 ms / 39 ms | — |
+[Website](https://paretocybernetics.com/projects/clackium/) · [Benchmarks](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Chrome Bridge](docs/CHROME_BRIDGE.md) · [CDP & WebDriver](docs/CDP.md) · [MCP Tools](docs/MCP.md) · [Releases](https://github.com/michael-berardi/clackium/releases)
+
+Automated QA, site crawls, and AI agents normally burn 1.5 GB of disk and hundreds of megabytes of RAM on headless Chrome — and still cannot access your signed-in sessions. Clackium replaces both with a **699 KB Liquid Glass desktop browser** powered by [Bezel](https://github.com/michael-berardi/bezel) and a **1.3 MB headless binary** written in [Clack](https://github.com/michael-berardi/clack), combining offscreen native WebKit rendering with a pure-Clack HTML5/CSS4 extraction engine.
+
+## Benchmarks: Clackium vs. Stock Headless Chrome
+
+Measured on Apple silicon (December 26, 2026) via `bench/run_bench.sh` against stock Google Chrome (`--headless=new`, local fixtures, median of 5 runs):
+
+| Workload | Clackium 0.2.0 | Headless Chrome | Advantage |
+|---|---:|---:|---:|
+| Size on disk | **2.0 MB** (1.3 MB CLI + 699 KB UI) | 1.5 GB | **750× smaller** |
+| Cold 1280×720 PNG (JS on) | **288 ms** (59.3 MiB) | 565 ms (64.3 MiB) | **2.0× faster** |
+| Single-page HTML (JS on) | **559 ms** (30.6 MiB) | 962 ms (59.4 MiB) | **1.7× faster, 48% less RAM** |
+| Warm session screenshot | **117 ms** | — | Persistent offscreen session |
+| Fast Markdown (no JS) | **39 ms** (13.7 MiB) | — | Pure-Clack HTML5/CSS4 |
+| 200-page crawl (8 workers) | **221 ms** (24.7 MiB) | — | ~900 pages/sec |
+
+[Full benchmarks and reproduction script](docs/BENCHMARKS.md)
+
+## Why Clackium
+
+- **One-click standalone macOS Web Apps:** Turn any site into a native Dock app with Liquid Glass chrome and zero Chromium footprint.
+- **Built-in shield and smart dark mode:** Blocks ads and trackers natively inside WebKit and applies contextual automatic dark mode without extensions.
+- **Zero-window headless QA and WCAG audits:** Capture mobile (`375px`) and desktop (`1920px`) full-page screenshots and run accessibility audits completely offscreen — zero windows ever pop onto your display.
+- **Bi-directional Chrome login bridge:** Reuse signed-in sessions from Chrome on demand for authenticated QA and agent workflows. [Chrome Bridge guide](docs/CHROME_BRIDGE.md)
+- **Drop-in Playwright, Selenium, and MCP support:** Expose CDP and WebDriver with `clackium serve`, or attach directly to coding agents via `clackium mcp`.
 
 ## Install
 
-Prebuilt macOS Apple silicon downloads are Developer ID signed, notarized, and verified by checksum; on Linux and Intel Macs, build from source below.
+Prebuilt macOS Apple silicon binaries are Developer ID signed, notarized, and SHA-256 verified. On Linux and Intel Macs, build from source below.
 
 ```sh
 # Headless CLI (~1.2 MB download)
@@ -23,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/michael-berardi/clackium/main/insta
 curl -fsSL https://raw.githubusercontent.com/michael-berardi/clackium/main/install.sh | sh -s -- --app
 ```
 
-Build from source with Clack 0.10.0+ and Bezel 0.7.1+:
+Build from source (requires Clack 0.10.0+ and Bezel 0.7.1+):
 
 ```sh
 git clone https://github.com/michael-berardi/clackium.git
@@ -34,7 +54,7 @@ bezel build --release -o .clack-out/clackium-desktop bezel
 
 ## First use
 
-Open the desktop browser, install any site as a standalone macOS Web App, take a headless screenshot, or run a WCAG audit:
+Open the desktop browser, install a standalone macOS Web App, capture an offscreen mobile screenshot, or run a WCAG 2.1 AA audit:
 
 ```sh
 clackium app https://example.com
@@ -43,29 +63,32 @@ clackium screenshot https://example.com --mobile -o mobile.png
 clackium audit https://example.com
 ```
 
-Run a persistent warm session, expose CDP/WebDriver for Playwright and Selenium, or start the MCP server:
+Expose CDP/WebDriver or launch the MCP server:
 
 ```sh
 clackium serve --cdp --webdriver --port 9222
 clackium mcp
 ```
 
-Bridge logins and cookies with your active Chrome browser:
+Sync authenticated sessions from Chrome:
 
 ```sh
 clackium bridge install-host
 clackium bridge sync
 ```
 
-More details: [Architecture](docs/ARCHITECTURE.md), [Benchmarks](docs/BENCHMARKS.md), [Chrome Bridge](docs/CHROME_BRIDGE.md), [CDP and WebDriver](docs/CDP.md), [MCP Tools](docs/MCP.md), and [Updates](docs/updates.md).
+## Compatibility and limitations
+
+- The Liquid Glass desktop app and offscreen WebKit renderer target macOS; Linux supports source builds of the fast pure-Clack extraction and crawl engine.
+- Read [Updates](docs/updates.md) for signature verification and update controls.
 
 ## Privacy
 
-Clackium collects zero telemetry and requires no account.
-Cookies, bookmarks, history, and installed web app configs stay on your computer under mode 0600, and the Chrome bridge moves cookies locally only when you enable or run it.
-Update checks make at most one anonymous daily request to the GitHub latest-release record, with no identifiers, version, or machine info; disable them via `CLACKIUM_NO_UPDATE_CHECK=1` or Settings -> Updates.
-Full details are in [PRIVACY.md](PRIVACY.md).
+- Clackium collects zero telemetry and requires no account.
+- Cookies, bookmarks, history, and Web App configs stay local under mode `0600`; the Chrome bridge transfers cookies locally only when you invoke it.
+- Update checks make at most one anonymous daily request to GitHub Releases with zero identifiers; disable via `CLACKIUM_NO_UPDATE_CHECK=1` or Settings -> Updates.
+- Full details are in [PRIVACY.md](PRIVACY.md).
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+[Apache 2.0](LICENSE). Built at [Pareto Cybernetics](https://paretocybernetics.com/projects/clackium/).
