@@ -43,7 +43,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKVersion = @"0.2.2";
+static NSString *const CKVersion = @"0.2.3";
 static NSString *const CKDefaultRepo = @"michael-berardi/clackium";
 static NSString *const CKBridgeExtensionId = @"olmfodaelmnacdidmenfknoojoifchbl";
 

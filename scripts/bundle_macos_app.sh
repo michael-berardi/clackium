@@ -30,91 +30,226 @@ bezel build --release -o "$desktop_bin" "$root/bezel"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# Icon: a luminous "C" ring around a faceted prism on an obsidian-indigo squircle, drawn from signed distances.
+# Icon: Pareto Cybernetics high-voltage CRT red-phosphor speedometer 'C' on machined obsidian squircle.
 python3 -I - "$work/icon.png" <<'PY'
 import math, struct, sys, zlib
 
 N = 1024
 
-def clamp(v):
-    return max(0.0, min(1.0, v))
+def clamp(v, lo=0.0, hi=1.0):
+    return lo if v < lo else (hi if v > hi else v)
+
+def smoothstep(e0, e1, x):
+    t = clamp((x - e0) / (e1 - e0))
+    return t * t * (3.0 - 2.0 * t)
+
+def mix(a, b, t):
+    return (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t)
 
 def over(base, color, a):
-    return tuple(base[i] * (1 - a) + color[i] * a for i in range(3))
+    a = clamp(a)
+    return (base[0] * (1.0 - a) + color[0] * a,
+            base[1] * (1.0 - a) + color[1] * a,
+            base[2] * (1.0 - a) + color[2] * a)
 
-def add(base, color, a):
-    return tuple(min(255.0, base[i] + color[i] * a) for i in range(3))
+def add_glow(base, color, a):
+    return (min(255.0, base[0] + color[0] * a),
+            min(255.0, base[1] + color[1] * a),
+            min(255.0, base[2] + color[2] * a))
 
-def ramp(stops, t):
-    t = clamp(t) * (len(stops) - 1)
-    i = min(int(t), len(stops) - 2)
-    return over(stops[i], stops[i + 1], t - i)
-
-# Superellipse body on the 824 px macOS icon grid; the gradient length turns the field into a distance.
 def squircle(px, py):
-    x, y = abs(px - 512) / 412, abs(py - 512) / 412
-    f = x ** 5 + y ** 5
-    if f < 0.05:
-        return -400.0
-    r = f ** 0.2
-    g = math.hypot(x ** 4, y ** 4) / r ** 4
-    return (r - 1) * 412 / max(g, 0.2)
+    x, y = abs(px - 512.0) / 412.0, abs(py - 512.0) / 412.0
+    p = x**5 + y**5
+    if p == 0.0:
+        return -412.0
+    f = p**0.2 - 1.0
+    g = p**-0.8 * math.hypot(x**4, y**4)
+    return (f / g) * 412.0
 
-def triangle(px, py, pts):
-    d = -1e9
-    for i in range(3):
-        (ax, ay), (bx, by) = pts[i], pts[(i + 1) % 3]
-        ex, ey = bx - ax, by - ay
-        d = max(d, ((px - ax) * ey - (py - ay) * ex) / math.hypot(ex, ey))
-    return d
+def sd_seg(dx, dy, ax, ay, bx, by):
+    pax, pay = dx - ax, dy - ay
+    bax, bay = bx - ax, by - ay
+    denom = bax * bax + bay * bay
+    h = clamp((pax * bax + pay * bay) / denom) if denom > 0 else 0.0
+    return math.hypot(pax - bax * h, pay - bay * h), h
 
-R, HALF, GAP = 236.0, 41.0, math.radians(42)
-TIPS = [(512 + R * math.cos(GAP), 512 + s * R * math.sin(GAP)) for s in (1, -1)]
-A, B, C, M = (512, 398), (616, 578), (408, 578), (512, 522)
-FACES = [((A, M, C), (196, 246, 255)), ((A, B, M), (168, 150, 255)), ((M, B, C), (112, 176, 255))]
-OBSIDIAN = [(48, 42, 104), (24, 22, 58), (9, 9, 22)]
-LIGHT = [(110, 240, 255), (92, 150, 255), (150, 104, 255)]
+# True Pareto Cybernetics High-Voltage CRT Red Phosphor on Machined Obsidian Black (NO peach/salmon washout!)
+BG_EDGE    = (15.0, 14.0, 17.0)   # Machined charcoal-obsidian outer so tile reads cleanly on dark Dock!
+BG_CENTER  = (7.0, 5.0, 7.0)      # Deep CRT obsidian recess
+CRIMSON_LO = (150.0, 12.0, 10.0)  # Deep smoldering red
+PHOSPHOR   = (255.0, 40.0, 26.0)  # Pure high-voltage Pareto Cybernetics crimson phosphor (#ff281a / #ff3b28)
+SCARLET_HI = (255.0, 74.0, 48.0)  # Bright scarlet redline
+CORE_HOT   = (255.0, 165.0, 130.0)# Tight razor-thin incandescent filament (NOT wide peach!)
+
+# Optical-balanced open-right C shifted +22px right inside the squircle so it feels centered!
+CX, CY = 536.0, 512.0
+R_ARC = 252.0
+HALF_W = 46.0          # Bold 92px C stroke -> unmistakable iconic 'C' even at 16px/32px!
+OPEN_DEG = 52.0        # Crisp wide open mouth on right (-52 deg to +52 deg) so 'C' NEVER closes at 32px!
+OPEN_RAD = math.radians(OPEN_DEG)
+SWEEP_RAD = 2.0 * math.pi - 2.0 * OPEN_RAD
+
+# Needle tucked cleanly INSIDE the inner dial (r=162px) pointing clockwise into the upper-right redline (-38 deg)
+# so it NEVER bridges across the right-hand opening of the 'C' at 32px!
+NEEDLE_ANG = math.radians(-38.0)
+NX, NY = math.cos(NEEDLE_ANG), math.sin(NEEDLE_ANG)
+
+# 9 crisp bold tachometer ticks (clean at 1024px AND legible at 64px without muddying 32px!)
+TICKS = []
+N_TICKS = 9
+for i in range(N_TICKS):
+    t = i / (N_TICKS - 1)
+    # Clockwise sweep: starts at bottom-left/bottom-right (+52 deg), sweeps clockwise through bottom -> left -> top -> redline (-52 deg)
+    ang = OPEN_RAD + t * SWEEP_RAD
+    ca, sa = math.cos(ang), math.sin(ang)
+    redline = (i >= N_TICKS - 2)
+    r_out = R_ARC - HALF_W - 18.0
+    r_in = r_out - (36.0 if (i % 2 == 0 or redline) else 24.0)
+    tw = 7.0 if (i % 2 == 0 or redline) else 5.0
+    TICKS.append((ca * r_in, sa * r_in, ca * r_out, sa * r_out, tw, t, redline))
+
+# Sharp radial-cut terminal planes for the C arc (machined racing gauge terminals, NOT soft round sausage tubes!)
+# Normal vectors pointing into the open gap from the two cut faces
+T1_COS, T1_SIN = math.cos(OPEN_RAD), math.sin(OPEN_RAD)       # bottom-right terminal radial vector
+T2_COS, T2_SIN = math.cos(-OPEN_RAD), math.sin(-OPEN_RAD)     # top-right terminal radial vector
+
+def sd_cut_arc(dx, dy):
+    r = math.hypot(dx, dy)
+    ang = math.atan2(dy, dx)
+    if ang < 0.0:
+        ang += 2.0 * math.pi
+    in_arc = (ang >= OPEN_RAD) and (ang <= 2.0 * math.pi - OPEN_RAD)
+    if in_arc:
+        t = (ang - OPEN_RAD) / SWEEP_RAD
+        # Crisp slight corner fillet (8px) at the machined radial end cuts
+        d_rad = abs(r - R_ARC) - HALF_W
+        d_end1 = (ang - OPEN_RAD) * r
+        d_end2 = ((2.0 * math.pi - OPEN_RAD) - ang) * r
+        d_end = min(d_end1, d_end2)
+        if d_rad < 0.0 and d_end < 10.0:
+            # Tiny 8px precision bevel at the corner of the radial cut
+            return max(d_rad, -d_end)
+        return d_rad, t
+    else:
+        # Distance to the closer radial cut segment [R_ARC - HALF_W, R_ARC + HALF_W]
+        # Top-right cut (-OPEN_RAD) vs bottom-right cut (+OPEN_RAD)
+        if dy >= 0.0:
+            d, _ = sd_seg(dx, dy, T1_COS * (R_ARC - HALF_W), T1_SIN * (R_ARC - HALF_W),
+                          T1_COS * (R_ARC + HALF_W), T1_SIN * (R_ARC + HALF_W))
+            return d, 0.0
+        else:
+            d, _ = sd_seg(dx, dy, T2_COS * (R_ARC - HALF_W), T2_SIN * (R_ARC - HALF_W),
+                          T2_COS * (R_ARC + HALF_W), T2_SIN * (R_ARC + HALF_W))
+            return d, 1.0
 
 rows = bytearray()
 for y in range(N):
     rows.append(0)
+    dy = y - CY
     for x in range(N):
-        px, py = x + 0.5, y + 0.5
-        d = squircle(px, py)
-        body = clamp(0.5 - d)
-        shadow = 0.34 * math.exp(-(max(squircle(px, py - 12), 0) / 15) ** 2) if d > -1 else 0.0
-        alpha = body + shadow * (1 - body)
-        if alpha < 0.004:
-            rows += b"\0\0\0\0"
+        dsq = squircle(x, y)
+        alpha = clamp(0.5 - dsq)
+        if alpha <= 0.0:
+            rows.extend((0, 0, 0, 0))
             continue
-        col = ramp(OBSIDIAN, (px * 0.35 + py) / 1290)
-        dx, dy = px - 512, py - 512
-        dist = math.hypot(dx, dy)
-        col = add(col, (52, 60, 150), 0.55 * math.exp(-(dist / 250) ** 2))
-        if d > -5:
-            col = add(col, (150, 150, 220), 0.5 * clamp((d + 5) / 3) * clamp(1 - py / 640))
-        # Round-capped ring, open to the right.
-        if abs(math.atan2(dy, dx)) >= GAP:
-            ring = abs(dist - R) - HALF
+
+        dx = x - CX
+        r = math.hypot(dx, dy)
+
+        # 1. Machined dark-obsidian squircle with crisp top-lit subtle gradient (pops cleanly on BOTH dark & light Docks!)
+        top_t = clamp((924.0 - y) / 824.0)
+        radial_d = clamp(r / 440.0)
+        col = mix(BG_CENTER, BG_EDGE, 0.35 + 0.50 * radial_d + 0.25 * top_t)
+
+        # Subtle CRT phosphor ambient pool behind the dial
+        col = add_glow(col, (120.0, 12.0, 10.0), 0.16 * math.exp(-((r / 330.0) ** 2)))
+
+        # 2. Signed distance to crisp radial-cut C arc (zero seams, smooth continuous clockwise energy ramp!)
+        ang = math.atan2(dy, dx)
+        if ang < 0.0:
+            ang += 2.0 * math.pi
+        if (ang >= OPEN_RAD) and (ang <= 2.0 * math.pi - OPEN_RAD):
+            t_arc = (ang - OPEN_RAD) / SWEEP_RAD
+            d_arc = abs(r - R_ARC) - HALF_W
         else:
-            ring = min(math.hypot(px - tx, py - ty) for tx, ty in TIPS) - HALF
-        tone = ramp(LIGHT, (dx * 0.45 + dy + 300) / 600)
-        if ring > 0:
-            col = add(col, tone, 0.30 * math.exp(-ring / 34))
-        lit = over(tone, (255, 255, 255), 0.32 * clamp(1 - abs(ring + HALF * 1.45) / 14) if dist > R else 0.0)
-        col = over(col, lit, clamp(0.5 - ring))
-        if 380 < px < 645 and 370 < py < 606:
-            for pts, face in FACES:
-                col = over(col, face, clamp(0.5 - triangle(px, py, pts)))
-        col = tuple(c * body / alpha for c in col)
-        rows += bytes((int(col[0]), int(col[1]), int(col[2]), int(alpha * 255)))
+            if dy >= 0.0:
+                d_arc, _ = sd_seg(dx, dy, T1_COS * (R_ARC - HALF_W), T1_SIN * (R_ARC - HALF_W),
+                                  T1_COS * (R_ARC + HALF_W), T1_SIN * (R_ARC + HALF_W))
+                t_arc = 0.0
+            else:
+                d_arc, _ = sd_seg(dx, dy, T2_COS * (R_ARC - HALF_W), T2_SIN * (R_ARC - HALF_W),
+                                  T2_COS * (R_ARC + HALF_W), T2_SIN * (R_ARC + HALF_W))
+                t_arc = 1.0
+
+        # Smooth, continuous high-voltage crimson phosphor ramp (no abrupt cutoff anywhere!)
+        # Bottom-right start -> rich crimson -> vivid #ff281a around the C -> intense scarlet redline at top-right!
+        e = smoothstep(0.0, 1.0, t_arc)
+        arc_col = mix(CRIMSON_LO, PHOSPHOR, smoothstep(0.0, 0.55, e))
+        arc_col = mix(arc_col, SCARLET_HI, smoothstep(0.55, 1.0, e))
+
+        # Tight, disciplined CRT phosphor glow (keeps the interior dark and C silhouette razor-sharp at 32px!)
+        if d_arc > 0.0:
+            g_str = (0.20 + 0.24 * e) * math.exp(-d_arc / 30.0)
+            col = add_glow(col, PHOSPHOR, g_str)
+
+        # 3. Bold precision tachometer ticks tucked cleanly inside the C
+        if 110.0 < r < 205.0:
+            for ax, ay, bx, by, tw, tt, redline in TICKS:
+                dt, _ = sd_seg(dx, dy, ax, ay, bx, by)
+                dt -= tw
+                if dt < 1.5:
+                    tcol = SCARLET_HI if redline else mix(CRIMSON_LO, PHOSPHOR, 0.35 + 0.65 * tt)
+                    col = over(col, tcol, clamp(0.5 - dt) * (0.95 if redline else 0.72))
+
+        # 4. Crisp solid C arc body with tight incandescent centerline filament
+        arc_cov = clamp(0.5 - d_arc)
+        if arc_cov > 0.0:
+            # Tight inner phosphor filament (sharp & high-voltage, not milky peach)
+            core = math.exp(-((abs(r - R_ARC) / (HALF_W * 0.30)) ** 2))
+            body_col = mix(arc_col, CORE_HOT, core * (0.14 + 0.36 * smoothstep(0.4, 1.0, e)))
+            # Subtle dark outer bevel edge for precision machined feel
+            edge_shade = smoothstep(HALF_W - 7.0, HALF_W, abs(r - R_ARC))
+            body_col = mix(body_col, (body_col[0] * 0.76, body_col[1] * 0.65, body_col[2] * 0.65), edge_shade * 0.55)
+            col = over(col, body_col, arc_cov)
+
+        # 5. Razor-tapered speedometer needle tucked cleanly INSIDE the C (length 168px -> NEVER crosses C gap!)
+        dn, h_n = sd_seg(dx, dy, -NX * 32.0, -NY * 32.0, NX * 168.0, NY * 168.0)
+        nw = 15.0 * (1.0 - h_n) + 3.2 * h_n
+        dn_edge = dn - nw
+        if dn_edge > 0.0 and dn_edge < 26.0:
+            col = add_glow(col, PHOSPHOR, 0.28 * math.exp(-dn_edge / 11.0))
+        if dn_edge < 1.5:
+            ncov = clamp(0.5 - dn_edge)
+            # Crisp crimson body with razor hot tip
+            ncol = mix(PHOSPHOR, CORE_HOT, smoothstep(0.35, 0.96, h_n))
+            col = over(col, ncol, ncov)
+
+        # 6. Tight machined center pivot hub (dark cap + crisp red phosphor ring)
+        if r < 42.0:
+            if r < 34.0:
+                col = over(col, (16.0, 12.0, 14.0), clamp(34.0 - r))
+            hub_ring = abs(r - 30.0) - 5.0
+            if hub_ring < 1.5:
+                col = over(col, PHOSPHOR, clamp(0.5 - hub_ring))
+            if r < 10.0:
+                col = over(col, SCARLET_HI, clamp(10.0 - r))
+
+        # 7. Crisp machined squircle perimeter bevel (guarantees clean separation on BOTH dark and light macOS Docks!)
+        if dsq > -14.0:
+            rim = clamp(1.0 - abs(dsq + 3.0) / 3.0)
+            top_rim = clamp((620.0 - y) / 520.0)
+            rim_col = mix((78.0, 42.0, 44.0), (225.0, 68.0, 56.0), 0.28 + 0.52 * top_rim)
+            col = over(col, rim_col, rim * (0.65 + 0.25 * top_rim))
+
+        rows.extend((int(clamp(col[0], 0, 255)), int(clamp(col[1], 0, 255)), int(clamp(col[2], 0, 255)), int(alpha * 255.0 + 0.5)))
 
 def chunk(tag, data):
-    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
+ihdr = struct.pack(">IIBBBBB", N, N, 8, 6, 0, 0, 0)
+png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + chunk(b"IEND", b"")
 with open(sys.argv[1], "wb") as f:
-    f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", N, N, 8, 6, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b""))
+    f.write(png)
 PY
 
 iconset="$work/Clackium.iconset"

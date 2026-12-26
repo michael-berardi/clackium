@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.3 — 2026-12-26
+
+### Added
+- **New Speedometer `C` Icon:** Redesigned the macOS app icon with a Pareto Cybernetics high-voltage CRT red-phosphor speedometer `C` on a machined obsidian squircle — crisp from 16px/32px up to 1024px on both dark and light Docks.
+- **X.com Promoted Tweet & Trend Blocking:** Added surgical X (`x.com` / `twitter.com`) promoted post (`Ad` / `Promoted`) and promoted trend (`Promoted by`) filtering to the native Ad & Tracker Shield without touching regular tweets.
+
 ## 0.2.2 — 2026-12-26
 
 ### Added
