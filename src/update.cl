@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
-pub const VERSION: &str = "0.3.2";
+pub const VERSION: &str = "0.3.3";
 
 const AGENT: &str = "clackium-update-check";
 const DAY: u64 = 86400;
@@ -295,6 +295,18 @@ fn brew_managed(exe: &str) -> bool {
     real.contains("/Cellar/")
 }
 
+pub fn verify_binary_signature(path: &str) -> Result<(), String> {
+    if std::env::consts::OS != "macos" {
+        return Ok(());
+    }
+    let req = "=anchor apple generic and certificate leaf[subject.OU] = \"T63VT9UAY2\"";
+    match Command::new("/usr/bin/codesign").args(["--verify", "--strict", "-R", req, path]).status() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(_) => Err("code signature or signing identity verification failed; nothing was installed".to_string()),
+        Err(e) => Err(format!("cannot run codesign: {}", e)),
+    }
+}
+
 fn unpack(archive: &str, dir: &str) -> Result<(), String> {
     match Command::new("tar").args(["-xzf", archive, "-C", dir]).status() {
         Ok(s) => if s.success() { Ok(()) } else { Err("cannot unpack the release archive".to_string()) },
@@ -319,7 +331,9 @@ fn download_and_install(version: &str) -> Result<(), String> {
         curl(format!("{}/{}", base, name).as_str(), 600, file.as_str())?;
         verify_download(file.as_str(), sums.as_str(), name.as_str())?;
         unpack(file.as_str(), dir.as_str())?;
-        swap_in(format!("{}/clackium", dir).as_str(), exe.as_str())
+        let bin = format!("{}/clackium", dir);
+        verify_binary_signature(bin.as_str())?;
+        swap_in(bin.as_str(), exe.as_str())
     });
     let _ = std::fs::remove_dir_all(std::path::Path::new(dir.as_str()));
     result
@@ -624,4 +638,21 @@ fn todays_check_is_reused() {
     assert!(!fresh_check(&s, 1000 + DAY));
     s.error = "offline".to_string();
     assert!(!fresh_check(&s, 1001));
+}
+
+#[test]
+fn unsigned_or_adhoc_binary_is_rejected_on_macos() {
+    if std::env::consts::OS != "macos" {
+        return;
+    }
+    let dir = format!("{}/clackium-sig-test-{}", std::env::temp_dir().display(), crate::mcp::random_id());
+    std::fs::create_dir_all(dir.as_str()).unwrap();
+    let fake = format!("{}/fake-bin", dir);
+    std::fs::write(fake.as_str(), "#!/bin/sh\necho hi\n").unwrap();
+    assert!(verify_binary_signature(fake.as_str()).is_err());
+    std::fs::remove_dir_all(std::path::Path::new(dir.as_str())).unwrap();
+    let installed = "/Applications/Clackium.app/Contents/MacOS/clackium";
+    if std::path::Path::new(installed).exists() {
+        assert!(verify_binary_signature(installed).is_ok());
+    }
 }

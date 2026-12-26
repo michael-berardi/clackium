@@ -89,7 +89,7 @@ fn hop_headers(given: &[(String, String)], cross_origin: bool, keep_body: bool, 
             }
             continue;
         }
-        if cross_origin && (name == "authorization" || name == "host" || name == "proxy-authorization") {
+        if cross_origin && (name == "authorization" || name == "host" || name == "proxy-authorization" || name == "x-api-key" || name == "api-key" || name == "x-auth-token" || name == "x-access-token") {
             continue;
         }
         if !keep_body && (name == "content-type" || name == "content-length") {

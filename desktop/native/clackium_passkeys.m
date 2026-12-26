@@ -216,8 +216,9 @@ static void CKAuthenticateTouchID(NSString *reason, void (^done)(BOOL ok, NSStri
         policy = LAPolicyDeviceOwnerAuthentication;
         canErr = nil;
         if (![ctx canEvaluatePolicy:policy error:&canErr]) {
-            // Headless / CI / no biometric hardware fallback: allow after confirming user intent
-            dispatch_async(dispatch_get_main_queue(), ^{ done(YES, nil); });
+            // Fail closed: never claim user verification when device auth is unavailable
+            NSString *msg = canErr.localizedDescription ?: @"Device authentication unavailable";
+            dispatch_async(dispatch_get_main_queue(), ^{ done(NO, msg); });
             return;
         }
     }
@@ -253,7 +254,7 @@ static NSMutableArray<CKSecurityKeyDelegate *> *gActiveSKDelegates = nil;
             @"authenticatorAttachment": @"platform",
             @"response": @{
                 @"clientDataJSON": CKB64URLEncode(r.rawClientDataJSON),
-                @"attestationObject": CKB64URLEncode(r.rawAttestationObject)
+                @"attestationObject": r.rawAttestationObject ? CKB64URLEncode(r.rawAttestationObject) : @""
             }
         };
     } else if ([cred isKindOfClass:ASAuthorizationPlatformPublicKeyCredentialAssertion.class]) {
@@ -279,7 +280,7 @@ static NSMutableArray<CKSecurityKeyDelegate *> *gActiveSKDelegates = nil;
             @"authenticatorAttachment": @"cross-platform",
             @"response": @{
                 @"clientDataJSON": CKB64URLEncode(r.rawClientDataJSON),
-                @"attestationObject": CKB64URLEncode(r.rawAttestationObject)
+                @"attestationObject": r.rawAttestationObject ? CKB64URLEncode(r.rawAttestationObject) : @""
             }
         };
     } else if ([cred isKindOfClass:ASAuthorizationSecurityKeyPublicKeyCredentialAssertion.class]) {
@@ -399,6 +400,7 @@ void CKHandlePasskeyMessage(NSDictionary *msg, WKWebView *webView, WKFrameInfo *
     // Tier 1: Apple native macOS Passkey sheet (iCloud Keychain + Touch ID + iPhone Hybrid QR + USB Security Key)
     // when Clackium is built with Apple's com.apple.developer.web-browser.public-key-credential provisioning profile.
     if (hasAppleBrowserEnt) {
+        if (isConditional) { reply(nil, @"NotAllowedError: conditional mediation not active"); return; }
         if (@available(macOS 13.5, *)) {
             if (!gActiveSKDelegates) gActiveSKDelegates = [NSMutableArray new];
             ASPublicKeyCredentialClientData *cd = [[ASPublicKeyCredentialClientData alloc] initWithChallenge:challenge origin:origin];
@@ -900,34 +902,50 @@ NSDictionary *CKImportChromeLoginsOffline(void) {
 // The page only ever sees usernames until the user clicks a suggestion. The chosen
 // password is then written into the focused form from an isolated content world.
 
+WKContentWorld *CKAutofillContentWorld(void) {
+    static WKContentWorld *world = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        world = [WKContentWorld worldWithName:@"dev.clackium.autofill"];
+    });
+    return world;
+}
+
+static NSString *CKRandomNonce(void) {
+    uint8_t b[16];
+    if (SecRandomCopyBytes(kSecRandomDefault, sizeof(b), b) != errSecSuccess) return NSUUID.UUID.UUIDString;
+    NSMutableString *out = [NSMutableString stringWithCapacity:32];
+    for (int i = 0; i < 16; i++) [out appendFormat:@"%02x", b[i]];
+    return out;
+}
+
 WKUserScript *CKAutofillUserScript(void) {
-    // Runs at document start so every built-in below is captured before page code can replace it.
+    // Runs in an isolated WKContentWorld so page scripts can never inspect, spoof, or monkey-patch autofill.
     NSString *js = @"(function(){'use strict';"
         @"if(window.__clackiumAutofillShow)return;"
         @"const h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.clackiumAutofill;if(!h)return;"
         @"const post=h.postMessage.bind(h),later=window.setTimeout.bind(window),attach=Element.prototype.attachShadow;"
-        @"const nonce=Array.from(crypto.getRandomValues(new Uint32Array(4)),n=>n.toString(16)).join('-');"
-        @"let bar=null,curInput=null;"
-        @"const hide=()=>{if(bar){bar.remove();bar=null;}};"
-        @"const show=(n,users)=>{if(n!==nonce)return;hide();if(!curInput||!users||!users.length)return;"
+        @"let bar=null,curInput=null,activeNonce='';"
+        @"const hide=()=>{if(bar){bar.remove();bar=null;}activeNonce='';};"
+        @"const show=(n,users)=>{hide();if(!n||!curInput||!users||!users.length)return;activeNonce=n;"
         @"const r=curInput.getBoundingClientRect();bar=document.createElement('div');"
         @"const root=attach.call(bar,{mode:'closed'}),list=document.createElement('div');"
         @"list.style.cssText='position:fixed;z-index:2147483647;left:'+Math.max(8,r.left)+'px;top:'+Math.min(innerHeight-48,r.bottom+4)+'px;background:rgba(28,30,38,0.95);color:#f2f2f7;border:1px solid rgba(255,255,255,0.16);border-radius:10px;padding:4px;box-shadow:0 10px 30px rgba(0,0,0,0.45);font:12.5px -apple-system,system-ui,sans-serif;display:flex;flex-direction:column;gap:2px;backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);';"
         @"users.slice(0,4).forEach((u,i)=>{const b=document.createElement('button');b.type='button';b.textContent='Fill '+u;"
         @"b.style.cssText='text-align:left;padding:6px 10px;border:0;border-radius:7px;background:transparent;color:#f2f2f7;cursor:pointer;font:inherit;';"
         @"b.onmouseenter=()=>b.style.background='rgba(75,116,255,0.28)';b.onmouseleave=()=>b.style.background='transparent';"
-        @"b.onmousedown=e=>{if(!e.isTrusted)return;e.preventDefault();post({op:'fill',nonce,index:i});hide();};list.appendChild(b);});"
+        @"b.onmousedown=e=>{if(!e.isTrusted||!activeNonce)return;e.preventDefault();const nToUse=activeNonce;hide();post({op:'fill',nonce:nToUse,index:i});};list.appendChild(b);});"
         @"root.appendChild(list);document.documentElement.appendChild(bar);};"
         @"Object.defineProperty(window,'__clackiumAutofillShow',{value:show});"
         @"document.addEventListener('focusin',e=>{const t=e.target;if(!t||t.tagName!=='INPUT')return;"
         @"if(t.type==='password'||/user|email|login/i.test((t.name||'')+' '+(t.autocomplete||'')+' '+(t.id||''))){"
-        @"curInput=t;try{post({op:'query',nonce});}catch(err){}}},true);"
+        @"curInput=t;try{post({op:'query'});}catch(err){}}},true);"
         @"document.addEventListener('focusout',()=>later(hide,180),true);"
         @"})();";
     static WKUserScript *cached = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        cached = [[WKUserScript alloc] initWithSource:js injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
+        cached = [[WKUserScript alloc] initWithSource:js injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:CKAutofillContentWorld()];
     });
     return cached;
 }
@@ -963,29 +981,33 @@ void CKHandleAutofillMessage(NSDictionary *msg, WKWebView *webView, WKFrameInfo 
     if (!frameInfo || !frameInfo.isMainFrame) return;
     NSString *scheme = frameInfo.securityOrigin.protocol.lowercaseString ?: @"";
     NSString *host = frameInfo.securityOrigin.host.lowercaseString ?: @"";
-    if (!host.length || !([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"])) return;
+    BOOL isLocalHttp = [scheme isEqualToString:@"http"] && ([host isEqualToString:@"localhost"] || [host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"::1"]);
+    if (!host.length || !([scheme isEqualToString:@"https"] || isLocalHttp)) return;
     NSString *op = [msg[@"op"] isKindOfClass:NSString.class] ? msg[@"op"] : @"";
-    NSString *nonce = [msg[@"nonce"] isKindOfClass:NSString.class] ? msg[@"nonce"] : @"";
-    if (!nonce.length) return;
     NSString *origin = [NSString stringWithFormat:@"%@://%@:%ld", scheme, host, (long)frameInfo.securityOrigin.port];
 
     if ([op isEqualToString:@"query"]) {
         CKWatchClicks();
         NSArray<NSDictionary *> *creds = CKPasswordsForHost(host);
-        objc_setAssociatedObject(webView, &CKAutofillStateKey, @{@"nonce": nonce, @"origin": origin, @"creds": creds}, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (!creds.count) return;
+        if (!creds.count) { objc_setAssociatedObject(webView, &CKAutofillStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); return; }
+        NSString *nativeNonce = CKRandomNonce();
+        objc_setAssociatedObject(webView, &CKAutofillStateKey, @{@"nonce": nativeNonce, @"origin": origin, @"creds": creds, @"ts": @(NSProcessInfo.processInfo.systemUptime)}, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSData *jd = [NSJSONSerialization dataWithJSONObject:[creds valueForKey:@"username"] options:0 error:nil];
         if (!jd) return;
         NSString *js = [NSString stringWithFormat:@"window.__clackiumAutofillShow && window.__clackiumAutofillShow(%@, %@);",
-                        CKJSONString(nonce), [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding]];
-        [webView evaluateJavaScript:js completionHandler:nil];
+                        CKJSONString(nativeNonce), [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding]];
+        [webView evaluateJavaScript:js inFrame:frameInfo inContentWorld:CKAutofillContentWorld() completionHandler:nil];
         return;
     }
 
     if (![op isEqualToString:@"fill"]) return;
+    NSString *nonce = [msg[@"nonce"] isKindOfClass:NSString.class] ? msg[@"nonce"] : @"";
     NSDictionary *state = objc_getAssociatedObject(webView, &CKAutofillStateKey);
+    // Burn nonce on first fill attempt regardless of outcome.
+    objc_setAssociatedObject(webView, &CKAutofillStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSNumber *index = [msg[@"index"] isKindOfClass:NSNumber.class] ? msg[@"index"] : nil;
-    if (!index || ![state[@"nonce"] isEqualToString:nonce] || ![state[@"origin"] isEqualToString:origin]) return;
+    NSTimeInterval ts = [state[@"ts"] doubleValue];
+    if (!nonce.length || !index || ![state[@"nonce"] isEqualToString:nonce] || ![state[@"origin"] isEqualToString:origin] || (NSProcessInfo.processInfo.systemUptime - ts > 60.0)) return;
     NSArray<NSDictionary *> *creds = state[@"creds"];
     if (index.integerValue < 0 || (NSUInteger)index.integerValue >= creds.count) return;
     if (!CKConsumeClickIn(webView)) return;
@@ -1004,7 +1026,7 @@ void CKHandleAutofillMessage(NSDictionary *msg, WKWebView *webView, WKFrameInfo 
     [webView callAsyncJavaScript:body
                        arguments:@{@"u": cred[@"username"], @"p": password, @"proto": [scheme stringByAppendingString:@":"], @"host": host}
                          inFrame:frameInfo
-                  inContentWorld:[WKContentWorld worldWithName:@"ClackiumAutofill"]
+                  inContentWorld:CKAutofillContentWorld()
                completionHandler:^(id _Nullable result, NSError * _Nullable error) {
         if (error) NSLog(@"Clackium autofill failed: %@", error.localizedDescription);
     }];

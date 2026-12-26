@@ -141,6 +141,28 @@ fn resolve_rel_url(base: &str, rel: &str) -> String {
     r.to_string()
 }
 
+pub fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c < ' ' && c != '\t' && c != '\n' && c != '\r' => {},
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn same_origin_http_url(base_url: &str, candidate: &str) -> bool {
+    let Some(b) = cookies::parse_url(base_url) else { return false; };
+    let Some(c) = cookies::parse_url(candidate) else { return false; };
+    (c.scheme == "http" || c.scheme == "https") && c.scheme == b.scheme && c.host.eq_ignore_ascii_case(&b.host) && c.port == b.port
+}
+
 pub struct DiscoveredWebApp {
     pub name: String,
     pub url: String,
@@ -221,11 +243,11 @@ pub fn discover_webapp(url: &str) -> DiscoveredWebApp {
                     }
                     if let Some(su) = m.get("start_url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
                         let r = resolve_rel_url(&manifest_href, su);
-                        if !r.is_empty() { start_url = r; }
+                        if !r.is_empty() && same_origin_http_url(&final_url, &r) { start_url = r; }
                     }
                     if let Some(sc) = m.get("scope").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
                         let r = resolve_rel_url(&manifest_href, sc);
-                        if !r.is_empty() { scope = r; }
+                        if !r.is_empty() && same_origin_http_url(&final_url, &r) { scope = r; }
                     }
                     if let Some(tc) = m.get("theme_color").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
                         theme_color = tc.trim().to_string();
@@ -404,8 +426,8 @@ try:
             try:
                 req = urllib.request.Request(u, headers=ua)
                 with urllib.request.urlopen(req, timeout=8) as r:
-                    data = r.read()
-                if len(data) > 100:
+                    data = r.read(2 * 1024 * 1024 + 1)
+                if 100 < len(data) <= 2 * 1024 * 1024:
                     p = os.path.join(tmp, "dl_icon")
                     with open(p, "wb") as f: f.write(data)
                     img_path = p
@@ -564,13 +586,24 @@ pub fn run_webapp_cli(args: &[String]) -> i32 {
                 info.url = url.clone();
             }
 
-            let slug = slugify(&info.name);
+            let mut slug = slugify(&info.name);
             let dir = install_dir();
             let _ = std::fs::create_dir_all(&dir);
-            let app_path = format!("{}/{}.app", dir, info.name);
-            let macos_dir = format!("{}/Contents/MacOS", app_path);
-            let res_dir = format!("{}/Contents/Resources", app_path);
-            let _ = std::fs::remove_dir_all(&app_path);
+            let mut app_path = format!("{}/{}.app", dir, info.name);
+            if let Ok(old_raw) = std::fs::read_to_string(format!("{}/Contents/Resources/webapp.json", app_path)) {
+                if let Ok(old_v) = serde_json::from_str::<Value>(&old_raw) {
+                    let old_host = old_v.get("host").and_then(|v| v.as_str()).unwrap_or("");
+                    if !old_host.is_empty() && !old_host.eq_ignore_ascii_case(&info.host) {
+                        let hs = slugify(&info.host);
+                        slug = format!("{}-{}", slug, hs);
+                        app_path = format!("{}/{} ({}).app", dir, info.name, safe_app_name(&info.host));
+                    }
+                }
+            }
+            let stage_path = format!("{}/.{}.staging-{}.app", dir, slug, std::process::id());
+            let _ = std::fs::remove_dir_all(&stage_path);
+            let macos_dir = format!("{}/Contents/MacOS", stage_path);
+            let res_dir = format!("{}/Contents/Resources", stage_path);
             if let Err(e) = std::fs::create_dir_all(&macos_dir) {
                 eprintln!("error: cannot create app bundle: {}", e);
                 return 1;
@@ -634,12 +667,25 @@ pub fn run_webapp_cli(args: &[String]) -> i32 {
                    <key>CKWebAppURL</key><string>{}</string>\n\
                    <key>CKWebAppId</key><string>{}</string>\n\
                  </dict></plist>\n",
-                slug, info.name, info.name, exec_name, crate::VERSION, crate::VERSION, info.url, slug
+                xml_escape(&slug), xml_escape(&info.name), xml_escape(&info.name), xml_escape(&exec_name), xml_escape(crate::VERSION), xml_escape(crate::VERSION), xml_escape(&info.url), xml_escape(&slug)
             );
-            let _ = std::fs::write(format!("{}/Contents/Info.plist", app_path), plist);
+            let _ = std::fs::write(format!("{}/Contents/Info.plist", stage_path), plist);
             let _ = std::process::Command::new("/usr/bin/codesign")
-                .args(["--force", "--deep", "--sign", "-", &app_path])
+                .args(["--force", "--deep", "--sign", "-", &stage_path])
                 .status();
+            let backup_path = format!("{}/.{}.prev-{}.app", dir, slug, std::process::id());
+            let had_old = std::fs::metadata(&app_path).is_ok();
+            if had_old {
+                let _ = std::fs::remove_dir_all(&backup_path);
+                let _ = std::fs::rename(&app_path, &backup_path);
+            }
+            if let Err(e) = std::fs::rename(&stage_path, &app_path) {
+                if had_old { let _ = std::fs::rename(&backup_path, &app_path); }
+                let _ = std::fs::remove_dir_all(&stage_path);
+                eprintln!("error: cannot finalize app bundle: {}", e);
+                return 1;
+            }
+            if had_old { let _ = std::fs::remove_dir_all(&backup_path); }
 
             let mut list = load_registry();
             list.retain(|e| {
@@ -691,20 +737,30 @@ pub fn run_webapp_cli(args: &[String]) -> i32 {
                 return 2;
             }
             let mut list = load_registry();
-            let mut removed = false;
-            list.retain(|a| {
+            let mut match_idx: Option<usize> = list.iter().position(|a| {
                 let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-                let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-                if id == target || name == target {
-                    if let Some(p) = a.get("appPath").and_then(|v| v.as_str()) {
-                        let _ = std::fs::remove_dir_all(p);
-                    }
-                    removed = true;
-                    false
-                } else {
-                    true
-                }
+                let path = a.get("appPath").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                id == target || path == target
             });
+            if match_idx.is_none() {
+                let hits: Vec<usize> = list.iter().enumerate().filter_map(|(i, a)| {
+                    let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                    if name == target { Some(i) } else { None }
+                }).collect();
+                if hits.len() > 1 {
+                    eprintln!("error: multiple web apps match `{}`; specify the exact id from `clackium webapp list`", target);
+                    return 2;
+                }
+                match_idx = hits.first().copied();
+            }
+            let mut removed = false;
+            if let Some(idx) = match_idx {
+                let a = list.remove(idx);
+                if let Some(p) = a.get("appPath").and_then(|v| v.as_str()) {
+                    let _ = std::fs::remove_dir_all(p);
+                }
+                removed = true;
+            }
             let _ = save_registry(&list);
             if removed {
                 println!("removed {}", target);
@@ -758,4 +814,17 @@ fn webapp_slug_and_name_sanitize() {
     assert_eq!(safe_app_name("  My/App:Test  "), "My App Test".to_string());
     assert_eq!(parse_icon_size("192x192 512x512"), 512);
     assert_eq!(resolve_rel_url("https://www.youtube.com/watch?v=1", "/manifest.webmanifest"), "https://www.youtube.com/manifest.webmanifest".to_string());
+}
+
+#[test]
+fn webapp_xml_escape_and_same_origin_block_injection() {
+    let evil = "https://evil.test/</string><key>LSEnvironment</key><dict><key>X</key><string>1";
+    let esc = xml_escape(evil);
+    assert!(!esc.contains('<'));
+    assert!(!esc.contains('>'));
+    assert!(esc.contains("&lt;/string&gt;"));
+    assert!(same_origin_http_url("https://app.example.com/home", "https://app.example.com/start"));
+    assert!(!same_origin_http_url("https://app.example.com/home", "https://other.example.com/start"));
+    assert!(!same_origin_http_url("https://app.example.com/home", "file:///etc/passwd"));
+    assert!(!same_origin_http_url("https://app.example.com/home", "javascript:alert(1)"));
 }

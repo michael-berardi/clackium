@@ -390,9 +390,17 @@ void CKUpdaterInstallAndRelaunch(NSString *repo, NSString *version,
                         return;
                     }
 
-                    // 5. Verify code signature strictly
-                    if (!CKUpdaterRunTool(@"/usr/bin/codesign", @[@"--verify", @"--deep", @"--strict", stagedApp], &toolErr)) {
-                        fail(@"Code signature verification failed — aborted safely");
+                    // 5. Verify code signature strictly against Apple Developer ID + Team ID + bundle identifier
+                    NSString *reqExpr = @"=anchor apple generic and identifier \"dev.clackium.browser\" and certificate leaf[subject.OU] = \"T63VT9UAY2\"";
+                    if (!CKUpdaterRunTool(@"/usr/bin/codesign", @[@"--verify", @"--deep", @"--strict", @"-R", reqExpr, stagedApp], &toolErr)) {
+                        fail(@"Code signature or signing identity check failed — aborted safely");
+                        return;
+                    }
+                    NSDictionary *stagedPlist = [NSDictionary dictionaryWithContentsOfFile:[stagedApp stringByAppendingPathComponent:@"Contents/Info.plist"]];
+                    NSString *stagedVer = [stagedPlist[@"CFBundleShortVersionString"] isKindOfClass:NSString.class] ? stagedPlist[@"CFBundleShortVersionString"] : @"";
+                    NSString *curVer = [NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] isKindOfClass:NSString.class] ? NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] : @"0.0.0";
+                    if (![stagedVer isEqualToString:cleanVer] || !CKUpdaterIsNewer(stagedVer, curVer)) {
+                        fail(@"Unpacked update version mismatch — aborted safely");
                         return;
                     }
 

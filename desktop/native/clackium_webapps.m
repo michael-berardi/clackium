@@ -306,15 +306,14 @@ static NSImage * _Nullable CKFetchIconImage(NSArray<NSString *> *urls) {
     for (NSString *raw in urls) {
         if (![raw isKindOfClass:NSString.class] || !raw.length) continue;
         NSURL *u = [NSURL URLWithString:raw];
-        if (!u || (![u.scheme isEqualToString:@"https"] && ![u.scheme isEqualToString:@"http"] && ![u.scheme isEqualToString:@"file"])) continue;
+        NSString *sch = u.scheme.lowercaseString ?: @"";
+        if (!u || (![sch isEqualToString:@"https"] && ![sch isEqualToString:@"http"])) continue;
 
         __block NSData *data = nil;
-        if ([u.scheme isEqualToString:@"file"]) {
-            data = [NSData dataWithContentsOfURL:u];
-        } else {
+        {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             NSURLSessionDataTask *task = [sess dataTaskWithURL:u completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
-                if (!e && d.length > 64) {
+                if (!e && d.length > 64 && d.length <= 2 * 1024 * 1024) {
                     NSInteger code = [r isKindOfClass:NSHTTPURLResponse.class] ? [(NSHTTPURLResponse *)r statusCode] : 200;
                     if (code >= 200 && code < 300) data = d;
                 }
@@ -615,7 +614,11 @@ static void CKWebAppSaveRegistry(NSArray<NSDictionary *> *apps) {
         [clean addObject:m];
     }
     NSData *data = [NSJSONSerialization dataWithJSONObject:clean options:NSJSONWritingPrettyPrinted error:nil];
-    if (data) [data writeToFile:CKWebAppsRegistryPath() atomically:YES];
+    if (data) {
+        NSString *p = CKWebAppsRegistryPath();
+        NSString *tmp = [NSString stringWithFormat:@"%@.%d.tmp", p, (int)getpid()];
+        if ([data writeToFile:tmp atomically:NO]) { chmod(tmp.fileSystemRepresentation, 0600); rename(tmp.fileSystemRepresentation, p.fileSystemRepresentation); }
+    }
     CKWebAppInvalidateList();
 }
 
@@ -660,8 +663,13 @@ NSDictionary *CKWebAppInstallSync(NSDictionary *opts) {
     // Never replace a different app's bundle that happens to share the display name (e.g. the "Web App" fallback).
     NSData *oldData = [NSData dataWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Contents/Resources/webapp.json"]];
     id oldCfg = oldData.length ? [NSJSONSerialization JSONObjectWithData:oldData options:0 error:nil] : nil;
-    if (CKWebAppHasNonLatin(name) && [oldCfg isKindOfClass:NSDictionary.class] && ![oldCfg[@"id"] isEqual:slug]) {
-        appPath = [installDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@ (%@).app", name, slug]];
+    if ([oldCfg isKindOfClass:NSDictionary.class]) {
+        NSString *oldHost = [oldCfg[@"host"] isKindOfClass:NSString.class] ? [oldCfg[@"host"] lowercaseString] : @"";
+        if ((oldHost.length && ![oldHost isEqualToString:host]) || (!oldHost.length && ![oldCfg[@"id"] isEqual:slug])) {
+            NSString *suffix = CKWebAppShortHash(host.length ? host : rawUrl);
+            slug = [NSString stringWithFormat:@"%@-%@", slug, suffix];
+            appPath = [installDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@ (%@).app", name, CKWebAppSafeFileName(host.length ? host : suffix)]];
+        }
     }
     NSString *tmpApp = [installDir stringByAppendingPathComponent:[NSString stringWithFormat:@".%@.staging-%@.app", slug, NSUUID.UUID.UUIDString]];
     NSString *macosDir = [tmpApp stringByAppendingPathComponent:@"Contents/MacOS"];
@@ -802,10 +810,29 @@ BOOL CKWebAppReveal(NSString *idOrName) {
 NSDictionary *CKWebAppRemove(NSString *idOrName) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSMutableArray<NSDictionary *> *list = [CKWebAppList() mutableCopy];
+    NSInteger targetIdx = NSNotFound;
+    for (NSUInteger i = 0; i < list.count; i++) {
+        NSDictionary *w = list[i];
+        if ([w[@"id"] isEqualToString:idOrName] || [w[@"appPath"] isEqualToString:idOrName]) {
+            targetIdx = (NSInteger)i;
+            break;
+        }
+    }
+    if (targetIdx == NSNotFound) {
+        NSInteger nameHits = 0, hitIdx = NSNotFound;
+        for (NSUInteger i = 0; i < list.count; i++) {
+            NSString *wn = [list[i][@"name"] isKindOfClass:NSString.class] ? list[i][@"name"] : @"";
+            if (wn.length && [wn caseInsensitiveCompare:idOrName] == NSOrderedSame) {
+                nameHits++; hitIdx = (NSInteger)i;
+            }
+        }
+        if (nameHits == 1) targetIdx = hitIdx;
+    }
     NSMutableArray<NSDictionary *> *kept = [NSMutableArray new];
     BOOL removed = NO;
-    for (NSDictionary *w in list) {
-        if ([w[@"id"] isEqualToString:idOrName] || [w[@"name"] caseInsensitiveCompare:idOrName] == NSOrderedSame) {
+    for (NSUInteger i = 0; i < list.count; i++) {
+        NSDictionary *w = list[i];
+        if ((NSInteger)i == targetIdx) {
             NSString *ap = w[@"appPath"];
             if (ap.length) [fm removeItemAtPath:ap error:nil];
             removed = YES;

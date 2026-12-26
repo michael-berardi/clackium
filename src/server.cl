@@ -103,7 +103,11 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
     // Read one byte at a time so no bytes of a following WebSocket frame are consumed.
     let mut head: Vec<u8> = Vec::new();
     let mut one: Vec<u8> = vec![0u8; 1];
+    let started = std::time::Instant::now();
     loop {
+        if started.elapsed().as_secs() >= 15 {
+            return Err("header read timeout".to_string());
+        }
         match stream.read(&mut one) {
             Ok(1) => head.push(one[0]),
             _ => return Err("connection closed".to_string()),

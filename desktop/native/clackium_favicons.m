@@ -6,6 +6,7 @@
 
 #import <Cocoa/Cocoa.h>
 #include <sys/stat.h>
+#include <arpa/inet.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -308,6 +309,23 @@ static NSString * _Nullable CKFaviconDataToURI(NSData *data, NSString * _Nullabl
     return b64.length ? [@"data:image/png;base64," stringByAppendingString:b64] : nil;
 }
 
+static BOOL CKFavIsPrivateHost(NSString * _Nullable raw);
+
+@interface CKFavRedirectGuard : NSObject <NSURLSessionTaskDelegate>
+@end
+@implementation CKFavRedirectGuard
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+    (void)session; (void)task; (void)response;
+    NSURL *u = request.URL;
+    NSString *sch = u.scheme.lowercaseString ?: @"";
+    if (!u || (![sch isEqualToString:@"https"] && ![sch isEqualToString:@"http"]) || CKFavIsPrivateHost(u.host)) {
+        completionHandler(nil);
+        return;
+    }
+    completionHandler(request);
+}
+@end
+
 static NSURLSession *CKFavSession(void) {
     static NSURLSession *sess = nil;
     static dispatch_once_t onceToken;
@@ -321,7 +339,9 @@ static NSURLSession *CKFavSession(void) {
             @"User-Agent": @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15",
             @"Accept": @"image/png,image/svg+xml,image/webp,image/x-icon,image/*,*/*;q=0.8"
         };
-        sess = [NSURLSession sessionWithConfiguration:cfg];
+        static CKFavRedirectGuard *guard = nil;
+        guard = [CKFavRedirectGuard new];
+        sess = [NSURLSession sessionWithConfiguration:cfg delegate:guard delegateQueue:nil];
     });
     return sess;
 }
@@ -392,6 +412,51 @@ static NSArray<NSString *> *CKFavParseHTMLLinks(NSData *htmlData, NSURL *baseURL
 }
 
 /* A challenge (403) or server error may clear as soon as a real tab visits. */
+static BOOL CKFavIsPrivateIPv4(uint32_t ipHostOrder) {
+    uint8_t a = (ipHostOrder >> 24) & 0xFF;
+    uint8_t b = (ipHostOrder >> 16) & 0xFF;
+    if (a == 0 || a == 10 || a == 127) return YES;
+    if (a == 169 && b == 254) return YES;
+    if (a == 172 && b >= 16 && b <= 31) return YES;
+    if (a == 192 && b == 168) return YES;
+    if (a == 100 && b >= 64 && b <= 127) return YES;
+    return NO;
+}
+
+static BOOL CKFavIsPrivateHost(NSString * _Nullable raw) {
+    NSString *h = [raw.lowercaseString stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+    while ([h hasSuffix:@"."]) h = [h substringToIndex:h.length - 1];
+    if (!h.length) return YES;
+    if ([h hasPrefix:@"["] && [h hasSuffix:@"]"]) h = [h substringWithRange:NSMakeRange(1, h.length - 2)];
+    if ([h isEqualToString:@"localhost"] || [h hasSuffix:@".local"] || [h hasSuffix:@".localhost"] || [h hasSuffix:@".internal"]) return YES;
+    const char *cs = h.UTF8String;
+    if (!cs) return YES;
+    struct in_addr v4;
+    if (inet_aton(cs, &v4) == 1) return CKFavIsPrivateIPv4(ntohl(v4.s_addr));
+    if ([h containsString:@":"]) {
+        struct in6_addr v6;
+        if (inet_pton(AF_INET6, cs, &v6) != 1) return YES;
+        BOOL allZero = YES;
+        for (int i = 0; i < 15; i++) if (v6.s6_addr[i] != 0) { allZero = NO; break; }
+        if (allZero && (v6.s6_addr[15] == 0 || v6.s6_addr[15] == 1)) return YES;
+        if ((v6.s6_addr[0] & 0xFE) == 0xFC) return YES;
+        if (v6.s6_addr[0] == 0xFE && (v6.s6_addr[1] & 0xC0) == 0x80) return YES;
+        uint32_t tail4 = ((uint32_t)v6.s6_addr[12] << 24) | ((uint32_t)v6.s6_addr[13] << 16) | ((uint32_t)v6.s6_addr[14] << 8) | (uint32_t)v6.s6_addr[15];
+        BOOL z10 = YES;
+        for (int i = 0; i < 10; i++) if (v6.s6_addr[i] != 0) { z10 = NO; break; }
+        // ::ffff:a.b.c.d (IPv4-mapped) and ::a.b.c.d (IPv4-compatible)
+        if (z10 && ((v6.s6_addr[10] == 0xFF && v6.s6_addr[11] == 0xFF) || (v6.s6_addr[10] == 0 && v6.s6_addr[11] == 0))) {
+            return CKFavIsPrivateIPv4(tail4);
+        }
+        // 64:ff9b::/96 (NAT64 well-known prefix)
+        BOOL nat64 = (v6.s6_addr[0] == 0x00 && v6.s6_addr[1] == 0x64 && v6.s6_addr[2] == 0xFF && v6.s6_addr[3] == 0x9B);
+        for (int i = 4; nat64 && i < 12; i++) if (v6.s6_addr[i] != 0) nat64 = NO;
+        if (nat64) return CKFavIsPrivateIPv4(tail4);
+        return NO;
+    }
+    return NO;
+}
+
 static BOOL CKFavIsTransient(NSHTTPURLResponse * _Nullable http) {
     return http && (http.statusCode == 403 || http.statusCode >= 500);
 }
@@ -410,13 +475,13 @@ static void CKFavTryCandidates(NSArray<NSString *> *candidates, NSUInteger index
         return;
     }
     NSURL *u = [NSURL URLWithString:raw];
-    if (!u || (![u.scheme.lowercaseString isEqualToString:@"https"] && ![u.scheme.lowercaseString isEqualToString:@"http"])) {
+    if (!u || (![u.scheme.lowercaseString isEqualToString:@"https"] && ![u.scheme.lowercaseString isEqualToString:@"http"]) || CKFavIsPrivateHost(u.host)) {
         CKFavTryCandidates(candidates, index + 1, transient, done);
         return;
     }
     [[CKFavSession() dataTaskWithURL:u completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable resp, NSError * _Nullable err) {
         NSHTTPURLResponse *http = [resp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)resp : nil;
-        if (!err && data.length && (!http || (http.statusCode >= 200 && http.statusCode < 300))) {
+        if (!err && data.length && data.length <= 1024 * 1024 && (!http || (http.statusCode >= 200 && http.statusCode < 300))) {
             NSString *uri = CKFaviconDataToURI(data, resp.MIMEType);
             if (uri.length) {
                 done(uri, NO);
@@ -506,7 +571,7 @@ void CKFaviconResolveForHost(NSString * _Nullable rawHost,
         }
         // Direct probes missed: fetch HTML <head> to discover <link rel="icon"> on CDN/custom paths.
         NSURL *pageURL = [NSURL URLWithString:[base stringByAppendingString:@"/"]];
-        if (!pageURL) { CKFavFinishHost(host, nil, transient); return; }
+        if (!pageURL || CKFavIsPrivateHost(pageURL.host)) { CKFavFinishHost(host, nil, transient); return; }
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:pageURL];
         [req setValue:@"text/html,application/xhtml+xml;q=0.9,*/*;q=0.5" forHTTPHeaderField:@"Accept"];
         [[CKFavSession() dataTaskWithRequest:req completionHandler:^(NSData * _Nullable htmlData, NSURLResponse * _Nullable resp, NSError * _Nullable err) {

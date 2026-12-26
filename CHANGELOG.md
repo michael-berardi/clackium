@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.3 — 2026-12-26
+
+- **Security Hardening Sweep (zero performance impact):**
+- **Headless WebKit navigation isolation:** Blocked web-page-initiated `window.open('file://...')` and `file://` navigations in `platform/macos/clackium_webkit.m` unless explicitly requested by the caller.
+- **Isolated Password Autofill content world:** Moved `clackiumAutofill` script and message handler into an isolated `WKContentWorld` (`dev.clackium.autofill`) unreachable from page JS, switched to natively generated 128-bit single-use random nonces, and enforced HTTPS-only autofill (except localhost).
+- **Signed updater identity pinning:** Pinned both the native desktop updater and CLI updater on macOS to Apple Developer ID anchor + Team ID `T63VT9UAY2` (`dev.clackium.browser` for the app bundle) using `codesign -R =...` plus version-monotonicity verification.
+- **Web App & Favicon hardening:** XML-escaped all `Info.plist` fields and enforced same-origin `http(s)` `start_url`/`scope` in `clackium webapp install`, added collision-safe ID/bundle disambiguation with atomic staging and exact-ID-first removal, hardened `clackiumWebApp` IPC (main-frame only, `securityOrigin`-derived host, strict field validation, `isValidJSONObject` guard), and blocked private/loopback/NAT64/obfuscated-IPv4 SSRF (including redirects) plus `file://` and >2 MB icon fetches.
+- **Browser & HTTP server hardening:** Failed closed in `CKAuthenticateTouchID` when device authentication is unavailable, required confirmation sheets for non-`mailto:`/`tel:` external URL schemes, disabled automatic unsolicited JS popups and capped simultaneous popup windows at 4, added a strict CSP to `desktop/web/index.html`, stripped custom API-key headers (`X-Api-Key`/`X-Auth-Token`) on cross-origin redirects, enforced a 15-second total header read deadline on local HTTP servers, and wrote local JSON stores with `0600` permissions.
+
 ## 0.3.2 — 2026-12-26
 
 - **Best-in-class private Ad & Tracker Shield (`100/100` on AdBlock Tester, 703 native WebKit DFA rules):** Expanded network, cosmetic, anti-adblock, and UI seam-healing coverage with zero telemetry — strips ads, trackers, consent/fundraiser overlays, legacy Flash ad units, and third-party floating Google One Tap prompts without breaking explicit Sign in with Google buttons; adds YouTube flat-grid ad removal with 3-column pre-Shorts reflow (zero blank holes), X.com Tailwind promoted-trend + Premium upsell stripping, BBC sticky subscription banner hiding, NYTimes editorial rail preservation, and LinkedIn One Tap / Jobs sign-in modal / promoted-post cleanup.

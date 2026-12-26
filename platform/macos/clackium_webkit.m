@@ -72,7 +72,7 @@ static void CKSleep(double ms) {
 @property (nonatomic, strong) WKNavigation *pending;
 @property (nonatomic, copy) NSString *navError;
 @property (nonatomic, assign) BOOL navDone;
-@property (nonatomic, assign) BOOL navCommitted, navSalvaged;
+@property (nonatomic, assign) BOOL navCommitted, navSalvaged, allowFileNav;
 @property (nonatomic, assign) NSInteger status;
 @property (nonatomic, assign) double width, height, dpr, timeoutMs;
 @end
@@ -105,9 +105,24 @@ static void CKSleep(double ms) {
     }
     decide(WKNavigationResponsePolicyAllow);
 }
-/* New-window links load in place: there is only one view per session. */
+- (void)webView:(WKWebView *)w decidePolicyForNavigationAction:(WKNavigationAction *)a decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
+    NSURL *u = a.request.URL;
+    NSString *scheme = u.scheme.lowercaseString ?: @"";
+    if ([scheme isEqualToString:@"file"] && !self.allowFileNav) {
+        decide(WKNavigationActionPolicyCancel);
+        return;
+    }
+    if (a.targetFrame.isMainFrame && ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])) {
+        self.allowFileNav = NO;
+    }
+    decide(WKNavigationActionPolicyAllow);
+}
+/* New-window links load in place: allow only http, https, and about. */
 - (WKWebView *)webView:(WKWebView *)w createWebViewWithConfiguration:(WKWebViewConfiguration *)c forNavigationAction:(WKNavigationAction *)a windowFeatures:(WKWindowFeatures *)f {
-    [w loadRequest:a.request];
+    NSString *scheme = a.request.URL.scheme.lowercaseString ?: @"";
+    if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"] || [scheme isEqualToString:@"about"]) {
+        [w loadRequest:a.request];
+    }
     return nil;
 }
 - (void)userContentController:(WKUserContentController *)u didReceiveScriptMessage:(WKScriptMessage *)m {
@@ -375,6 +390,7 @@ static NSString *CKNavigate(CKSession *s, NSDictionary *req, NSDate *deadline) {
     s.navCommitted = NO;
     s.navError = nil;
     s.status = 0;
+    s.allowFileNav = u.fileURL;
     if (hasHtml) {
         s.status = 200;
         s.pending = [s.web loadHTMLString:req[@"html"] baseURL:u];

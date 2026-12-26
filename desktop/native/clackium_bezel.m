@@ -38,6 +38,7 @@ extern BOOL CKWebAppReveal(NSString *idOrName);
 extern NSDictionary *CKWebAppRemove(NSString *idOrName);
 extern NSDictionary *CKWebAppRefreshAll(void);
 extern WKUserScript *CKPasskeyUserScript(void);
+extern WKContentWorld *CKAutofillContentWorld(void);
 extern WKUserScript *CKAutofillUserScript(void);
 extern void CKHandlePasskeyMessage(NSDictionary *msg, WKWebView *webView, WKFrameInfo * _Nullable frameInfo, NSWindow * _Nullable window);
 extern void CKHandleAutofillMessage(NSDictionary *msg, WKWebView *webView, WKFrameInfo * _Nullable frameInfo);
@@ -71,7 +72,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKVersion = @"0.3.1";
+static NSString *const CKVersion = @"0.3.3";
 static NSString *const CKDefaultRepo = @"michael-berardi/clackium";
 static NSString *const CKBridgeExtensionId = @"olmfodaelmnacdidmenfknoojoifchbl";
 
@@ -101,6 +102,7 @@ static NSDictionary *CKParsePayload(const char * _Nullable json) {
 }
 
 static NSString *CKToJSONString(id obj) {
+    if (!obj || ![NSJSONSerialization isValidJSONObject:obj]) return @"{}";
     NSData *d = [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil];
     return d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : @"{}";
 }
@@ -112,10 +114,16 @@ static id _Nullable CKReadJSONFile(NSString *path) {
 }
 
 static void CKWriteJSONFile(NSString *path, id obj) {
+    if (!obj || ![NSJSONSerialization isValidJSONObject:obj]) return;
     NSString *dir = [path stringByDeletingLastPathComponent];
-    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @(0700)} error:nil];
     NSData *d = [NSJSONSerialization dataWithJSONObject:obj options:NSJSONWritingPrettyPrinted error:nil];
-    if (d) [d writeToFile:path atomically:YES];
+    if (!d) return;
+    NSString *tmp = [NSString stringWithFormat:@"%@.%d.tmp", path, (int)getpid()];
+    if ([d writeToFile:tmp atomically:NO]) {
+        chmod(tmp.fileSystemRepresentation, 0600);
+        rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation);
+    }
 }
 
 static NSString *CKDataDir(void) {
@@ -1605,7 +1613,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         [ucc addScriptMessageHandler:self name:@"clackiumShield"];
         [ucc addScriptMessageHandler:self name:@"clackiumWebApp"];
         [ucc addScriptMessageHandler:self name:@"clackiumPasskey"];
-        [ucc addScriptMessageHandler:self name:@"clackiumAutofill"];
+        [ucc addScriptMessageHandler:self contentWorld:CKAutofillContentWorld() name:@"clackiumAutofill"];
         [ucc addScriptMessageHandler:self name:@"clackiumDarkMode"];
         [ucc addScriptMessageHandler:self name:@"clackiumCtx"];
         if (self.shieldEnabled && self.shieldRuleList) {
@@ -1618,6 +1626,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
 - (WKWebViewConfiguration *)makeTabConfigForHost:(NSString * _Nullable)host {
     WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
     cfg.processPool = self.sharedProcessPool;
+    cfg.preferences.javaScriptCanOpenWindowsAutomatically = NO;
     cfg.websiteDataStore = self.store;
     cfg.allowsAirPlayForMediaPlayback = YES;
     cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
@@ -1904,31 +1913,77 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         }
         [self emitPartialState:@{@"tabs": [self tabsSnapshot]}];
     } else if ([message.name isEqualToString:@"clackiumWebApp"]) {
-        if ([message.body isKindOfClass:NSDictionary.class]) {
-            NSMutableDictionary *app = [(NSDictionary *)message.body mutableCopy];
-            NSString *host = [app[@"host"] isKindOfClass:NSString.class] ? [app[@"host"] lowercaseString] : @"";
-            BOOL alreadyInstalled = NO;
-            for (NSDictionary *w in CKWebAppList()) {
-                if ([[w[@"host"] lowercaseString] isEqualToString:host]) { alreadyInstalled = YES; break; }
-            }
-            app[@"installed"] = @(alreadyInstalled);
-            NSString *iconCandidate = [app[@"iconUrl"] isKindOfClass:NSString.class] ? app[@"iconUrl"] : @"";
-            NSString *cachedFav = CKFaviconCachedForHost(host);
-            if (cachedFav.length) tab.favicon = cachedFav;
-            if (iconCandidate.length) {
-                __weak CKBezelController *wFav = self;
-                NSURL *curU = tab.webView.URL;
-                NSString *orig = curU.host.length ? [NSString stringWithFormat:@"%@://%@%@", curU.scheme ?: @"https", curU.host, curU.port ? [NSString stringWithFormat:@":%@", curU.port] : @""] : nil;
-                CKFaviconResolveForHost(host, orig, @[iconCandidate], !cachedFav.length, ^(NSString * _Nullable dataUrl) {
-                    CKBezelController *st = wFav;
-                    if (!st || !dataUrl.length) return;
-                    [st applyFavicon:dataUrl forHost:host];
-                });
-            }
-            tab.installableApp = app;
-            [self emitPartialState:@{@"tabs": [self tabsSnapshot]}];
+        if (!message.frameInfo || !message.frameInfo.isMainFrame || ![message.body isKindOfClass:NSDictionary.class]) return;
+        WKSecurityOrigin *so = message.frameInfo.securityOrigin;
+        NSString *scheme = so.protocol.lowercaseString ?: @"";
+        NSString *host = so.host.lowercaseString ?: @"";
+        if (!host.length || !([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"])) return;
+        NSDictionary *raw = (NSDictionary *)message.body;
+        NSString *orig = [NSString stringWithFormat:@"%@://%@%@", scheme, host, (so.port > 0 && so.port != ([scheme isEqualToString:@"https"] ? 443 : 80)) ? [NSString stringWithFormat:@":%ld", (long)so.port] : @""];
+        NSString *candUrl = [raw[@"url"] isKindOfClass:NSString.class] ? raw[@"url"] : @"";
+        NSURL *cu = candUrl.length ? [NSURL URLWithString:candUrl] : nil;
+        BOOL sameOrig = (cu && [cu.scheme.lowercaseString isEqualToString:scheme] && [cu.host.lowercaseString isEqualToString:host]);
+        NSString *safeUrl = sameOrig ? cu.absoluteString : (tab.webView.URL.absoluteString ?: orig);
+        NSString *candScope = [raw[@"scope"] isKindOfClass:NSString.class] ? raw[@"scope"] : @"";
+        NSURL *su = candScope.length ? [NSURL URLWithString:candScope] : nil;
+        NSString *safeScope = (su && [su.scheme.lowercaseString isEqualToString:scheme] && [su.host.lowercaseString isEqualToString:host]) ? su.absoluteString : [orig stringByAppendingString:@"/"];
+        NSString *safeName = [raw[@"name"] isKindOfClass:NSString.class] ? [(NSString *)raw[@"name"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : host;
+        if (safeName.length > 64) safeName = [safeName substringToIndex:64];
+        NSString *safeTheme = [raw[@"themeColor"] isKindOfClass:NSString.class] ? raw[@"themeColor"] : @"";
+        if (safeTheme.length > 32) safeTheme = @"";
+        NSString *iconCandidate = [raw[@"iconUrl"] isKindOfClass:NSString.class] ? raw[@"iconUrl"] : @"";
+        if (iconCandidate.length > 2048 || (![iconCandidate hasPrefix:@"https://"] && ![iconCandidate hasPrefix:@"http://"] && ![iconCandidate hasPrefix:@"data:image/"])) iconCandidate = @"";
+        BOOL installable = [raw[@"installable"] isKindOfClass:NSNumber.class] ? [raw[@"installable"] boolValue] : NO;
+        BOOL alreadyInstalled = NO;
+        for (NSDictionary *w in CKWebAppList()) {
+            if ([[w[@"host"] lowercaseString] isEqualToString:host]) { alreadyInstalled = YES; break; }
         }
+        NSMutableDictionary *app = [@{
+            @"name": safeName.length ? safeName : host,
+            @"url": safeUrl,
+            @"scope": safeScope,
+            @"host": host,
+            @"iconUrl": iconCandidate,
+            @"themeColor": safeTheme,
+            @"installable": @(installable),
+            @"installed": @(alreadyInstalled)
+        } mutableCopy];
+        NSString *cachedFav = CKFaviconCachedForHost(host);
+        if (cachedFav.length) tab.favicon = cachedFav;
+        if (iconCandidate.length) {
+            __weak CKBezelController *wFav = self;
+            CKFaviconResolveForHost(host, orig, @[iconCandidate], !cachedFav.length, ^(NSString * _Nullable dataUrl) {
+                CKBezelController *st = wFav;
+                if (!st || !dataUrl.length) return;
+                [st applyFavicon:dataUrl forHost:host];
+            });
+        }
+        tab.installableApp = app;
+        [self emitPartialState:@{@"tabs": [self tabsSnapshot]}];
     }
+}
+
+- (void)openExternalURL:(NSURL *)u fromHost:(NSString *)pageHost {
+    NSString *scheme = u.scheme.lowercaseString ?: @"";
+    if (!scheme.length || [scheme isEqualToString:@"file"] || [scheme isEqualToString:@"javascript"] || [scheme isEqualToString:@"data"]) return;
+    if ([scheme isEqualToString:@"mailto"] || [scheme isEqualToString:@"tel"]) {
+        [[NSWorkspace sharedWorkspace] openURL:u];
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSAlert *al = [NSAlert new];
+        al.alertStyle = NSAlertStyleInformational;
+        al.messageText = [NSString stringWithFormat:@"Open %@ link?", scheme];
+        al.informativeText = [NSString stringWithFormat:@"%@ wants to open an external application for %@", pageHost.length ? pageHost : @"This page", u.absoluteString.length > 160 ? [[u.absoluteString substringToIndex:160] stringByAppendingString:@"…"] : u.absoluteString];
+        [al addButtonWithTitle:@"Open"];
+        [al addButtonWithTitle:@"Cancel"];
+        NSWindow *anchor = self.bezelWindow ?: NSApp.keyWindow;
+        if (anchor) {
+            [al beginSheetModalForWindow:anchor completionHandler:^(NSModalResponse resp) {
+                if (resp == NSAlertFirstButtonReturn) [[NSWorkspace sharedWorkspace] openURL:u];
+            }];
+        }
+    });
 }
 
 - (BOOL)isSameWebAppFamily:(NSURL *)u {
@@ -1955,10 +2010,10 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
                              [scheme isEqualToString:@"data"] || [scheme isEqualToString:@"file"] ||
                              [scheme isEqualToString:@"javascript"] || [scheme isEqualToString:@"bezel"] || scheme.length == 0);
 
-    // Forward external app links (mailto:, tel:, slack:, etc.) ONLY on explicit user link click (never unsolicited redirect)
+    // Forward external app links ONLY on explicit user link click; confirm non-mailto/tel schemes.
     if (!isInternalScheme) {
         if (action.navigationType == WKNavigationTypeLinkActivated && ![scheme isEqualToString:@"file"]) {
-            [[NSWorkspace sharedWorkspace] openURL:u];
+            [self openExternalURL:u fromHost:webView.URL.host ?: @"this page"];
         }
         decisionHandler(WKNavigationActionPolicyCancel);
         return;
@@ -2150,7 +2205,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     BOOL isWebScheme = ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]);
     if (scheme.length && !isWebScheme && ![scheme isEqualToString:@"about"] && ![scheme isEqualToString:@"blob"] && ![scheme isEqualToString:@"data"] && ![scheme isEqualToString:@"javascript"]) {
         if (action.navigationType == WKNavigationTypeLinkActivated && ![scheme isEqualToString:@"file"]) {
-            [[NSWorkspace sharedWorkspace] openURL:u];
+            [self openExternalURL:u fromHost:webView.URL.host ?: @"this page"];
         }
         return nil;
     }
@@ -2166,8 +2221,8 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
                     [urlLow containsString:@"/oauth/"] ||
                     [urlLow containsString:@"/oauth2/"]);
 
-    // Open a dedicated popup window ONLY for explicit sized popups or OAuth sign-in dialogs
-    if (hasPopupSize || isOAuth) {
+    // Open a dedicated popup window ONLY for explicit sized popups or OAuth sign-in dialogs (capped at 4)
+    if ((hasPopupSize || isOAuth) && self.popupWindows.count < 4) {
         CGFloat pw = windowFeatures.width ? MAX(380.0, MIN(960.0, windowFeatures.width.doubleValue)) : 520.0;
         CGFloat ph = windowFeatures.height ? MAX(420.0, MIN(900.0, windowFeatures.height.doubleValue)) : 680.0;
         NSRect parentF = self.bezelWindow ? self.bezelWindow.frame : NSMakeRect(200, 200, 1280, 840);
