@@ -43,7 +43,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKVersion = @"0.2.3";
+static NSString *const CKVersion = @"0.2.4";
 static NSString *const CKDefaultRepo = @"michael-berardi/clackium";
 static NSString *const CKBridgeExtensionId = @"olmfodaelmnacdidmenfknoojoifchbl";
 
@@ -1094,12 +1094,16 @@ static CKBezelController * _Nullable gCtrl = nil;
         popWin.title = u.host.length ? u.host : @"Sign In";
         popWin.releasedWhenClosed = NO;
 
-        WKUserContentController *ucc = configuration.userContentController ?: [WKUserContentController new];
-        [ucc addScriptMessageHandler:self name:@"clackiumPasskey"];
-        [ucc addScriptMessageHandler:self name:@"clackiumAutofill"];
-        [ucc addUserScript:CKPasskeyUserScript()];
-        [ucc addUserScript:CKAutofillUserScript()];
-        configuration.userContentController = ucc;
+        // WebKit passes a shared configuration.userContentController that already has clackiumPasskey/clackiumAutofill;
+        // never re-add handlers onto an existing controller (which throws NSInvalidArgumentException).
+        if (!configuration.userContentController) {
+            WKUserContentController *ucc = [WKUserContentController new];
+            [ucc addScriptMessageHandler:self name:@"clackiumPasskey"];
+            [ucc addScriptMessageHandler:self name:@"clackiumAutofill"];
+            [ucc addUserScript:CKPasskeyUserScript()];
+            [ucc addUserScript:CKAutofillUserScript()];
+            configuration.userContentController = ucc;
+        }
 
         WKWebView *popWV = [[WKWebView alloc] initWithFrame:popWin.contentView.bounds configuration:configuration];
         popWV.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;

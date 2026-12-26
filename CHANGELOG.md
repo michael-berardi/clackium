@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.4 — 2026-12-26
+
+### Fixed
+- **Sign in with Google Popup Crash:** Fixed an `NSInvalidArgumentException` crash in `createWebViewWithConfiguration:` when opening OAuth popups (e.g., LinkedIn "Continue with Google") caused by re-registering `clackiumPasskey`/`clackiumAutofill` on WebKit's shared `userContentController`. OAuth popups now open cleanly with `window.opener`, `postMessage`, cookies, and `window.close()` intact.
+- **Multi-Profile Offline Chrome Cookie Import:** Offline Chrome cookie import now merges cookies across all Chrome profiles sorted oldest-to-newest so logins stored in any profile (`Default`, `Profile 1`, `Profile 2`, etc.) are pulled cleanly with the freshest session winning.
+
 ## 0.2.3 — 2026-12-26
 
 ### Added

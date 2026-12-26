@@ -638,7 +638,7 @@ NSDictionary *CKWebAppInstallSync(NSDictionary *opts) {
         @"iconUrl": iconCandidates.firstObject ?: @"",
         @"themeColor": themeColor,
         @"installedAt": nowIso,
-        @"clackiumVersion": @"0.2.3",
+        @"clackiumVersion": @"0.2.4",
         @"engine": @"bezel"
     };
     NSData *cfgData = [NSJSONSerialization dataWithJSONObject:cfg options:NSJSONWritingPrettyPrinted error:nil];
@@ -652,8 +652,8 @@ NSDictionary *CKWebAppInstallSync(NSDictionary *opts) {
         @"CFBundleExecutable": execName,
         @"CFBundleIconFile": @"AppIcon",
         @"CFBundlePackageType": @"APPL",
-        @"CFBundleShortVersionString": @"0.2.3",
-        @"CFBundleVersion": @"0.2.3",
+        @"CFBundleShortVersionString": @"0.2.4",
+        @"CFBundleVersion": @"0.2.4",
         @"LSMinimumSystemVersion": @"14.0",
         @"NSHighResolutionCapable": @YES,
         @"NSPrincipalClass": @"NSApplication",

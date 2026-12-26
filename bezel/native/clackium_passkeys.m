@@ -776,8 +776,7 @@ void CKHandleAutofillMessage(NSDictionary *msg, WKWebView *webView) {
 NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath) {
     NSString *base = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Google/Chrome"];
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *bestDb = nil;
-    NSDate *bestMtime = nil;
+    NSMutableArray<NSDictionary *> *dbs = [NSMutableArray new];
     NSMutableArray *cands = [NSMutableArray arrayWithObject:@"Default"];
     for (int i = 1; i <= 20; i++) [cands addObject:[NSString stringWithFormat:@"Profile %d", i]];
     for (NSString *prof in cands) {
@@ -785,17 +784,15 @@ NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath) {
             NSString *p = [[base stringByAppendingPathComponent:prof] stringByAppendingPathComponent:sub];
             NSDictionary *attrs = [fm attributesOfItemAtPath:p error:nil];
             if (!attrs || [attrs fileSize] < 4096) continue;
-            NSDate *mt = attrs.fileModificationDate;
-            if (!bestMtime || [mt compare:bestMtime] == NSOrderedDescending) { bestMtime = mt; bestDb = p; }
+            [dbs addObject:@{@"path": p, @"mtime": attrs.fileModificationDate ?: NSDate.distantPast}];
+            break;
         }
     }
-    if (!bestDb) return @{@"ok": @NO, @"error": @"No Chrome Cookies database found"};
-
-    NSString *tmpDb = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"ck-ck-%@.sqlite", NSUUID.UUID.UUIDString]];
-    NSError *cpErr = nil;
-    if (![fm copyItemAtPath:bestDb toPath:tmpDb error:&cpErr]) {
-        return @{@"ok": @NO, @"error": cpErr.localizedDescription ?: @"macOS blocked access to Chrome Cookies — grant access or click Sync while Chrome is open"};
-    }
+    if (!dbs.count) return @{@"ok": @NO, @"error": @"No Chrome Cookies database found"};
+    [dbs sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [(NSDate *)a[@"mtime"] compare:(NSDate *)b[@"mtime"]];
+    }];
+    NSString *bestDb = dbs.lastObject[@"path"];
 
     NSDictionary *kq = @{
         (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
@@ -807,7 +804,6 @@ NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath) {
     CFTypeRef kItem = NULL;
     OSStatus ks = SecItemCopyMatching((__bridge CFDictionaryRef)kq, &kItem);
     if (ks != errSecSuccess || !kItem) {
-        [fm removeItemAtPath:tmpDb error:nil];
         return @{@"ok": @NO, @"error": @"Keychain did not grant Chrome Safe Storage access"};
     }
     NSData *safePw = (__bridge_transfer NSData *)kItem;
@@ -815,9 +811,15 @@ NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath) {
     // crypto-guard: allow weak-hash Chromium legacy v10 cookie format mandates PBKDF2-HMAC-SHA1, read only
     CCKeyDerivationPBKDF(kCCPBKDF2, (const char *)safePw.bytes, safePw.length, (const uint8_t *)"saltysalt", 9, kCCPRFHmacAlgSHA1, 1003, aesKey, 16);
 
-    sqlite3 *db = NULL;
     NSMutableArray *pulled = [NSMutableArray new];
-    if (sqlite3_open_v2(tmpDb.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+    NSError *lastCpErr = nil;
+    for (NSDictionary *dbInfo in dbs) {
+        NSString *srcDb = dbInfo[@"path"];
+        NSString *tmpDb = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"ck-ck-%@.sqlite", NSUUID.UUID.UUIDString]];
+        NSError *cpErr = nil;
+        if (![fm copyItemAtPath:srcDb toPath:tmpDb error:&cpErr]) { lastCpErr = cpErr; continue; }
+        sqlite3 *db = NULL;
+        if (sqlite3_open_v2(tmpDb.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
         int dbVer = 0;
         sqlite3_stmt *vst = NULL;
         if (sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key='version'", -1, &vst, NULL) == SQLITE_OK) {
@@ -886,8 +888,12 @@ NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath) {
             sqlite3_finalize(st);
         }
         sqlite3_close(db);
+        }
+        [fm removeItemAtPath:tmpDb error:nil];
     }
-    [fm removeItemAtPath:tmpDb error:nil];
+    if (!pulled.count && lastCpErr) {
+        return @{@"ok": @NO, @"error": lastCpErr.localizedDescription ?: @"macOS blocked access to Chrome Cookies — grant access or click Sync while Chrome is open"};
+    }
 
     // Merge into existing jar (Chrome cookies overwrite older entries with same key, preserving Clackium-only cookies)
     NSMutableDictionary<NSString *, NSDictionary *> *merged = [NSMutableDictionary new];
