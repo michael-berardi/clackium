@@ -2932,6 +2932,9 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
             self.edgePeekSent = NO;
             self.edgeBarSent = NO;
             [self syncTrafficLightVisibility];
+        } else if (p[@"peek"] != nil && ![p[@"peek"] boolValue] && self.edgePeekSent) {
+            self.edgePeekSent = NO;
+            [self syncTrafficLightVisibility];
         }
         [self updateZOrder];
         return CKDupJSON(@{@"ok": @YES});

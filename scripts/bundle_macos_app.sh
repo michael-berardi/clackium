@@ -319,15 +319,35 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
+PROV_PROFILE="${CLACKIUM_PROVISION_PROFILE:-$HOME/.config/clackium/Clackium.provisionprofile}"
+ENT_ARGS=()
+ENT_FILE=""
+if [ -f "$PROV_PROFILE" ]; then
+    cp "$PROV_PROFILE" "$app/Contents/embedded.provisionprofile"
+    ENT_FILE="$(mktemp "${TMPDIR:-/tmp}/clackium-ent.XXXXXX.plist")"
+    TEAM_ID=$(echo "${CODESIGN_IDENTITY:-}" | sed -n 's/.*(\([A-Z0-9]*\)).*/\1/p')
+    cat > "$ENT_FILE" <<ENTPLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.application-identifier</key><string>${TEAM_ID}.dev.clackium.browser</string>
+  <key>com.apple.developer.web-browser.public-key-credential</key><true/>
+  <key>keychain-access-groups</key><array><string>${TEAM_ID}.dev.clackium.browser</string></array>
+</dict></plist>
+ENTPLIST
+    ENT_ARGS=(--entitlements "$ENT_FILE")
+fi
+
 SIGN_ID="${CODESIGN_IDENTITY:--}"
 if [ "$SIGN_ID" = "-" ]; then
     codesign --force --sign - "$app/Contents/MacOS/clackium"
     codesign --force --deep --sign - "$app"
 else
     codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$app/Contents/MacOS/clackium"
-    codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$app"
+    codesign --force --deep --options runtime --timestamp ${ENT_ARGS[@]+"${ENT_ARGS[@]}"} --sign "$SIGN_ID" "$app"
     codesign --verify --strict --verbose=2 "$app"
 fi
+[ -n "$ENT_FILE" ] && rm -f "$ENT_FILE"
 codesign --verify --deep --strict "$app"
 
 # The same binary must answer as a CLI from inside the bundle.

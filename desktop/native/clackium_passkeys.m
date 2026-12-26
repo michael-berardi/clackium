@@ -31,6 +31,27 @@ NS_ASSUME_NONNULL_BEGIN
 static NSString *const CKPasskeyService = @"com.clackium.passkey.p256";
 static NSString *const CKPasswordService = @"com.clackium.passwords";
 
+// Private Security framework declarations for runtime entitlement detection (standard macOS API)
+typedef struct __SecTask *SecTaskRef;
+extern SecTaskRef _Nullable SecTaskCreateFromSelf(CFAllocatorRef _Nullable allocator);
+extern CFTypeRef _Nullable SecTaskCopyValueForEntitlement(SecTaskRef task, CFStringRef entitlement, CFErrorRef _Nullable * _Nullable error);
+
+static BOOL CKHasWebBrowserPasskeyEntitlement(void) {
+    static BOOL cached = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SecTaskRef task = SecTaskCreateFromSelf(kCFAllocatorDefault);
+        if (!task) return;
+        CFTypeRef val = SecTaskCopyValueForEntitlement(task, CFSTR("com.apple.developer.web-browser.public-key-credential"), NULL);
+        if (val) {
+            if (CFGetTypeID(val) == CFBooleanGetTypeID()) cached = CFBooleanGetValue((CFBooleanRef)val);
+            CFRelease(val);
+        }
+        CFRelease(task);
+    });
+    return cached;
+}
+
 // ---- Base64URL helpers ----
 
 static NSString *CKB64URLEncode(NSData *data) {
@@ -223,12 +244,39 @@ static NSMutableArray<CKSecurityKeyDelegate *> *gActiveSKDelegates = nil;
 - (void)authorizationController:(ASAuthorizationController *)controller didCompleteWithAuthorization:(ASAuthorization *)authorization {
     id cred = authorization.credential;
     NSDictionary *out = nil;
-    if ([cred isKindOfClass:ASAuthorizationSecurityKeyPublicKeyCredentialRegistration.class]) {
+    if ([cred isKindOfClass:ASAuthorizationPlatformPublicKeyCredentialRegistration.class]) {
+        ASAuthorizationPlatformPublicKeyCredentialRegistration *r = cred;
+        out = @{
+            @"id": CKB64URLEncode(r.credentialID),
+            @"rawId": CKB64URLEncode(r.credentialID),
+            @"type": @"public-key",
+            @"authenticatorAttachment": @"platform",
+            @"response": @{
+                @"clientDataJSON": CKB64URLEncode(r.rawClientDataJSON),
+                @"attestationObject": CKB64URLEncode(r.rawAttestationObject)
+            }
+        };
+    } else if ([cred isKindOfClass:ASAuthorizationPlatformPublicKeyCredentialAssertion.class]) {
+        ASAuthorizationPlatformPublicKeyCredentialAssertion *a = cred;
+        out = @{
+            @"id": CKB64URLEncode(a.credentialID),
+            @"rawId": CKB64URLEncode(a.credentialID),
+            @"type": @"public-key",
+            @"authenticatorAttachment": @"platform",
+            @"response": @{
+                @"clientDataJSON": CKB64URLEncode(a.rawClientDataJSON),
+                @"authenticatorData": CKB64URLEncode(a.rawAuthenticatorData),
+                @"signature": CKB64URLEncode(a.signature),
+                @"userHandle": a.userID ? CKB64URLEncode(a.userID) : @""
+            }
+        };
+    } else if ([cred isKindOfClass:ASAuthorizationSecurityKeyPublicKeyCredentialRegistration.class]) {
         ASAuthorizationSecurityKeyPublicKeyCredentialRegistration *r = cred;
         out = @{
             @"id": CKB64URLEncode(r.credentialID),
             @"rawId": CKB64URLEncode(r.credentialID),
             @"type": @"public-key",
+            @"authenticatorAttachment": @"cross-platform",
             @"response": @{
                 @"clientDataJSON": CKB64URLEncode(r.rawClientDataJSON),
                 @"attestationObject": CKB64URLEncode(r.rawAttestationObject)
@@ -240,6 +288,7 @@ static NSMutableArray<CKSecurityKeyDelegate *> *gActiveSKDelegates = nil;
             @"id": CKB64URLEncode(a.credentialID),
             @"rawId": CKB64URLEncode(a.credentialID),
             @"type": @"public-key",
+            @"authenticatorAttachment": @"cross-platform",
             @"response": @{
                 @"clientDataJSON": CKB64URLEncode(a.rawClientDataJSON),
                 @"authenticatorData": CKB64URLEncode(a.rawAuthenticatorData),
@@ -341,35 +390,67 @@ void CKHandlePasskeyMessage(NSDictionary *msg, WKWebView *webView, WKFrameInfo *
     NSData *challenge = CKB64URLDecode(challengeB64);
     if (!challenge.length) { reply(nil, @"TypeError: missing challenge"); return; }
 
-    // Check if caller explicitly requested ONLY cross-platform USB/NFC security key
+    NSString *mediation = [msg[@"mediation"] isKindOfClass:NSString.class] ? [msg[@"mediation"] lowercaseString] : @"";
+    BOOL isConditional = [mediation isEqualToString:@"conditional"];
     NSDictionary *authSel = [opts[@"authenticatorSelection"] isKindOfClass:NSDictionary.class] ? opts[@"authenticatorSelection"] : @{};
     BOOL forceSecurityKey = [[authSel[@"authenticatorAttachment"] description] isEqualToString:@"cross-platform"];
+    BOOL hasAppleBrowserEnt = CKHasWebBrowserPasskeyEntitlement();
 
-    if (forceSecurityKey) {
-        if (!gActiveSKDelegates) gActiveSKDelegates = [NSMutableArray new];
-        ASAuthorizationSecurityKeyPublicKeyCredentialProvider *skp =
-            [[ASAuthorizationSecurityKeyPublicKeyCredentialProvider alloc] initWithRelyingPartyIdentifier:rpId];
-        ASAuthorizationRequest *req = nil;
-        if ([op isEqualToString:@"create"]) {
-            NSDictionary *user = [opts[@"user"] isKindOfClass:NSDictionary.class] ? opts[@"user"] : @{};
-            NSData *uid = CKB64URLDecode(user[@"id"] ?: @"") ?: [@"user" dataUsingEncoding:NSUTF8StringEncoding];
-            NSString *uname = [user[@"name"] isKindOfClass:NSString.class] ? user[@"name"] : @"User";
-            ASAuthorizationSecurityKeyPublicKeyCredentialRegistrationRequest *rr =
-                [skp createCredentialRegistrationRequestWithChallenge:challenge displayName:uname name:uname userID:uid];
-            rr.credentialParameters = @[[[ASAuthorizationPublicKeyCredentialParameters alloc] initWithAlgorithm:ASCOSEAlgorithmIdentifierES256]];
-            req = rr;
-        } else {
-            req = [skp createCredentialAssertionRequestWithChallenge:challenge];
+    // Tier 1: Apple native macOS Passkey sheet (iCloud Keychain + Touch ID + iPhone Hybrid QR + USB Security Key)
+    // when Clackium is built with Apple's com.apple.developer.web-browser.public-key-credential provisioning profile.
+    if (hasAppleBrowserEnt) {
+        if (@available(macOS 13.5, *)) {
+            if (!gActiveSKDelegates) gActiveSKDelegates = [NSMutableArray new];
+            ASPublicKeyCredentialClientData *cd = [[ASPublicKeyCredentialClientData alloc] initWithChallenge:challenge origin:origin];
+            cd.crossOrigin = ASPublicKeyCredentialClientDataCrossOriginValueSameOriginWithAncestors;
+            NSMutableArray<ASAuthorizationRequest *> *reqs = [NSMutableArray new];
+            ASAuthorizationPlatformPublicKeyCredentialProvider *pp = [[ASAuthorizationPlatformPublicKeyCredentialProvider alloc] initWithRelyingPartyIdentifier:rpId];
+            ASAuthorizationSecurityKeyPublicKeyCredentialProvider *skp = [[ASAuthorizationSecurityKeyPublicKeyCredentialProvider alloc] initWithRelyingPartyIdentifier:rpId];
+            if ([op isEqualToString:@"create"]) {
+                NSDictionary *user = [opts[@"user"] isKindOfClass:NSDictionary.class] ? opts[@"user"] : @{};
+                NSData *uid = CKB64URLDecode(user[@"id"] ?: @"") ?: [@"user" dataUsingEncoding:NSUTF8StringEncoding];
+                NSString *uname = [user[@"name"] isKindOfClass:NSString.class] ? user[@"name"] : @"User";
+                NSString *dname = [user[@"displayName"] isKindOfClass:NSString.class] ? user[@"displayName"] : uname;
+                if (!forceSecurityKey) {
+                    ASAuthorizationPlatformPublicKeyCredentialRegistrationRequest *pr = [pp createCredentialRegistrationRequestWithClientData:cd name:uname userID:uid];
+                    pr.displayName = dname;
+                    if ([pr respondsToSelector:@selector(setShouldShowHybridTransport:)]) pr.shouldShowHybridTransport = YES;
+                    [reqs addObject:pr];
+                }
+                ASAuthorizationSecurityKeyPublicKeyCredentialRegistrationRequest *sr = [skp createCredentialRegistrationRequestWithClientData:cd displayName:dname name:uname userID:uid];
+                sr.credentialParameters = @[[[ASAuthorizationPublicKeyCredentialParameters alloc] initWithAlgorithm:ASCOSEAlgorithmIdentifierES256]];
+                [reqs addObject:sr];
+            } else {
+                NSArray *allow = [opts[@"allowCredentials"] isKindOfClass:NSArray.class] ? opts[@"allowCredentials"] : @[];
+                NSMutableArray<ASAuthorizationPlatformPublicKeyCredentialDescriptor *> *pAllow = [NSMutableArray new];
+                NSMutableArray<ASAuthorizationSecurityKeyPublicKeyCredentialDescriptor *> *sAllow = [NSMutableArray new];
+                for (id it in allow) {
+                    if (![it isKindOfClass:NSDictionary.class]) continue;
+                    NSData *cid = CKB64URLDecode([it[@"id"] isKindOfClass:NSString.class] ? it[@"id"] : @"");
+                    if (!cid.length) continue;
+                    [pAllow addObject:[[ASAuthorizationPlatformPublicKeyCredentialDescriptor alloc] initWithCredentialID:cid]];
+                    [sAllow addObject:[[ASAuthorizationSecurityKeyPublicKeyCredentialDescriptor alloc] initWithCredentialID:cid transports:ASAuthorizationAllSupportedPublicKeyCredentialDescriptorTransports()]];
+                }
+                if (!forceSecurityKey) {
+                    ASAuthorizationPlatformPublicKeyCredentialAssertionRequest *pa = [pp createCredentialAssertionRequestWithClientData:cd];
+                    if (pAllow.count) pa.allowedCredentials = pAllow;
+                    if ([pa respondsToSelector:@selector(setShouldShowHybridTransport:)]) pa.shouldShowHybridTransport = YES;
+                    [reqs addObject:pa];
+                }
+                ASAuthorizationSecurityKeyPublicKeyCredentialAssertionRequest *sa = [skp createCredentialAssertionRequestWithClientData:cd];
+                if (sAllow.count) sa.allowedCredentials = sAllow;
+                [reqs addObject:sa];
+            }
+            CKSecurityKeyDelegate *del = [CKSecurityKeyDelegate new];
+            del.anchorWin = window;
+            del.finish = reply;
+            [gActiveSKDelegates addObject:del];
+            ASAuthorizationController *ac = [[ASAuthorizationController alloc] initWithAuthorizationRequests:reqs];
+            ac.delegate = del;
+            ac.presentationContextProvider = del;
+            [ac performRequests];
+            return;
         }
-        CKSecurityKeyDelegate *del = [CKSecurityKeyDelegate new];
-        del.anchorWin = window;
-        del.finish = reply;
-        [gActiveSKDelegates addObject:del];
-        ASAuthorizationController *ac = [[ASAuthorizationController alloc] initWithAuthorizationRequests:@[req]];
-        ac.delegate = del;
-        ac.presentationContextProvider = del;
-        [ac performRequests];
-        return;
     }
 
     // Platform Passkey via native macOS Touch ID + Keychain ECDSA P-256 (ES256)
@@ -469,30 +550,33 @@ void CKHandlePasskeyMessage(NSDictionary *msg, WKWebView *webView, WKFrameInfo *
                 [allowIds addObject:it[@"id"]];
             }
         }
-        NSMutableDictionary *match = nil;
+        NSMutableArray<NSMutableDictionary *> *matches = [NSMutableArray new];
         for (NSMutableDictionary *entry in all.reverseObjectEnumerator) {
             if (![[entry[@"rpId"] lowercaseString] isEqualToString:rpId]) continue;
             if (allowIds.count > 0 && ![allowIds containsObject:entry[@"credId"]]) continue;
-            match = entry;
-            break;
+            [matches addObject:entry];
         }
-        if (!match) {
-            // No local Clackium passkey for this RP -> try USB/NFC Security Key natively before failing!
-            if (!gActiveSKDelegates) gActiveSKDelegates = [NSMutableArray new];
-            ASAuthorizationSecurityKeyPublicKeyCredentialProvider *skp =
-                [[ASAuthorizationSecurityKeyPublicKeyCredentialProvider alloc] initWithRelyingPartyIdentifier:rpId];
-            ASAuthorizationSecurityKeyPublicKeyCredentialAssertionRequest *ar =
-                [skp createCredentialAssertionRequestWithChallenge:challenge];
-            CKSecurityKeyDelegate *del = [CKSecurityKeyDelegate new];
-            del.anchorWin = window;
-            del.finish = reply;
-            [gActiveSKDelegates addObject:del];
-            ASAuthorizationController *ac = [[ASAuthorizationController alloc] initWithAuthorizationRequests:@[ar]];
-            ac.delegate = del;
-            ac.presentationContextProvider = del;
-            [ac performRequests];
+        if (matches.count == 0) {
+            // Never call ASAuthorizationController without Apple's browser passkey entitlement (fails immediately with Error 1004).
+            if (isConditional) { reply(nil, @"NotAllowedError: no conditional passkey"); return; }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSAlert *al = [NSAlert new];
+                al.alertStyle = NSAlertStyleInformational;
+                al.messageText = [NSString stringWithFormat:@"No Clackium Passkey for %@ yet", rpId];
+                al.informativeText = @"Sign in with your password or another method first, then add a Touch ID Passkey in your account's security settings. (Direct iCloud Keychain passkey access on macOS requires Apple's Web Browser Passkey provisioning profile.)";
+                [al addButtonWithTitle:@"Use Another Sign-In Method"];
+                NSWindow *anchor = window ?: NSApp.keyWindow;
+                if (anchor) {
+                    [al beginSheetModalForWindow:anchor completionHandler:^(__unused NSModalResponse r) {
+                        reply(nil, @"NotAllowedError: User cancelled");
+                    }];
+                } else {
+                    reply(nil, @"NotAllowedError: No matching passkey");
+                }
+            });
             return;
         }
+        NSMutableDictionary *match = matches.firstObject;
 
         NSString *userName = match[@"userName"] ?: rpId;
         NSString *reason = [NSString stringWithFormat:@"Sign in to %@ as %@ with Passkey", rpId, userName];
@@ -576,11 +660,13 @@ WKUserScript *CKPasskeyUserScript(void) {
         @"attestation:pk.attestation,userVerification:pk.userVerification,pubKeyCredParams:pk.pubKeyCredParams,extensions:pk.extensions,"
         @"user:pk.user?{id:bufToB64u(pk.user.id),name:pk.user.name,displayName:pk.user.displayName}:undefined,"
         @"allowCredentials:(pk.allowCredentials||[]).map(mapCred),excludeCredentials:(pk.excludeCredentials||[]).map(mapCred)};"
-        @"try{window.webkit.messageHandlers.clackiumPasskey.postMessage({reqId:id,op,origin:location.origin,publicKey:norm});}"
+        @"try{window.webkit.messageHandlers.clackiumPasskey.postMessage({reqId:id,op,mediation:o.mediation||'',origin:location.origin,publicKey:norm});}"
         @"catch(e){pending.delete(id);cleanup();reject(e);}});"
         @"if(typeof window.PublicKeyCredential==='undefined'){window.PublicKeyCredential=function(){};}"
         @"window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable=()=>Promise.resolve(true);"
         @"window.PublicKeyCredential.isConditionalMediationAvailable=()=>Promise.resolve(false);"
+        @"if(!window.PublicKeyCredential.parseRequestOptionsFromJSON){window.PublicKeyCredential.parseRequestOptionsFromJSON=j=>Object.assign({},j,{challenge:b64uToBuf(j.challenge),allowCredentials:(j.allowCredentials||[]).map(c=>Object.assign({},c,{id:b64uToBuf(c.id)}))});}"
+        @"if(!window.PublicKeyCredential.parseCreationOptionsFromJSON){window.PublicKeyCredential.parseCreationOptionsFromJSON=j=>Object.assign({},j,{challenge:b64uToBuf(j.challenge),user:j.user?Object.assign({},j.user,{id:b64uToBuf(j.user.id)}):undefined,excludeCredentials:(j.excludeCredentials||[]).map(c=>Object.assign({},c,{id:b64uToBuf(c.id)}))});}"
         @"const creds=navigator.credentials;"
         @"const origCreate=creds&&creds.create?creds.create.bind(creds):null;"
         @"const origGet=creds&&creds.get?creds.get.bind(creds):null;"

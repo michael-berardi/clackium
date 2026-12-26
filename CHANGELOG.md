@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2 — 2026-12-26
+
+- **Best-in-class private Ad & Tracker Shield (`100/100` on AdBlock Tester, 703 native WebKit DFA rules):** Expanded network, cosmetic, anti-adblock, and UI seam-healing coverage with zero telemetry — strips ads, trackers, consent/fundraiser overlays, legacy Flash ad units, and third-party floating Google One Tap prompts without breaking explicit Sign in with Google buttons; adds YouTube flat-grid ad removal with 3-column pre-Shorts reflow (zero blank holes), X.com Tailwind promoted-trend + Premium upsell stripping, BBC sticky subscription banner hiding, NYTimes editorial rail preservation, and LinkedIn One Tap / Jobs sign-in modal / promoted-post cleanup.
+- **Smart Dark Mode & LinkedIn Polish:** Added cross-origin CDN `::after`/`::before` fade-out gradient darkening (fixing bright white truncation bands on LinkedIn Jobs and other CDN-styled sites), rounded dark-mode framing for embedded Sign in with Google buttons, and coalesced `MutationObserver` replan passes.
+- **macOS Passkeys & Touch ID Improvements:** Added full macOS `ASAuthorizationWebBrowserPlatformPublicKeyCredentialProvider` + Hybrid QR support when signed with Apple's browser passkey provisioning profile (optional `CLACKIUM_PROVISION_PROFILE` support in `scripts/bundle_macos_app.sh`), WebAuthn L3 JSON option parsers, and eliminated the instant Error 1004 crash on Google Sign-In when no local passkey matches.
+- **Compact Sidebar Stoplights & Reliability Polish:** Fixed macOS stoplight buttons lingering when clicking `+ New Tab` / Spotlight from the compact hover-peek sidebar; added soft post-commit fallback for streaming SPAs in headless `CKNavigate`, shorter negative favicon cache TTL on 403/5xx challenges, and clean word-boundary Web App title trimming.
+
 ## 0.3.1 — 2026-12-26
 
 - **Fix WebContent freeze on Google Search & native-dark pages:** Fixed a synchronous `MutationObserver` microtask loop in Smart Dark Mode's early boot observer (`clackium_darkmode.m`) where pages declaring dark mode mid-parse (`<meta name="color-scheme" content="dark">`, dark `theme-color`, or inline dark `body` styles) caused the pre-paint stylesheet to be repeatedly added and removed on every microtask, pegging WebContent at 100% CPU and preventing the page from finishing load. Added an automated offscreen WebKit regression test (`tests/darkmode_boot_loop_test.m`).

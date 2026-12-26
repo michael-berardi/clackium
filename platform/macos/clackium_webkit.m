@@ -72,6 +72,7 @@ static void CKSleep(double ms) {
 @property (nonatomic, strong) WKNavigation *pending;
 @property (nonatomic, copy) NSString *navError;
 @property (nonatomic, assign) BOOL navDone;
+@property (nonatomic, assign) BOOL navCommitted, navSalvaged;
 @property (nonatomic, assign) NSInteger status;
 @property (nonatomic, assign) double width, height, dpr, timeoutMs;
 @end
@@ -84,6 +85,7 @@ static void CKSleep(double ms) {
     self.navDone = YES;
     CKWake();
 }
+- (void)webView:(WKWebView *)w didCommitNavigation:(WKNavigation *)n { if (n == self.pending) self.navCommitted = YES; }
 - (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n { [self finish:n error:nil]; }
 - (void)webView:(WKWebView *)w didFailNavigation:(WKNavigation *)n withError:(NSError *)e { [self finish:n error:e]; }
 - (void)webView:(WKWebView *)w didFailProvisionalNavigation:(WKNavigation *)n withError:(NSError *)e { [self finish:n error:e]; }
@@ -360,6 +362,7 @@ static BOOL CKWaitIdle(CKSession *s, NSDate *deadline) {
 }
 
 static NSString *CKNavigate(CKSession *s, NSDictionary *req, NSDate *deadline) {
+    s.navSalvaged = NO;
     NSString *url = CKStr(req, @"url");
     BOOL hasHtml = [req[@"html"] isKindOfClass:[NSString class]];
     if (!url.length && !hasHtml) return nil;
@@ -369,6 +372,7 @@ static NSString *CKNavigate(CKSession *s, NSDictionary *req, NSDate *deadline) {
     [s.console removeAllObjects];
     [s.network removeAllObjects];
     s.navDone = NO;
+    s.navCommitted = NO;
     s.navError = nil;
     s.status = 0;
     if (hasHtml) {
@@ -387,7 +391,13 @@ static NSString *CKNavigate(CKSession *s, NSDictionary *req, NSDate *deadline) {
     if (!s.pending) return nil;
     BOOL ok = CKPump(deadline, ^BOOL { return s.navDone; });
     s.pending = nil;
-    if (!ok) { [s.web stopLoading]; return @"timeout: navigation"; }
+    if (!ok) {
+        [s.web stopLoading];
+        if (!s.navCommitted) return @"timeout: navigation";
+        /* The document is up; only late resources stalled didFinishNavigation. Let it paint. */
+        CKSleep(120);
+        s.navSalvaged = YES;
+    }
     return s.navError ? [@"navigation: " stringByAppendingString:s.navError] : nil;
 }
 
@@ -543,6 +553,9 @@ static NSDictionary *CKRun(CKSession *s, NSDictionary *req) {
 
     CKSetCookies(s, req[@"cookies"], deadline);
     NSString *error = CKNavigate(s, req, deadline);
+    BOOL navFailed = error != nil;
+    /* A salvaged load used up the deadline; leave time for waits, actions and eval. */
+    if (s.navSalvaged) deadline = [NSDate dateWithTimeIntervalSinceNow:5];
     if (!error) {
         if ([CKStr(req, @"wait_until") isEqualToString:@"networkidle"] && !CKWaitIdle(s, deadline)) error = @"timeout: networkidle";
         NSString *want = CKStr(req, @"wait_selector");
@@ -577,10 +590,13 @@ static NSDictionary *CKRun(CKSession *s, NSDictionary *req) {
     if (wantHtml) resp[@"html"] = read(@"html") ?: @"";
     if (wantSnapshot) resp[@"snapshot"] = read(@"snapshot") ?: [NSNull null];
     NSDictionary *audit = read(@"audit");
-    NSString *capture = CKScreenshot(s, req, out, resp);
-    if (!error) error = capture;
-    capture = CKPDF(s, req, out, resp);
-    if (!error) error = capture;
+    /* No capture files for a page that never loaded. */
+    if (!navFailed) {
+        NSString *capture = CKScreenshot(s, req, out, resp);
+        if (!error) error = capture;
+        capture = CKPDF(s, req, out, resp);
+        if (!error) error = capture;
+    }
     if ([audit isKindOfClass:[NSDictionary class]]) {
         NSMutableDictionary *a = [audit mutableCopy];
         NSMutableArray *violations = [a[@"violations"] mutableCopy] ?: [NSMutableArray new];

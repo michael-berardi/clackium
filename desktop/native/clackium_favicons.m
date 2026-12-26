@@ -391,21 +391,27 @@ static NSArray<NSString *> *CKFavParseHTMLLinks(NSData *htmlData, NSURL *baseURL
     return out;
 }
 
+/* A challenge (403) or server error may clear as soon as a real tab visits. */
+static BOOL CKFavIsTransient(NSHTTPURLResponse * _Nullable http) {
+    return http && (http.statusCode == 403 || http.statusCode >= 500);
+}
+
 static void CKFavTryCandidates(NSArray<NSString *> *candidates, NSUInteger index,
-                               void (^done)(NSString * _Nullable dataUrl)) {
+                               BOOL transient,
+                               void (^done)(NSString * _Nullable dataUrl, BOOL transient)) {
     if (index >= candidates.count) {
-        done(nil);
+        done(nil, transient);
         return;
     }
     NSString *raw = candidates[index];
     if ([raw hasPrefix:@"data:image/"]) {
-        if (raw.length <= 98304) { done(raw); return; }
-        CKFavTryCandidates(candidates, index + 1, done);
+        if (raw.length <= 98304) { done(raw, NO); return; }
+        CKFavTryCandidates(candidates, index + 1, transient, done);
         return;
     }
     NSURL *u = [NSURL URLWithString:raw];
     if (!u || (![u.scheme.lowercaseString isEqualToString:@"https"] && ![u.scheme.lowercaseString isEqualToString:@"http"])) {
-        CKFavTryCandidates(candidates, index + 1, done);
+        CKFavTryCandidates(candidates, index + 1, transient, done);
         return;
     }
     [[CKFavSession() dataTaskWithURL:u completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable resp, NSError * _Nullable err) {
@@ -413,15 +419,15 @@ static void CKFavTryCandidates(NSArray<NSString *> *candidates, NSUInteger index
         if (!err && data.length && (!http || (http.statusCode >= 200 && http.statusCode < 300))) {
             NSString *uri = CKFaviconDataToURI(data, resp.MIMEType);
             if (uri.length) {
-                done(uri);
+                done(uri, NO);
                 return;
             }
         }
-        CKFavTryCandidates(candidates, index + 1, done);
+        CKFavTryCandidates(candidates, index + 1, transient || CKFavIsTransient(http), done);
     }] resume];
 }
 
-static void CKFavFinishHost(NSString *host, NSString * _Nullable dataUrl) {
+static void CKFavFinishHost(NSString *host, NSString * _Nullable dataUrl, BOOL transient) {
     NSArray<CKFavCallback> *cbs = nil;
     @synchronized (gFavLock) {
         cbs = [gFavInFlight[host] copy];
@@ -431,7 +437,7 @@ static void CKFavFinishHost(NSString *host, NSString * _Nullable dataUrl) {
             gFavLRU[host] = @(CFAbsoluteTimeGetCurrent());
             [gFavMissedAt removeObjectForKey:host];
         } else {
-            gFavMissedAt[host] = @(CFAbsoluteTimeGetCurrent());
+            gFavMissedAt[host] = @(CFAbsoluteTimeGetCurrent() + (transient ? 60.0 : 300.0)); // retry-after time
         }
     }
     if (dataUrl.length) CKFavScheduleSave();
@@ -463,9 +469,9 @@ void CKFaviconResolveForHost(NSString * _Nullable rawHost,
             [waiters addObject:[completion copy]];
             return;
         }
-        // Negative-cache misses for 5 minutes (not forever) unless pageCandidates or forceRefresh are provided.
-        NSNumber *missedAt = gFavMissedAt[host];
-        if (!forceRefresh && (!pageCandidates || !pageCandidates.count) && missedAt && (CFAbsoluteTimeGetCurrent() - missedAt.doubleValue) < 300.0) {
+        // Negative-cache misses for 5 minutes (60s after a 403/5xx) unless pageCandidates or forceRefresh are provided.
+        NSNumber *retryAt = gFavMissedAt[host];
+        if (!forceRefresh && (!pageCandidates || !pageCandidates.count) && retryAt && CFAbsoluteTimeGetCurrent() < retryAt.doubleValue) {
             dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
             return;
         }
@@ -493,26 +499,27 @@ void CKFaviconResolveForHost(NSString * _Nullable rawHost,
     addURL([base stringByAppendingString:@"/apple-touch-icon.png"]);
 
     BOOL allowHtmlFallback = (!pageCandidates || pageCandidates.count == 0);
-    CKFavTryCandidates(list, 0, ^(NSString * _Nullable dataUrl) {
+    CKFavTryCandidates(list, 0, NO, ^(NSString * _Nullable dataUrl, BOOL transient) {
         if (dataUrl.length || !allowHtmlFallback) {
-            CKFavFinishHost(host, dataUrl);
+            CKFavFinishHost(host, dataUrl, transient);
             return;
         }
         // Direct probes missed: fetch HTML <head> to discover <link rel="icon"> on CDN/custom paths.
         NSURL *pageURL = [NSURL URLWithString:[base stringByAppendingString:@"/"]];
-        if (!pageURL) { CKFavFinishHost(host, nil); return; }
+        if (!pageURL) { CKFavFinishHost(host, nil, transient); return; }
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:pageURL];
         [req setValue:@"text/html,application/xhtml+xml;q=0.9,*/*;q=0.5" forHTTPHeaderField:@"Accept"];
         [[CKFavSession() dataTaskWithRequest:req completionHandler:^(NSData * _Nullable htmlData, NSURLResponse * _Nullable resp, NSError * _Nullable err) {
-            if (err || !htmlData.length) { CKFavFinishHost(host, nil); return; }
+            BOOL blocked = transient || CKFavIsTransient([resp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)resp : nil);
+            if (err || !htmlData.length) { CKFavFinishHost(host, nil, blocked); return; }
             NSArray<NSString *> *htmlCands = CKFavParseHTMLLinks(htmlData, resp.URL ?: pageURL);
             NSMutableArray<NSString *> *fresh = [NSMutableArray array];
             for (NSString *c in htmlCands) {
                 if (![seen containsObject:c]) [fresh addObject:c];
             }
-            if (!fresh.count) { CKFavFinishHost(host, nil); return; }
-            CKFavTryCandidates(fresh, 0, ^(NSString * _Nullable htmlIcon) {
-                CKFavFinishHost(host, htmlIcon);
+            if (!fresh.count) { CKFavFinishHost(host, nil, blocked); return; }
+            CKFavTryCandidates(fresh, 0, blocked, ^(NSString * _Nullable htmlIcon, BOOL stillBlocked) {
+                CKFavFinishHost(host, htmlIcon, stillBlocked);
             });
         }] resume];
     });

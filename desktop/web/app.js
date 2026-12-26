@@ -144,7 +144,7 @@
     });
   }
   // Coalesced in a microtask: closing reaches native at once, close-then-open never flickers.
-  let overlayOpen = false, overlayQueued = false;
+  let overlayOpen = false, overlayPeek = false, overlayQueued = false;
   function syncOverlay() {
     if (overlayQueued) return;
     overlayQueued = true;
@@ -153,10 +153,12 @@
   function flushOverlay() {
     overlayQueued = false;
     const want = !!(ui.spot || ui.modal || ui.popover || ui.peek || ui.appbar || ui.find);
-    if (want === overlayOpen) return;
+    const wantPeek = !!ui.peek;
+    if (want === overlayOpen && wantPeek === overlayPeek) return;
     overlayOpen = want;
+    overlayPeek = wantPeek;
     document.body.dataset.overlay = String(want);
-    call('native.overlay', { open: want });
+    call('native.overlay', { open: want, peek: wantPeek });
   }
 
   // The exit animation is cosmetic: callers sync the overlay as soon as closing begins.
