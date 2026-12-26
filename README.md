@@ -23,7 +23,7 @@ curl -fsSL https://raw.githubusercontent.com/michael-berardi/clackium/main/insta
 curl -fsSL https://raw.githubusercontent.com/michael-berardi/clackium/main/install.sh | sh -s -- --app
 ```
 
-Build from source with Clack 0.9.1+:
+Build from source with Clack 0.10.0+:
 
 ```sh
 git clone https://github.com/michael-berardi/clackium.git
