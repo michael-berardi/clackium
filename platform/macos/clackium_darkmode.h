@@ -24,12 +24,12 @@ __unused static NSString *CKDarkModeToggleJS(BOOL enabled) {
 }
 
 // Always installed, even when initially off, so CKDarkModeToggleJS can turn it on.
-__unused static WKUserScript *CKDarkModeUserScript(BOOL systemDark, BOOL enabledForHost) {
+__unused static WKUserScript *CKDarkModeUserScriptWithHint(BOOL systemDark, BOOL enabledForHost, BOOL knownNativeDark) {
     static NSString * const source =
         @"(() => {\n"
         @"'use strict';\n"
         @"if (window.__clackiumDark) return;\n"
-        @"const INIT = __CK_ENABLED__;\n"
+        @"const INIT = __CK_ENABLED__, KNOWN_NATIVE = __CK_KNOWN_NATIVE__;\n"
         @"const doc = document;\n"
         @"const PRE = '__clackium-dm-pre', BASE = '__clackium-dm-base', FREEZE = '__clackium-dm-freeze';\n"
         @"const VARS = '__clackium-dm-vars', PSEUDO = '__clackium-dm-pseudo';\n"
@@ -862,16 +862,49 @@ __unused static WKUserScript *CKDarkModeUserScript(BOOL systemDark, BOOL enabled
         @"  root()?.removeAttribute(NATIVE);\n"
         @"};\n"
         @"const later = (ms, fn) => timers.push(setTimeout(fn, ms));\n"
+        @"const earlyNativeDark = () => {\n"
+        @"  const r = root();\n"
+        @"  if (!r) return false;\n"
+        @"  if (r.hasAttribute('dark')) return true;\n"
+        @"  const attrTheme = String(r.getAttribute('data-color-mode') || r.getAttribute('data-theme') || r.getAttribute('data-bs-theme') || '').toLowerCase();\n"
+        @"  if (attrTheme === 'dark' || (attrTheme === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches)) return true;\n"
+        @"  const metaCS = String(doc.querySelector('meta[name=\"color-scheme\" i]')?.content || '').toLowerCase();\n"
+        @"  if (/\\bdark\\b/.test(metaCS) && (!/\\blight\\b/.test(metaCS) || matchMedia('(prefers-color-scheme: dark)').matches)) return true;\n"
+        @"  const metaTC = doc.querySelector('meta[name=\"theme-color\" i]')?.content;\n"
+        @"  if (metaTC) { const tc = parse(metaTC.trim()); if (tc && tc[3] > 0.8 && lum(tc) < 0.12) return true; }\n"
+        @"  for (const el of [doc.body, r]) {\n"
+        @"    if (!el || !el.style || !el.style.backgroundColor) continue;\n"
+        @"    const c = parse(el.style.backgroundColor);\n"
+        @"    if (c && c[3] > 0.8 && lum(c) < 0.25) return true;\n"
+        @"  }\n"
+        @"  return false;\n"
+        @"};\n"
         @"const start = safe(() => {\n"
         @"  if (skipDocument()) { report('skipped'); return; }\n"
         @"  state = 'pending';\n"
-        @"  addSheet(PRE, PRE_CSS);\n"
-        @"  if (!root()) {\n"
-        @"    const mo = new MutationObserver(() => { if (root()) { mo.disconnect(); if (enabled && state === 'pending') addSheet(PRE, PRE_CSS); } });\n"
-        @"    mo.observe(doc, { childList: true });\n"
+        @"  if (KNOWN_NATIVE || earlyNativeDark()) {\n"
+        @"    if (root()) root().setAttribute(NATIVE, '1');\n"
+        @"  } else {\n"
+        @"    addSheet(PRE, PRE_CSS);\n"
+        @"    let earlyQueued = false;\n"
+        @"    const bmo = new MutationObserver(() => {\n"
+        @"      if (!enabled || state !== 'pending') { bmo.disconnect(); return; }\n"
+        @"      if (root() && !sheets[PRE]) addSheet(PRE, PRE_CSS);\n"
+        @"      if (earlyNativeDark()) {\n"
+        @"        root().setAttribute(NATIVE, '1');\n"
+        @"        removeSheet(PRE);\n"
+        @"        bmo.disconnect();\n"
+        @"        return;\n"
+        @"      }\n"
+        @"      if (!earlyQueued && doc.body && doc.body.firstElementChild) {\n"
+        @"        earlyQueued = true;\n"
+        @"        requestAnimationFrame(() => { if (enabled && state === 'pending') { bmo.disconnect(); classify(false); } });\n"
+        @"      }\n"
+        @"    });\n"
+        @"    bmo.observe(doc, { childList: true, subtree: true, attributes: true, attributeFilter: ['dark', 'data-theme', 'data-color-mode', 'style'] });\n"
+        @"    later(240, () => { bmo.disconnect(); if (enabled && state === 'pending') { classify(false); removeSheet(PRE); } });\n"
         @"  }\n"
         @"  if (doc.readyState !== 'loading') classify(false);\n"
-        @"  later(1200, () => { classify(false); removeSheet(PRE); });\n"
         @"  if (doc.readyState === 'complete') later(250, () => classify(false));\n"
         @"});\n"
         @"doc.addEventListener('DOMContentLoaded', safe(() => { classify(false); later(250, () => classify(false)); }));\n"
@@ -917,11 +950,17 @@ __unused static WKUserScript *CKDarkModeUserScript(BOOL systemDark, BOOL enabled
         @"if (enabled) start();\n"
         @"else state = 'off';\n"
         @"})();\n";
-    NSString *configured = [source stringByReplacingOccurrencesOfString:@"__CK_ENABLED__"
-                                                             withString:enabledForHost ? @"true" : @"false"];
+    NSString *configured = [[source stringByReplacingOccurrencesOfString:@"__CK_ENABLED__"
+                                                              withString:enabledForHost ? @"true" : @"false"]
+                            stringByReplacingOccurrencesOfString:@"__CK_KNOWN_NATIVE__"
+                                                      withString:knownNativeDark ? @"true" : @"false"];
     return [[WKUserScript alloc] initWithSource:configured
                                   injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                forMainFrameOnly:YES];
+}
+
+__unused static WKUserScript *CKDarkModeUserScript(BOOL systemDark, BOOL enabledForHost) {
+    return CKDarkModeUserScriptWithHint(systemDark, enabledForHost, NO);
 }
 
 NS_ASSUME_NONNULL_END

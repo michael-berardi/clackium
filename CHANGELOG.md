@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.5 — 2026-12-26
+
+### Fixed
+- **X.com ad blocking:** Fixed C-string regex escaping (`\\.` and `\\b`) so promoted trends (`Promoted by ...`) and promoted tweets (`placementTracking` + `Ad`/`Promoted` badges) are cleanly hidden, with virtualized `cellInnerDiv` recycling recovery so real tweets are never hidden on scroll, plus blocked `ads-api.x.com`/`ads.x.com`/`analytics.x.com` endpoints.
+- **Private Browsing (`Cmd+Shift+N`) & New Window (`Cmd+N`):** Opens ephemeral private windows backed by `WKWebsiteDataStore.nonPersistentDataStore` with zero history, cookie, or download persistence and a crisp Private indicator.
+- **Apple-Minimalist Start Page & Configurable Homepage:** Clackium now opens instantaneously to a clean, minimalist Liquid Glass Start Page (live clock, interactive search/address pill, Web Apps & Favorites shelf, Shield status) instead of forcing Google; configure any custom startup URL in Settings → General.
+- **Native macOS Left-Panel Downloads Manager & Download Engine fixes:** Fixed WebKit downloads for `Content-Disposition: attachment` responses and `target="_blank"` `<a download>` links, added live `NSProgress` KVO streaming and persistence (`downloads.json`), and built a native macOS-style Downloads manager directly inside the left sidebar (`Cmd+Shift+J` or bottom dock button with circular progress ring, auto-expanding live progress cards, Open, Show in Finder, Cancel, and Clear).
+- **Clean stoplight hover:** Removed the extra darker top-left chip so stoplights reveal on the seamless regular top Liquid Glass window background, and fixed Web App CSS specificity so `#main` pushes down 44px in lockstep.
+- **Time-to-first-paint hill-climb (Clackium.app & Standalone Web Apps):** Eliminated main-thread startup JSON parsing (`cookies.json`, `bookmarks.json`, `history.json`), shared one pre-compiled `WKContentRuleListStore` DFA across Clackium and all Web Apps, started initial page navigation eagerly on window attach in parallel with chrome UI loading, added domain-first cookie import with per-app mtime tracking, deferred initial bridge status polling, and added instant native-dark host detection so YouTube, X, GitHub, and other dark apps render with zero veil delay.
+- **Chrome Bridge public key packaging:** Stored the Chrome MV3 extension public RSA SubjectPublicKeyInfo key in standard PEM format (`chrome-bridge/extension-public-key.pem`) and inject it into `manifest.json` at app bundle / staging time for deterministic extension IDs with clean secret-scanner audits.
+
 ## 0.2.4 — 2026-12-26
 
 ### Fixed

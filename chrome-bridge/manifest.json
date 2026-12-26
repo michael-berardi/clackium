@@ -2,7 +2,6 @@
   "manifest_version": 3,
   "name": "Clackium Bridge",
   "version": "0.1.3",
-  "key": "MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnxf61aRH7/2ZmgJIjD9gtPur6B73nV8bh/XO8wkyIY75t4kgwzWUOiOSmL5+vDHgem4dO23lioo6cj5B2e239kumTTfRKJ3Rc+xZqQK8BctHfUKAeVzFuyj4EbfVNyGFmEb201iraOUXvXAeb927iJAcfQf1wFNfQabZg4py6ZrpRyH7yWzu1sxaQu6CVDWXRsC2FBfp23jDoidxptdr2B+D+MdkqwQTqsS0tws+C39i05QFgmAnJE1/0pMkNXPbQSDY4CuyYODGp3KGmoccqU+fUS2MYTicnyhTebsFyXEEhr352MC0j8vd1WPoEpR3/5zgQJtWQoLBCD/01sXw3vbfkm1ghpEau9tSPlcIAUQg1i0s/df5/NmMGHQSFl3jVWCb/jmisZ8TVGbqDcELY+MzZSegK1mKI/XHxH1wx7Gxl9wbGEWn4NKaNqFy7tj+04J0RmwcMes77P4PpeEYf32V0u3vw+FpoD1cO8jrBMOjPuhsniLnHmjwrApqKZ11AgMBAAE=",
   "description": "Syncs this browser's cookies with Clackium on this computer. No network calls, no telemetry.",
   "minimum_chrome_version": "116",
   "permissions": [

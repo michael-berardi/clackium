@@ -5,7 +5,7 @@
   let mirror = window.__bezelMirror === true || !bz;
 
   const state = {
-    version: '', mode: 'browser', webapp: null, appearance: 'dark', compact: false,
+    version: '', mode: 'browser', webapp: null, appearance: 'dark', compact: false, privateMode: false, homepage: '',
     shield: { enabled: false, ruleCount: 0, disabledHosts: [] },
     darkMode: { mode: 'auto', systemDark: true, effectiveOn: false, disabledHosts: [] },
     bridge: { connected: false, hostInstalled: false, cookieCount: 0, syncing: false, lastError: '' },
@@ -16,7 +16,7 @@
   const ui = {
     spot: false, spotIntent: 'go', spotItems: [], spotSel: 0,
     modal: null, popover: null, anchor: null, peek: false, appbar: false, find: false,
-    qa: false, qaBusy: '', qaResult: null, settingsTab: 'general', install: null
+    qa: false, qaBusy: '', qaResult: null, settingsTab: 'general', install: null, downloadsOpen: false, seenActiveDl: new Set(), dlPulse: false
   };
 
   // ---------- helpers ----------
@@ -74,11 +74,24 @@
     if (res) apply(res);
     return res;
   }
-  const KEYS = ['version', 'mode', 'webapp', 'appearance', 'compact', 'tabs', 'activeTabId', 'bookmarks', 'history', 'downloads', 'webapps'];
+  const KEYS = ['version', 'mode', 'webapp', 'appearance', 'compact', 'privateMode', 'homepage', 'tabs', 'activeTabId', 'bookmarks', 'history', 'downloads', 'webapps'];
   const MERGED = ['shield', 'darkMode', 'bridge', 'update', 'passwords'];
   function apply(patch) {
     if (!patch) return;
+    const prevDl = state.downloads || [];
     for (const k of KEYS) if (patch[k] !== undefined) state[k] = patch[k];
+    if (patch.downloads !== undefined && Array.isArray(state.downloads)) {
+      for (const d of state.downloads) {
+        if (d.state === 'active' && !ui.seenActiveDl.has(d.id)) {
+          ui.seenActiveDl.add(d.id);
+          ui.downloadsOpen = true;
+        }
+        if (d.state === 'done') {
+          const was = prevDl.find((x) => x.id === d.id);
+          if (was && was.state === 'active') ui.dlPulse = true;
+        }
+      }
+    }
     for (const k of MERGED) if (patch[k]) state[k] = { ...state[k], ...patch[k] };
     if (patch.toast) toast(patch.toast.message || patch.toast, patch.toast.kind);
     render();
@@ -212,6 +225,9 @@
     $('d-shield').querySelector('.count').textContent = shieldOn && t && t.blockedCount ? (t.blockedCount > 99 ? '99+' : String(t.blockedCount)) : '';
     setDot('d-dark', darkOn);
     setDot('d-apps', !!inst);
+    document.body.classList.toggle('private', !!state.privateMode);
+    const pp = $('priv-pill'); if (pp) pp.hidden = !state.privateMode;
+    renderDownloads();
     setDot('d-settings', state.update.available);
     $('d-qa').classList.toggle('on', ui.qa);
     $('d-qa').setAttribute('aria-pressed', String(ui.qa));
@@ -236,6 +252,95 @@
     reportLayout();
   }
 
+  function fmtBytes(n) {
+    if (!n || n <= 0) return '';
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+    return (n / 1073741824).toFixed(2) + ' GB';
+  }
+  function fileExt(name) {
+    const m = /\.([a-z0-9]{1,4})$/i.exec(String(name || ''));
+    return m ? m[1].toUpperCase() : 'FILE';
+  }
+  function renderDownloads() {
+    const list = state.downloads || [];
+    const active = list.filter((d) => d.state === 'active');
+    const btn = $('d-downloads');
+    if (btn) {
+      btn.classList.toggle('on', ui.downloadsOpen);
+      btn.classList.toggle('busy', active.length > 0);
+      btn.setAttribute('aria-pressed', String(ui.downloadsOpen));
+      let pct = 0;
+      if (active.length) {
+        let got = 0, tot = 0, fracSum = 0;
+        for (const d of active) { got += d.receivedBytes || 0; tot += d.totalBytes || 0; fracSum += d.progress || 0; }
+        pct = tot > 0 ? Math.min(1, got / tot) : Math.max(0.15, fracSum / active.length);
+      }
+      btn.style.setProperty('--dl-pct', pct.toFixed(3));
+      setDot('d-downloads', active.length === 0 && ui.dlPulse);
+    }
+    const tray = $('dl-tray');
+    if (!tray) return;
+    tray.hidden = !ui.downloadsOpen;
+    if (!ui.downloadsOpen) return;
+    const hasDone = list.some((d) => d.state !== 'active');
+    const head = h('div', { class: 'dl-head' },
+      h('h3', null, 'Downloads', active.length ? h('span', { class: 'dl-badge' }, String(active.length)) : null),
+      hasDone ? h('button', { type: 'button', class: 'dl-link', on: { click: () => act('native.data', { op: 'clearDownloads' }) } }, 'Clear') : null,
+      h('button', { type: 'button', class: 'btn mini', title: 'Hide Downloads', 'aria-label': 'Hide Downloads', on: { click: () => { ui.downloadsOpen = false; ui.dlPulse = false; render(); } } }, icon('x'))
+    );
+    if (!list.length) {
+      tray.replaceChildren(head, h('div', { class: 'dl-empty' },
+        'No downloads yet',
+        h('button', { type: 'button', class: 'dl-link', on: { click: () => act('native.data', { op: 'revealDownload', path: '' }) } }, 'Open Downloads Folder')
+      ));
+      return;
+    }
+    const rows = list.slice(0, 12).map((d) => {
+      const isAct = d.state === 'active';
+      const isDone = d.state === 'done';
+      const isErr = d.state === 'failed' || d.state === 'cancelled';
+      const ext = fileExt(d.filename);
+      let sub = '';
+      if (isAct) {
+        const r = fmtBytes(d.receivedBytes), tot = fmtBytes(d.totalBytes);
+        const p = d.totalBytes > 0 ? Math.round((d.progress || 0) * 100) + '%' : '';
+        sub = tot ? `${r || '0 B'} / ${tot} · ${p}` : (r ? `${r} · Downloading` : 'Starting…');
+      } else if (isDone) {
+        const sz = fmtBytes(d.totalBytes || d.receivedBytes);
+        sub = sz ? `${sz} · Complete` : 'Complete';
+      } else {
+        sub = d.state === 'cancelled' ? 'Cancelled' : (d.error || 'Failed');
+      }
+      const indet = isAct && !(d.totalBytes > 0);
+      const pct = Math.max(4, Math.min(100, Math.round((d.progress || 0) * 100)));
+      return h('div', { class: 'dl-item' + (isDone ? ' done' : '') },
+        h('span', { class: 'dl-ext' + (isDone ? ' done' : isErr ? ' err' : '') }, ext),
+        h('div', { class: 'dl-meta', title: isDone ? 'Click to open ' + d.filename : d.filename, on: isDone ? { click: () => act('native.data', { op: 'openDownload', path: d.path }) } : {} },
+          h('div', { class: 'dl-name' }, d.filename || 'download'),
+          h('div', { class: 'dl-sub' }, sub),
+          isAct ? h('div', { class: 'dl-bar' + (indet ? ' indet' : '') }, h('i', { style: indet ? '' : `width:${pct}%` })) : null
+        ),
+        h('div', { class: 'dl-acts' },
+          isDone ? h('button', { type: 'button', class: 'btn mini', title: 'Show in Finder', 'aria-label': 'Show in Finder', on: { click: () => act('native.data', { op: 'revealDownload', path: d.path }) } }, icon('folder')) : null,
+          isAct
+            ? h('button', { type: 'button', class: 'btn mini', title: 'Cancel', 'aria-label': 'Cancel download', on: { click: () => act('native.data', { op: 'cancelDownload', id: d.id }) } }, icon('x'))
+            : h('button', { type: 'button', class: 'btn mini', title: 'Remove', 'aria-label': 'Remove', on: { click: () => act('native.data', { op: 'removeDownload', id: d.id }) } }, icon('x'))
+        )
+      );
+    });
+    tray.replaceChildren(head, h('div', { class: 'dl-list' }, ...rows));
+  }
+
+  function updateStartClock() {
+    const ck = $('nt-clock'), dt = $('nt-date');
+    if (!ck || !dt) return;
+    const now = new Date();
+    ck.textContent = now.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    dt.textContent = now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' });
+  }
+  setInterval(updateStartClock, 30000);
   function tile(name, src, onClick) {
     return h('button', { class: 'tile', on: { click: onClick } }, mono(name, src, 'mid'), h('span', null, name));
   }
@@ -244,6 +349,17 @@
     const blank = !t || isBlank(t.url);
     $('newtab').hidden = !blank;
     if (blank) {
+      updateStartClock();
+      const pb = $('nt-private-banner'); if (pb) pb.hidden = !state.privateMode;
+      const pbtn = $('nt-priv-btn'); if (pbtn) pbtn.hidden = !!state.privateMode;
+      const st = $('nt-status');
+      if (st) {
+        const parts = [];
+        if (state.privateMode) parts.push('Private Session');
+        if (state.shield.enabled) parts.push('Shield Active');
+        if (state.darkMode.effectiveOn && (state.darkMode.mode === 'on' || state.appearance === 'dark')) parts.push('Smart Dark Mode');
+        st.textContent = parts.join(' · ') || 'Clackium';
+      }
       $('nt-apps-wrap').hidden = !state.webapps.length;
       $('nt-apps').replaceChildren(...state.webapps.map((a) => tile(a.name, a.iconDataUrl, () => act('native.webapp', { op: 'open', id: a.id }))));
       $('nt-marks-wrap').hidden = !state.bookmarks.length;
@@ -594,6 +710,11 @@
         h('div', { class: 'actions start' },
           button('secondary', 'Import Chrome Passwords', () => act('native.passwords', { op: 'importChrome' })),
           button('secondary', 'Import Apple Passwords CSV…', () => act('native.passwords', { op: 'importAppleCSV' }))),
+        h('label', { class: 'field' }, 'Startup Homepage (blank = Start Page)',
+          h('input', { id: 'set-homepage', type: 'text', value: state.homepage || '', placeholder: 'Start Page (default) or https://…', 'data-key': 'homepage', on: { keydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); act('native.data', { op: 'setHomepage', homepage: e.target.value }); toast('Homepage saved', 'success'); } } } })),
+        h('div', { class: 'actions start' },
+          button('secondary', 'Save Homepage', () => { const el = $('set-homepage'); act('native.data', { op: 'setHomepage', homepage: el ? el.value : '' }); toast('Homepage saved', 'success'); }),
+          button('secondary', 'Use Start Page', () => { const el = $('set-homepage'); if (el) el.value = ''; act('native.data', { op: 'setHomepage', homepage: '' }); toast('Start Page set as default', 'success'); })),
         line('Version', state.version || '—')
       ];
     },
@@ -610,8 +731,12 @@
     },
     downloads() {
       if (!state.downloads.length) return [h('div', { class: 'empty' }, 'No downloads')];
-      return state.downloads.map((d) => row(d.filename, { done: 'Complete', active: 'Downloading', failed: 'Failed' }[d.state] || d.state,
-        () => act('native.data', { op: 'revealDownload', path: d.path })));
+      return [
+        h('div', { class: 'actions' }, button('secondary', 'Open Downloads Folder', () => act('native.data', { op: 'revealDownload', path: '' })), button('danger', 'Clear Completed', () => act('native.data', { op: 'clearDownloads' }))),
+        ...state.downloads.map((d) => row(d.filename, { done: (fmtBytes(d.totalBytes || d.receivedBytes) ? fmtBytes(d.totalBytes || d.receivedBytes) + ' · ' : '') + 'Complete', active: 'Downloading', failed: 'Failed', cancelled: 'Cancelled' }[d.state] || d.state,
+          () => act('native.data', { op: d.state === 'done' ? 'openDownload' : 'revealDownload', path: d.path }),
+          d.state === 'done' ? h('button', { class: 'btn', title: 'Show in Finder', 'aria-label': 'Show in Finder', on: { click: () => act('native.data', { op: 'revealDownload', path: d.path }) } }, icon('folder')) : null))
+      ];
     },
     updates() {
       const u = state.update;
@@ -756,6 +881,8 @@
     newtab: newTab,
     install: openInstall,
     bookmark: () => { const url = pageUrl(); if (url) act('native.data', { op: 'toggleBookmark', url, title: (tab() || {}).title || url }); },
+    downloads: () => { ui.downloadsOpen = !ui.downloadsOpen; ui.dlPulse = false; render(); },
+    newprivate: () => act('native.data', { op: 'newPrivateWindow' }),
     qa: toggleQa,
     settings: () => { if (ui.modal === 'settings') closeOverlays(); else openModal('settings'); },
     spotlight: () => openSpot('go'),
@@ -779,6 +906,12 @@
   $('scrim').addEventListener('click', () => closeOverlays());
 
   $('omni').addEventListener('submit', (e) => { e.preventDefault(); go($('url').value); });
+  const ntForm = $('nt-form');
+  if (ntForm) ntForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const v = $('nt-input').value.trim();
+    if (v) { $('nt-input').value = ''; go(v); }
+  });
   $('url').addEventListener('focus', () => {
     if (state.compact) { openSpot('go'); return; }
     $('url').value = tab() && !isBlank(tab().url) ? tab().url : '';
@@ -812,6 +945,9 @@
 
   const MENU = {
     'new-tab': newTab,
+    'new-window': () => act('native.data', { op: 'newWindow' }),
+    'new-private-window': () => act('native.data', { op: 'newPrivateWindow' }),
+    downloads: () => { ui.downloadsOpen = !ui.downloadsOpen; ui.dlPulse = false; render(); },
     'close-tab': () => closeTab(state.activeTabId),
     'focus-url': focusUrl,
     reload: () => ACTIONS.reload(),
@@ -862,7 +998,7 @@
       { id: 't3', title: 'Google', url: 'https://www.google.com/', host: 'www.google.com', loading: false, progress: 1, canGoBack: false, canGoForward: false, favicon: '', blockedCount: 3, installableApp: null }
     ];
     return {
-      version: '0.2.4', mode: 'browser', appearance: 'dark', compact: false, tabs, activeTabId: 't1',
+      version: '0.2.5', mode: 'browser', appearance: 'dark', compact: false, tabs, activeTabId: 't1',
       webapp: null,
       shield: { enabled: true, ruleCount: 148, disabledHosts: [] },
       darkMode: { mode: 'auto', systemDark: true, effectiveOn: true, disabledHosts: [] },
@@ -888,6 +1024,18 @@
     if (compact !== undefined) state.compact = !!compact;
     if (updateAvailable !== undefined) state.update = { ...state.update, available: !!updateAvailable, latest: updateAvailable ? '0.2.2' : state.version, notes: updateAvailable ? 'Stability fixes' : '' };
     if (qaOpen !== undefined) { ui.qa = !!qaOpen; ui.qaResult = qaOpen ? sampleQa('audit') : null; }
+    if (p.privateMode !== undefined) state.privateMode = !!p.privateMode;
+    if (p.startPage) { state.tabs = [{ id: 't1', title: 'New Tab', url: 'about:blank', host: '', loading: false, progress: 1, canGoBack: false, canGoForward: false, favicon: '', blockedCount: 0, shieldPaused: false, darkModeActive: true, darkModeSiteOff: false }]; state.activeTabId = 't1'; }
+    if (p.downloadsOpen !== undefined) {
+      ui.downloadsOpen = !!p.downloadsOpen;
+      if (p.downloadsOpen && !p.downloads) {
+        state.downloads = [
+          { id: 'd1', filename: 'Clackium-0.2.5-macos-arm64.zip', state: 'active', receivedBytes: 620000, totalBytes: 1450000, progress: 0.43, path: '/Users/demo/Downloads/Clackium-0.2.5-macos-arm64.zip' },
+          { id: 'd2', filename: 'Xcode-Command-Line-Tools.dmg', state: 'done', receivedBytes: 18400000, totalBytes: 18400000, progress: 1, path: '/Users/demo/Downloads/Xcode-Command-Line-Tools.dmg' }
+        ];
+      }
+    }
+    if (p.cornerOpen !== undefined) document.body.classList.toggle('corner-open', !!p.cornerOpen);
     if (settingsTab) ui.settingsTab = settingsTab;
     apply(rest);
     if (peek) setPeek(true);

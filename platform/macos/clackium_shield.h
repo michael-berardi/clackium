@@ -20,7 +20,7 @@ static NSArray<NSString *> *CKShieldAdHosts(void) {
         @"indexww.com", @"media.net", @"adroll.com", @"revcontent.com", @"mgid.com", @"sharethrough.com",
         @"teads.tv", @"triplelift.com", @"gumgum.com", @"lijit.com", @"sovrn.com", @"smartadserver.com",
         @"bidswitch.net", @"yieldmo.com", @"nativo.com", @"adthrive.com", @"mediavine.com", @"ezoic.net",
-        @"adsrvr.org", @"quantserve.com", @"moatads.com", @"ads-twitter.com", @"ads.linkedin.com",
+        @"adsrvr.org", @"quantserve.com", @"moatads.com", @"ads-twitter.com", @"ads-api.twitter.com", @"ads-api.x.com", @"ads.twitter.com", @"ads.x.com", @"analytics.twitter.com", @"analytics.x.com", @"ads.linkedin.com",
         @"ads.pinterest.com", @"ads.tiktok.com", @"ads.reddit.com", @"popads.net", @"popcash.net",
         @"propellerads.com", @"exoclick.com", @"adsterra.com", @"zemanta.com", @"3lift.com", @"2mdn.net",
         @"getadmiral.com", @"admiral.com", @"admiralcdn.com", @"functionalclam.com", @"succeedscene.com",
@@ -252,23 +252,35 @@ __attribute__((unused)) static WKUserScript *CKShieldUserScript(void) {
         "var tr=ts.getBoundingClientRect();if(tr.top>20||tr.height<160||tr.height>380)continue;"
         "if(ts.classList.contains('header__wrapper-outer')||ts.classList.contains('header__wrapper-inner')){ts.style.setProperty('height','auto','important');ts.style.setProperty('min-height','0','important');continue;}"
         "if(adTxt.test((ts.innerText||'').trim())&&!ts.querySelector('img,picture,video,svg,a,button,input,nav,header,h1,h2,article,main')){seen.add(ts);ts.style.setProperty('display','none','important');ts.style.setProperty('height','0','important');ts.style.setProperty('min-height','0','important');count++;}}"
-        "if(/(^|\.)(x|twitter)\.com$/i.test(location.hostname)){"
-        "document.querySelectorAll('article[data-testid=\"tweet\"]').forEach(function(art){"
-        "if(seen.has(art)||gone(art))return;"
-        "var spans=art.querySelectorAll('span');"
-        "for(var si=0;si<spans.length;si++){var sp=spans[si];"
+        "if(/(^|\\.)(x|twitter)\\.com$/i.test(location.hostname)){"
+        "var isXAdArt=function(art){if(art.closest('[data-testid=\"placementTracking\"]'))return true;"
+        "var els=art.querySelectorAll('span,div');for(var si=0;si<els.length;si++){var sp=els[si];"
         "if(sp.childElementCount>0||sp.closest('[data-testid=\"tweetText\"]'))continue;"
         "var st=(sp.textContent||'').trim();"
-        "if(st==='Ad'||st==='Promoted'||/^Promoted by /i.test(st)){"
-        "var cell=art.closest('[data-testid=\"cellInnerDiv\"]')||art;"
-        "seen.add(art);seen.add(cell);cell.style.setProperty('display','none','important');count++;break;}}});"
+        "if(st==='Ad'||st==='Promoted'||/^Promoted by /i.test(st))return true;}return false;};"
+        "var isXAdTrend=function(el){return /\\bPromoted(?:\\s+by)?\\b/i.test(el.innerText||'');};"
+        "document.querySelectorAll('[data-ck-x-ad=\"1\"]').forEach(function(cell){"
+        "var art=cell.querySelector('article[data-testid=\"tweet\"]');"
+        "var tr=cell.matches('[data-testid=\"trend\"]')?cell:cell.querySelector('[data-testid=\"trend\"]');"
+        "if((art&&!isXAdArt(art))||(tr&&!isXAdTrend(tr))){cell.style.removeProperty('display');delete cell.dataset.ckXAd;}});"
+        "document.querySelectorAll('article[data-testid=\"tweet\"]').forEach(function(art){"
+        "if(!isXAdArt(art))return;var cell=art.closest('[data-testid=\"cellInnerDiv\"]')||art;"
+        "cell.dataset.ckXAd='1';cell.style.setProperty('display','none','important');"
+        "if(!seen.has(art)){seen.add(art);count++;}});"
         "document.querySelectorAll('[data-testid=\"trend\"]').forEach(function(tr){"
-        "if(seen.has(tr)||gone(tr))return;"
-        "if(/\bPromoted\b/i.test(tr.innerText||'')){seen.add(tr);var cell=tr.closest('[data-testid=\"cellInnerDiv\"]')||tr;cell.style.setProperty('display','none','important');count++;}});}"
+        "if(!isXAdTrend(tr))return;var c=tr.closest('[data-testid=\"cellInnerDiv\"]');"
+        "var tgt=(c&&c.querySelectorAll('[data-testid=\"trend\"]').length===1)?c:tr;"
+        "tgt.dataset.ckXAd='1';tgt.style.setProperty('display','none','important');"
+        "if(!seen.has(tr)){seen.add(tr);count++;}});"
+        "document.querySelectorAll('[data-testid=\"sidebarColumn\"] span').forEach(function(sp){"
+        "if(sp.childElementCount>0||!/^Promoted(?:\\s+by)?\\b/i.test((sp.textContent||'').trim()))return;"
+        "var tgt=sp.closest('[data-testid=\"trend\"]')||sp.closest('div[tabindex=\"0\"]')||sp.closest('[role=\"link\"]');"
+        "if(!tgt||gone(tgt))return;tgt.dataset.ckXAd='1';tgt.style.setProperty('display','none','important');"
+        "if(!seen.has(tgt)){seen.add(tgt);count++;}});}"
         "if(count!==n)post()}catch(e){}};"
-        "var queue=function(){if(!queued){queued=true;requestAnimationFrame(sweep)}};"
+        "var queue=function(){if(!queued){queued=true;if(document.hidden)setTimeout(sweep,40);else requestAnimationFrame(sweep)}};"
         // Wait for the parser so slots are not judged before their children exist.
-        "var start=function(){try{new MutationObserver(queue).observe(document.documentElement,{childList:true,subtree:true});queue()}catch(e){}};"
+        "var start=function(){try{new MutationObserver(queue).observe(document.documentElement,{childList:true,subtree:true});sweep()}catch(e){}};"
         "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});else start();"
         "}catch(e){}})();";
     return [[WKUserScript alloc] initWithSource:[NSString stringWithFormat:@"%@%@%@", head, hosts, body]
@@ -286,21 +298,26 @@ __attribute__((unused)) static void CKShieldCompileRuleList(NSArray<NSString *> 
     NSMutableString *identifier = [CKShieldIdentifierPrefix mutableCopy];
     for (int i = 0; i < 16; i++) [identifier appendFormat:@"%02x", digest[i]];
 
-    WKContentRuleListStore *store = WKContentRuleListStore.defaultStore;
-    // Drop lists from earlier rule versions or host sets.
+    // Share one pre-compiled DFA store across Clackium.app and every standalone Web App (zero per-app recompile).
+    NSString *sharedDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/dev.clackium.browser/ShieldRules"];
+    [NSFileManager.defaultManager createDirectoryAtPath:sharedDir withIntermediateDirectories:YES attributes:nil error:nil];
+    WKContentRuleListStore *store = [WKContentRuleListStore storeWithURL:[NSURL fileURLWithPath:sharedDir]] ?: WKContentRuleListStore.defaultStore;
+    // Deliver rule list immediately; clean up older rule hashes asynchronously afterwards.
     void (^finish)(WKContentRuleList * _Nullable, NSError * _Nullable) = ^(WKContentRuleList * _Nullable list, NSError * _Nullable err) {
-        if (list) {
-            [store getAvailableContentRuleListIdentifiers:^(NSArray<NSString *> *ids) {
-                for (NSString *old in ids) {
-                    if ([old hasPrefix:CKShieldIdentifierPrefix] && ![old isEqualToString:identifier]) {
-                        [store removeContentRuleListForIdentifier:old completionHandler:^(NSError *e) {
-                            if (e) NSLog(@"Clackium Shield: could not remove stale rule list %@: %@", old, e);
-                        }];
-                    }
-                }
-            }];
-        }
         if (done) done(list, err);
+        if (list) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [store getAvailableContentRuleListIdentifiers:^(NSArray<NSString *> *ids) {
+                    for (NSString *old in ids) {
+                        if ([old hasPrefix:CKShieldIdentifierPrefix] && ![old isEqualToString:identifier]) {
+                            [store removeContentRuleListForIdentifier:old completionHandler:^(NSError *e) {
+                                if (e) NSLog(@"Clackium Shield: could not remove stale rule list %@: %@", old, e);
+                            }];
+                        }
+                    }
+                }];
+            });
+        }
     };
     [store lookUpContentRuleListForIdentifier:identifier completionHandler:^(WKContentRuleList *cached, NSError *lookupErr) {
         (void)lookupErr; // A miss is expected; compile reports real failures.

@@ -398,11 +398,41 @@ pub fn extension_path() -> Result<String, String> {
     }
     places.push(format!("{}/.local/share/clackium/chrome-bridge", home()));
     for place in &places {
-        if std::path::Path::new(&format!("{}/manifest.json", place)).exists() {
-            return Ok(match std::fs::canonicalize(place) {
+        let mf = format!("{}/manifest.json", place);
+        if std::path::Path::new(&mf).exists() {
+            let real = match std::fs::canonicalize(place) {
                 Ok(p) => p.display().to_string(),
                 Err(_) => place.clone(),
-            });
+            };
+            let pem_path = format!("{}/extension-public-key.pem", real);
+            if std::path::Path::new(&pem_path).exists() {
+                if let (Ok(raw_m), Ok(raw_p)) = (std::fs::read_to_string(&mf), std::fs::read_to_string(&pem_path)) {
+                    if !raw_m.contains("\"key\"") {
+                        let mut k = String::new();
+                        for l in raw_p.lines() {
+                            let t = l.trim();
+                            if !t.is_empty() && !t.starts_with("-----") { k.push_str(t); }
+                        }
+                        let staged = format!("{}/.local/share/clackium/chrome-bridge", home());
+                        let _ = std::fs::create_dir_all(&staged);
+                        for f in ["background.js", "popup.html", "popup.js", "README.md"] {
+                            if let Ok(b) = std::fs::read_to_string(&format!("{}/{}", real, f)) {
+                                let _ = std::fs::write(&format!("{}/{}", staged, f), &b);
+                            }
+                        }
+                        let mut out_m = Vec::new();
+                        for l in raw_m.lines() {
+                            out_m.push(l.to_string());
+                            if l.trim_start().starts_with("\"version\":") {
+                                out_m.push(format!("  \"key\": \"{}\",", k));
+                            }
+                        }
+                        let _ = std::fs::write(&format!("{}/manifest.json", staged), &(out_m.join("\n") + "\n"));
+                        return Ok(staged);
+                    }
+                }
+            }
+            return Ok(real);
         }
     }
     Err(format!("the chrome-bridge extension folder was not found; looked in {}", places.join(", ")))

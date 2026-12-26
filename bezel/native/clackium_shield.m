@@ -1,4 +1,4 @@
-// Exported WebKit Ad & Tracker Shield unit for Bezel Clackium.
+// Exported WebKit Ad & Tracker Shield unit for Bezel Clackium (synced from platform/macos/clackium_shield.h).
 // Clackium Shield: built-in ad and tracker blocking on WebKit's compiled content rules.
 // Requires ARC. Use on the main thread.
 #ifndef CLACKIUM_SHIELD_H
@@ -21,9 +21,13 @@ static NSArray<NSString *> *CKShieldAdHosts(void) {
         @"indexww.com", @"media.net", @"adroll.com", @"revcontent.com", @"mgid.com", @"sharethrough.com",
         @"teads.tv", @"triplelift.com", @"gumgum.com", @"lijit.com", @"sovrn.com", @"smartadserver.com",
         @"bidswitch.net", @"yieldmo.com", @"nativo.com", @"adthrive.com", @"mediavine.com", @"ezoic.net",
-        @"adsrvr.org", @"quantserve.com", @"moatads.com", @"ads-twitter.com", @"ads.linkedin.com",
+        @"adsrvr.org", @"quantserve.com", @"moatads.com", @"ads-twitter.com", @"ads-api.twitter.com", @"ads-api.x.com", @"ads.twitter.com", @"ads.x.com", @"analytics.twitter.com", @"analytics.x.com", @"ads.linkedin.com",
         @"ads.pinterest.com", @"ads.tiktok.com", @"ads.reddit.com", @"popads.net", @"popcash.net",
-        @"propellerads.com", @"exoclick.com", @"adsterra.com", @"zemanta.com", @"3lift.com", @"2mdn.net"
+        @"propellerads.com", @"exoclick.com", @"adsterra.com", @"zemanta.com", @"3lift.com", @"2mdn.net",
+        @"getadmiral.com", @"admiral.com", @"admiralcdn.com", @"functionalclam.com", @"succeedscene.com",
+        @"connatix.com", @"primis.tech", @"indexexchange.com", @"33across.com", @"undertone.com",
+        @"kargo.com", @"spotxchange.com", @"springserve.com", @"aniview.com", @"adlightning.com",
+        @"fundingchoicesmessages.google.com"
     ];
 }
 
@@ -40,7 +44,11 @@ static NSArray<NSString *> *CKShieldTrackerHosts(void) {
         @"liadm.com", @"crwdcntrl.net", @"agkn.com", @"exelator.com", @"mathtag.com", @"rfihub.com",
         @"contextweb.com", @"dotomi.com", @"everesttech.net", @"imrworldwide.com", @"omtrdc.net",
         @"2o7.net", @"permutive.com", @"branch.io", @"app.link", @"adjust.com", @"appsflyer.com",
-        @"braze.com", @"onesignal.com", @"fingerprintjs.com", @"fpjs.io"
+        @"braze.com", @"onesignal.com", @"fingerprintjs.com", @"fpjs.io",
+        @"onetrust.com", @"cookielaw.org", @"optanon.blob.core.windows.net",
+        @"sourcepoint.com", @"privacy-mgmt.com", @"consensu.org",
+        @"didomi.io", @"privacy-center.org", @"quantcast.com",
+        @"trustarc.com", @"truste.com", @"bounceexchange.com", @"bouncex.net"
     ];
 }
 
@@ -81,7 +89,11 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
         @"[data-ad-container]",
         // Intrusive fundraiser, engagement and sign-in nag sheets.
         @"[data-testid=\"engagement-banner\"]", @".site-message--epic", @".contributions-banner",
-        @"#sign-in-gate", @".fc-ab-root"
+        @"#sign-in-gate", @".fc-ab-root", @".fc-consent-root",
+        @"#onetrust-consent-sdk", @"#onetrust-banner-sdk", @"#onetrust-pc-sdk", @".onetrust-pc-dark-filter",
+        @"[id^=\"sp_message_container_\"]", @".sp_choice_type_11",
+        @"#didomi-host", @"#didomi-popup", @".qc-cmp2-container",
+        @"[id^=\"admiral\"]", @"[class*=\"admiral\"]"
     ] componentsJoinedByString:@", "];
     [rules addObject:@{ @"trigger": @{ @"url-filter": @".*" },
                         @"action": @{ @"type": @"css-display-none", @"selector": selectors } }];
@@ -98,6 +110,21 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
     for (NSString *host in @[ @"bbc.com", @"bbc.co.uk" ]) {
         hideOn(host, @[ @"[data-testid^=\"dotcom-\"]", @"[id^=\"dotcom-\"]" ]);
     }
+    hideOn(@"theverge.com", @[
+        @".duet--ad", @"[class*=\"duet--ad\"]", @".m-ad", @"[class*=\"m-ad__\"]",
+        @".c-ad", @".ad-top-banner", @".l-header-ad", @"[data-chorus-optimize-field=\"ad\"]",
+        @"[class*=\"privacy-banner\"]", @"[id*=\"privacy-banner\"]"
+    ]);
+    hideOn(@"cnn.com", @[
+        @".ad-slot-header", @".ad-slot-header__wrapper", @".ad-slot-header__container",
+        @"[class*=\"ad-slot-header\"]", @"[class*=\"ad-slot-rail\"]", @".ad-slot-rail",
+        @"[data-ad-name]", @".ad-feedback", @".ad-label",
+        @".cn-consent-banner", @"#privacy-banner", @".userconsent-modal", @"[class*=\"user-consent\"]"
+    ]);
+    hideOn(@"techcrunch.com", @[
+        @".ad-unit", @".ad-unit__ad", @".ad-slot-container",
+        @".wp-block-tc-ads-ad-slot", @"[class*=\"wp-block-tc-ad\"]", @"[class*=\"ad-unit--\"]"
+    ]);
     // First-party ad proxy: no load-type, it is served from the site's own host.
     for (NSString *path in @[ @"pong/get", @"pimg/" ]) {
         block(@{ @"url-filter": [@"^[^:]+://+([^:/]+\\.)?developer\\.mozilla\\.org/" stringByAppendingString:path] });
@@ -116,7 +143,7 @@ NSString * _Nullable CKShieldNormalizeHost(NSString *host) {
     return h;
 }
 
-NSString *CKShieldRulesJSON(NSArray<NSString *> *disabledHosts) {
+__attribute__((unused)) static NSString *CKShieldRulesJSON(NSArray<NSString *> *disabledHosts) {
     NSMutableArray<NSDictionary *> *rules = [CKShieldBaseRules() mutableCopy];
     NSMutableSet<NSString *> *hosts = [NSMutableSet set];
     for (NSString *host in disabledHosts) {
@@ -174,7 +201,10 @@ WKUserScript *CKShieldUserScript(void) {
         "var post=function(){try{window.webkit?.messageHandlers?.clackiumShield?.postMessage({blocked:count})}catch(e){}};"
         // Plain queues: blocked ad scripts leave them unrun, real ones adopt them.
         "if(window.adsbygoogle===undefined)window.adsbygoogle=[];"
-        "if(window.googletag===undefined)window.googletag={cmd:[]};"
+        "if(window.googletag===undefined){var _s={addService:function(){return _s},setTargeting:function(){return _s},setCollapseEmptyDiv:function(){return _s},defineSizeMapping:function(){return _s}};"
+        "var _p={setTargeting:function(){return _p},enableSingleRequest:function(){},collapseEmptyDivs:function(){},refresh:function(){},addEventListener:function(){},setPrivacySettings:function(){},disableInitialLoad:function(){}};"
+        "window.googletag={cmd:{push:function(f){try{if(typeof f==='function')f()}catch(e){}}},pubads:function(){return _p},defineSlot:function(){return _s},defineOutOfPageSlot:function(){return _s},sizeMapping:function(){var m={addSize:function(){return m},build:function(){return[]}};return m},enableServices:function(){},display:function(){},pubadsReady:true};}"
+        "if(window.admiral===undefined)window.admiral=function(){};"
         "var under=function(h,d){return h===d||h.endsWith('.'+d)};"
         "var send=navigator.sendBeacon;"
         "if(typeof send==='function'){navigator.sendBeacon=function(url,data){"
@@ -182,31 +212,76 @@ WKUserScript *CKShieldUserScript(void) {
         "if(T.some(function(d){return under(h,d)&&!under(location.hostname,d)})){count++;post();return true}}}catch(e){}"
         "return send.apply(navigator,arguments)}}"
         "var S='ins.adsbygoogle,[id^=\"google_ads_iframe\"],[id^=\"div-gpt-ad\"],[data-ad-slot],.OUTBRAIN,[id^=\"taboola-\"],"
-        "[data-component=\"ad-slot\"],[class*=\"AdSlot\"],.ad-slot,.dotcom-ad,.advertisement';"
-        // Ad wrappers reserve height; collapse one only when nothing but the slot and its label is in it.
-        "var W='[data-testid=\"ad-unit\"],[class*=\"AdSlot\"],.ad-container,.dotcom-ad';"
+        "[data-component=\"ad-slot\"],[class*=\"AdSlot\"],.ad-slot,.ad-unit,.ad-slot-container,.ad-slot-header,.duet--ad,.m-ad,.dotcom-ad,.advertisement';"
+        // Ad wrappers reserve height; collapse up to 3 enclosing wrappers when nothing but the slot and its label is in them.
+        "var W='[data-testid=\"ad-unit\"],[class*=\"AdSlot\"],.ad-container,.ad-wrapper,.ad-banner,.ad-unit,.ad-slot-container,.ad-slot-header,.ad-slot-header__wrapper,.ad-leaderboard,.duet--ad,[class*=\"duet--ad\"],.m-ad,.dotcom-ad,[data-ad-container],[data-ad-slot]';"
         "var M='img,picture,iframe,video,audio,canvas,svg,input,select,textarea,button,form';"
         "var gone=function(e){return getComputedStyle(e).display==='none'};"
-        "var bare=function(e){return /^(advertisement)?$/i.test(e.textContent.trim())&&!e.matches(M)&&!e.querySelector(M)};"
-        "var collapse=function(el){var w=el.parentElement;"
-        "if(!w||w===document.body||!w.matches(W))return;"
-        "var text=Array.from(w.childNodes).every(function(c){return c.nodeType!==3||/^(advertisement)?$/i.test(c.textContent.trim())});"
-        "if(!text||!Array.from(w.children).every(function(c){return c===el||gone(c)||bare(c)}))return;"
+        "var adTxt=/^(advertisement|sponsored|ad)?[:\\s]*$/i;"
+        "var bare=function(e){return adTxt.test(e.textContent.trim())&&!e.matches(M)&&!e.querySelector(M)};"
+        "var collapse=function(el){var cur=el;"
+        "for(var d=0;d<4;d++){var w=cur.parentElement;"
+        "if(!w||w===document.body||w===document.documentElement)break;"
+        "var matched=w.matches(W);"
+        "if(!matched){var wr=w.getBoundingClientRect();if(wr.height<50||wr.height>380||w.querySelector('article,main,nav,header,h1,h2,img,video,a'))break;}"
+        "var text=Array.from(w.childNodes).every(function(c){return c.nodeType!==3||adTxt.test(c.textContent.trim())});"
+        "if(!text||!Array.from(w.children).every(function(c){return c===cur||gone(c)||bare(c)}))break;"
         "w.style.setProperty('display','none','important');"
         "w.style.setProperty('min-height','0','important');"
-        "w.style.setProperty('height','0','important')};"
+        "w.style.setProperty('height','0','important');cur=w}};"
         "var seen=new WeakSet(),queued=false;"
+        "var hideNag=function(el){el.style.setProperty('display','none','important');count++;"
+        "if(document.documentElement){document.documentElement.classList.remove('sp-message-open');document.documentElement.style.removeProperty('overflow');}"
+        "if(document.body){document.body.classList.remove('sp-message-open','modal-open');if(getComputedStyle(document.body).overflow==='hidden')document.body.style.setProperty('overflow','auto','important');}};"
         "var sweep=function(){queued=false;try{if(off())return;var n=count;"
         "document.querySelectorAll(S).forEach(function(el){"
         "if(seen.has(el))return;"
-        "var empty=!el.textContent.trim()&&!el.querySelector(M);"
-        // Filled slots count only when the content rules already hid them.
+        "var empty=adTxt.test(el.textContent.trim())&&!el.querySelector(M);"
         "if(!empty&&!gone(el))return;"
-        "seen.add(el);el.style.setProperty('display','none','important');collapse(el);count++});"
+        "seen.add(el);el.style.setProperty('display','none','important');el.style.setProperty('min-height','0','important');el.style.setProperty('height','0','important');collapse(el);count++});"
+        "var overlays=document.querySelectorAll('div,section,aside,dialog');"
+        "for(var i=0;i<overlays.length;i++){var o=overlays[i];if(seen.has(o)||gone(o))continue;"
+        "var cs=getComputedStyle(o);if(cs.position!=='fixed'&&o.getAttribute('role')!=='dialog'&&o.tagName!=='DIALOG')continue;"
+        "var z=parseInt(cs.zIndex,10)||0;if(z<100&&o.tagName!=='DIALOG'&&o.getAttribute('role')!=='dialog')continue;"
+        "var r=o.getBoundingClientRect();if(r.width<240||r.height<50)continue;"
+        "var tx=(o.innerText||'').trim();if(!tx||tx.length>1400)continue;"
+        "if(/disabl(?:e|ing)\\s+(?:your\\s+)?ad\\s*block|powered by admiral|terms of use\\s*\\/\\s*your privacy rights|legal terms and privacy|we and our partners use cookies|your privacy choices/i.test(tx)){"
+        "if(o.querySelector('article,main,nav'))continue;"
+        "seen.add(o);hideNag(o);}}"
+        "var topSpacers=document.querySelectorAll('body > div > div, #__next > div > div, .header__wrapper-outer, .header__wrapper-inner');"
+        "for(var j=0;j<topSpacers.length;j++){var ts=topSpacers[j];if(seen.has(ts)||gone(ts))continue;"
+        "var tr=ts.getBoundingClientRect();if(tr.top>20||tr.height<160||tr.height>380)continue;"
+        "if(ts.classList.contains('header__wrapper-outer')||ts.classList.contains('header__wrapper-inner')){ts.style.setProperty('height','auto','important');ts.style.setProperty('min-height','0','important');continue;}"
+        "if(adTxt.test((ts.innerText||'').trim())&&!ts.querySelector('img,picture,video,svg,a,button,input,nav,header,h1,h2,article,main')){seen.add(ts);ts.style.setProperty('display','none','important');ts.style.setProperty('height','0','important');ts.style.setProperty('min-height','0','important');count++;}}"
+        "if(/(^|\\.)(x|twitter)\\.com$/i.test(location.hostname)){"
+        "var isXAdArt=function(art){if(art.closest('[data-testid=\"placementTracking\"]'))return true;"
+        "var els=art.querySelectorAll('span,div');for(var si=0;si<els.length;si++){var sp=els[si];"
+        "if(sp.childElementCount>0||sp.closest('[data-testid=\"tweetText\"]'))continue;"
+        "var st=(sp.textContent||'').trim();"
+        "if(st==='Ad'||st==='Promoted'||/^Promoted by /i.test(st))return true;}return false;};"
+        "var isXAdTrend=function(el){return /\\bPromoted(?:\\s+by)?\\b/i.test(el.innerText||'');};"
+        "document.querySelectorAll('[data-ck-x-ad=\"1\"]').forEach(function(cell){"
+        "var art=cell.querySelector('article[data-testid=\"tweet\"]');"
+        "var tr=cell.matches('[data-testid=\"trend\"]')?cell:cell.querySelector('[data-testid=\"trend\"]');"
+        "if((art&&!isXAdArt(art))||(tr&&!isXAdTrend(tr))){cell.style.removeProperty('display');delete cell.dataset.ckXAd;}});"
+        "document.querySelectorAll('article[data-testid=\"tweet\"]').forEach(function(art){"
+        "if(!isXAdArt(art))return;var cell=art.closest('[data-testid=\"cellInnerDiv\"]')||art;"
+        "cell.dataset.ckXAd='1';cell.style.setProperty('display','none','important');"
+        "if(!seen.has(art)){seen.add(art);count++;}});"
+        "document.querySelectorAll('[data-testid=\"trend\"]').forEach(function(tr){"
+        "if(!isXAdTrend(tr))return;var c=tr.closest('[data-testid=\"cellInnerDiv\"]');"
+        "var tgt=(c&&c.querySelectorAll('[data-testid=\"trend\"]').length===1)?c:tr;"
+        "tgt.dataset.ckXAd='1';tgt.style.setProperty('display','none','important');"
+        "if(!seen.has(tr)){seen.add(tr);count++;}});"
+        "document.querySelectorAll('[data-testid=\"sidebarColumn\"] span').forEach(function(sp){"
+        "if(sp.childElementCount>0||!/^Promoted(?:\\s+by)?\\b/i.test((sp.textContent||'').trim()))return;"
+        "var tgt=sp.closest('[data-testid=\"trend\"]')||sp.closest('div[tabindex=\"0\"]')||sp.closest('[role=\"link\"]');"
+        "if(!tgt||gone(tgt))return;tgt.dataset.ckXAd='1';tgt.style.setProperty('display','none','important');"
+        "if(!seen.has(tgt)){seen.add(tgt);count++;}});}"
         "if(count!==n)post()}catch(e){}};"
-        "var queue=function(){if(!queued){queued=true;requestAnimationFrame(sweep)}};"
+        "var queue=function(){if(!queued){queued=true;if(document.hidden)setTimeout(sweep,40);else requestAnimationFrame(sweep)}};"
         // Wait for the parser so slots are not judged before their children exist.
-        "var start=function(){try{new MutationObserver(queue).observe(document.documentElement,{childList:true,subtree:true});queue()}catch(e){}};"
+        "var start=function(){try{new MutationObserver(queue).observe(document.documentElement,{childList:true,subtree:true});sweep()}catch(e){}};"
         "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});else start();"
         "}catch(e){}})();";
     return [[WKUserScript alloc] initWithSource:[NSString stringWithFormat:@"%@%@%@", head, hosts, body]
@@ -224,21 +299,26 @@ void CKShieldCompileRuleList(NSArray<NSString *> *disabledHosts,
     NSMutableString *identifier = [CKShieldIdentifierPrefix mutableCopy];
     for (int i = 0; i < 16; i++) [identifier appendFormat:@"%02x", digest[i]];
 
-    WKContentRuleListStore *store = WKContentRuleListStore.defaultStore;
-    // Drop lists from earlier rule versions or host sets.
+    // Share one pre-compiled DFA store across Clackium.app and every standalone Web App (zero per-app recompile).
+    NSString *sharedDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/dev.clackium.browser/ShieldRules"];
+    [NSFileManager.defaultManager createDirectoryAtPath:sharedDir withIntermediateDirectories:YES attributes:nil error:nil];
+    WKContentRuleListStore *store = [WKContentRuleListStore storeWithURL:[NSURL fileURLWithPath:sharedDir]] ?: WKContentRuleListStore.defaultStore;
+    // Deliver rule list immediately; clean up older rule hashes asynchronously afterwards.
     void (^finish)(WKContentRuleList * _Nullable, NSError * _Nullable) = ^(WKContentRuleList * _Nullable list, NSError * _Nullable err) {
-        if (list) {
-            [store getAvailableContentRuleListIdentifiers:^(NSArray<NSString *> *ids) {
-                for (NSString *old in ids) {
-                    if ([old hasPrefix:CKShieldIdentifierPrefix] && ![old isEqualToString:identifier]) {
-                        [store removeContentRuleListForIdentifier:old completionHandler:^(NSError *e) {
-                            if (e) NSLog(@"Clackium Shield: could not remove stale rule list %@: %@", old, e);
-                        }];
-                    }
-                }
-            }];
-        }
         if (done) done(list, err);
+        if (list) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [store getAvailableContentRuleListIdentifiers:^(NSArray<NSString *> *ids) {
+                    for (NSString *old in ids) {
+                        if ([old hasPrefix:CKShieldIdentifierPrefix] && ![old isEqualToString:identifier]) {
+                            [store removeContentRuleListForIdentifier:old completionHandler:^(NSError *e) {
+                                if (e) NSLog(@"Clackium Shield: could not remove stale rule list %@: %@", old, e);
+                            }];
+                        }
+                    }
+                }];
+            });
+        }
     };
     [store lookUpContentRuleListForIdentifier:identifier completionHandler:^(WKContentRuleList *cached, NSError *lookupErr) {
         (void)lookupErr; // A miss is expected; compile reports real failures.

@@ -29,13 +29,15 @@
   <symbol id="i-up" viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></symbol>
   <symbol id="i-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
   <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 19h14"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
 </svg>
 
 <div id="app">
   <div id="side-slot"></div>
   <div id="edge" aria-hidden="true"></div>
   <div id="webapp-edge" aria-hidden="true"></div>
-  <div id="stoplight-corner" class="glass" data-bezel-drag-region aria-hidden="true"></div>
+  <div id="stoplight-corner" data-bezel-drag-region aria-hidden="true"></div>
 
   <aside id="sidebar" class="glass" aria-label="Sidebar" data-bezel-drag-region>
     <nav class="navrow" data-bezel-drag-region>
@@ -52,6 +54,7 @@
       <button type="button" id="install-btn" class="btn mini install" data-act="install" title="Install Web App" aria-label="Install Web App"><svg><use href="#i-install"/></svg></button>
       <button type="button" id="star-btn" class="btn mini" data-act="bookmark" title="Bookmark (⌘D)" aria-label="Bookmark"><svg><use href="#i-star"/></svg></button>
     </form>
+    <div id="priv-pill" class="priv-pill" hidden>Private Browsing · Ephemeral</div>
 
     <div id="tabs" class="tabs" role="tablist" aria-label="Tabs" data-bezel-drag-region>
       <div id="pill" aria-hidden="true"></div>
@@ -60,12 +63,14 @@
     <button class="newtab-btn" data-act="newtab"><svg><use href="#i-plus"/></svg><span>New Tab</span></button>
 
     <div id="toasts-side" class="toasts" aria-live="polite"></div>
+    <section id="dl-tray" class="dl-tray" aria-label="Downloads" hidden></section>
 
     <div class="dock" role="toolbar" aria-label="Tools">
       <button class="dbtn" id="d-bridge" data-act="pop:bridge" title="Chrome Bridge" aria-label="Chrome Bridge"><svg><use href="#i-sync"/></svg><i class="dot"></i></button>
       <button class="dbtn" id="d-shield" data-act="pop:shield" title="Ad &amp; Tracker Shield" aria-label="Ad and Tracker Shield"><svg><use href="#i-shield"/></svg><i class="dot"></i><b class="count"></b></button>
       <button class="dbtn" id="d-dark" data-act="pop:darkmode" title="Smart Dark Mode" aria-label="Smart Dark Mode"><svg><use href="#i-moon"/></svg><i class="dot"></i></button>
       <button class="dbtn" id="d-apps" data-act="pop:webapps" title="Web Apps" aria-label="Web Apps"><svg><use href="#i-apps"/></svg><i class="dot"></i></button>
+      <button class="dbtn" id="d-downloads" data-act="downloads" title="Downloads (⌘⇧J)" aria-label="Downloads" aria-pressed="false"><svg class="dl-ring" viewBox="0 0 28 28" aria-hidden="true"><circle class="dl-ring-bg" cx="14" cy="14" r="12"/><circle class="dl-ring-fg" cx="14" cy="14" r="12"/></svg><svg><use href="#i-download"/></svg><i class="dot"></i></button>
       <button class="dbtn" id="d-qa" data-act="qa" title="Headless QA" aria-label="Headless QA" aria-pressed="false"><svg><use href="#i-qa"/></svg></button>
       <button class="dbtn" id="d-settings" data-act="settings" title="Settings (⌘,)" aria-label="Settings"><svg><use href="#i-gear"/></svg><i class="dot"></i></button>
     </div>
@@ -97,10 +102,23 @@
         <div id="progress"></div>
         <div id="newtab" hidden>
           <div class="nt-inner">
-            <h1>Clackium</h1>
-            <button class="nt-search" data-act="spotlight"><svg><use href="#i-search"/></svg><span>Search or enter address</span></button>
-            <div id="nt-apps-wrap"><h2>Web Apps</h2><div id="nt-apps" class="grid"></div></div>
-            <div id="nt-marks-wrap"><h2>Bookmarks</h2><div id="nt-marks" class="grid"></div></div>
+            <div class="nt-hero">
+              <div class="nt-mark" aria-hidden="true"><svg viewBox="0 0 64 64"><rect width="64" height="64" rx="16" fill="#0c0d10"/><path d="M46.5 46.5A20.5 20.5 0 1 1 46.5 17.5" fill="none" stroke="#ff3b30" stroke-width="7.5" stroke-linecap="round"/><circle cx="32" cy="32" r="3.8" fill="#ff5b4d"/><path d="M32 32l13.5-8.5" stroke="#ff756b" stroke-width="2.8" stroke-linecap="round"/></svg></div>
+              <div id="nt-clock" class="nt-clock"></div>
+              <div id="nt-date" class="nt-date"></div>
+              <div id="nt-private-banner" class="nt-private" hidden><strong>Private Browsing</strong><span>History, cookies, and site data in this window are discarded when you close it.</span></div>
+            </div>
+            <form id="nt-form" class="nt-search" autocomplete="off">
+              <svg><use href="#i-search"/></svg>
+              <input id="nt-input" type="text" spellcheck="false" autocapitalize="off" aria-label="Search or enter website name" placeholder="Search or enter website name">
+              <kbd class="nt-kbd">⌘L</kbd>
+            </form>
+            <div id="nt-apps-wrap" class="nt-sec"><h2>Web Apps</h2><div id="nt-apps" class="grid"></div></div>
+            <div id="nt-marks-wrap" class="nt-sec"><h2>Favorites</h2><div id="nt-marks" class="grid"></div></div>
+            <div class="nt-foot">
+              <span id="nt-status" class="nt-pill"></span>
+              <button type="button" id="nt-priv-btn" class="nt-pill nt-pill-btn" data-act="newprivate">New Private Window ⇧⌘N</button>
+            </div>
           </div>
         </div>
         <div id="mock" hidden aria-hidden="true"></div>

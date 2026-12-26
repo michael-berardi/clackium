@@ -25,6 +25,7 @@ extern void CKShieldCompileRuleList(NSArray<NSString *> *disabledHosts,
 extern BOOL CKIsSystemDark(NSAppearance * _Nullable appearance);
 extern NSString *CKDarkModeToggleJS(BOOL enabled);
 extern WKUserScript *CKDarkModeUserScript(BOOL systemDark, BOOL enabledForHost);
+extern WKUserScript *CKDarkModeUserScriptWithHint(BOOL systemDark, BOOL enabledForHost, BOOL knownNativeDark);
 
 extern NSDictionary * _Nullable CKWebAppDetectSelfConfig(void);
 extern WKUserScript *CKWebAppDetectorUserScript(void);
@@ -43,7 +44,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKVersion = @"0.2.4";
+static NSString *const CKVersion = @"0.2.5";
 static NSString *const CKDefaultRepo = @"michael-berardi/clackium";
 static NSString *const CKBridgeExtensionId = @"olmfodaelmnacdidmenfknoojoifchbl";
 
@@ -200,12 +201,24 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
 @property(nonatomic, strong) NSMutableSet<NSString *> *shieldDisabledHosts;
 @property(nonatomic, copy) NSString *darkModeSetting; // "auto" | "on" | "off"
 @property(nonatomic, strong) NSMutableSet<NSString *> *darkDisabledHosts;
+@property(nonatomic, strong) NSMutableSet<NSString *> *nativeDarkHosts;
 @property(nonatomic) BOOL systemIsDark;
+@property(nonatomic) BOOL shieldLookupDone;
+@property(nonatomic) BOOL earlyBootStarted;
+@property(nonatomic) BOOL profileBoot;
+@property(nonatomic) CFAbsoluteTime bootT0;
+@property(nonatomic) BOOL bootCommitLogged;
+@property(nonatomic) BOOL bootFinishLogged;
+@property(nonatomic, strong, nullable) id winBecomeObserver;
+@property(nonatomic, strong, nullable) id winUpdateObserver;
+@property(nonatomic, copy, nullable) void (^onShieldReady)(void);
 
 @property(nonatomic, strong) NSMutableArray<NSDictionary *> *bookmarks;
 @property(nonatomic, strong) NSMutableArray<NSDictionary *> *history;
 @property(nonatomic, strong) NSMutableArray<NSMutableDictionary *> *downloads;
 @property(nonatomic, strong) NSMapTable<WKDownload *, NSMutableDictionary *> *activeDownloads;
+@property(nonatomic, strong) NSMapTable<NSProgress *, WKDownload *> *downloadProgressMap;
+@property(nonatomic) CFAbsoluteTime lastDownloadEmitTime;
 
 @property(nonatomic, strong) NSMutableDictionary *bridgeState;
 @property(nonatomic, strong) NSMutableDictionary *updateState;
@@ -214,6 +227,8 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
 @property(nonatomic) BOOL initialized;
 @property(nonatomic) BOOL readyForEvents;
 @property(nonatomic, copy, nullable) NSString *pendingOpenURL;
+@property(nonatomic) BOOL privateMode;
+@property(nonatomic, copy) NSString *homepage;
 @end
 
 static CKBezelController * _Nullable gCtrl = nil;
@@ -233,11 +248,19 @@ static CKBezelController * _Nullable gCtrl = nil;
     _shieldDisabledHosts = [NSMutableSet new];
     _darkModeSetting = @"auto";
     _darkDisabledHosts = [NSMutableSet new];
+    _nativeDarkHosts = [NSMutableSet new];
+    _profileBoot = (getenv("CLACKIUM_PROFILE_BOOT") != NULL);
+    _bootT0 = CFAbsoluteTimeGetCurrent();
     _bookmarks = [NSMutableArray new];
     _history = [NSMutableArray new];
     _downloads = [NSMutableArray new];
     _activeDownloads = [NSMapTable strongToStrongObjectsMapTable];
-    _store = [WKWebsiteDataStore defaultDataStore];
+    _downloadProgressMap = [NSMapTable strongToStrongObjectsMapTable];
+    _homepage = @"";
+    for (NSString *arg in NSProcessInfo.processInfo.arguments) {
+        if ([arg isEqualToString:@"--private"] || [arg isEqualToString:@"--incognito"]) { _privateMode = YES; break; }
+    }
+    _store = _privateMode ? [WKWebsiteDataStore nonPersistentDataStore] : [WKWebsiteDataStore defaultDataStore];
     _selfWebApp = CKWebAppDetectSelfConfig();
     _bridgeState = [@{
         @"connected": @NO,
@@ -261,6 +284,17 @@ static CKBezelController * _Nullable gCtrl = nil;
     return self;
 }
 
+- (NSString *)jarMtimeSettingsKey {
+    return self.selfWebApp ? [NSString stringWithFormat:@"webappJarMtime_%@", self.selfWebApp[@"id"] ?: @"app"] : @"lastImportedJarMtime";
+}
+
+- (void)logBoot:(NSString *)phase {
+    if (!self.profileBoot) return;
+    double ms = (CFAbsoluteTimeGetCurrent() - self.bootT0) * 1000.0;
+    fprintf(stderr, "[clackium-boot] %-18s %7.1f ms (%s)\n", phase.UTF8String, ms, self.selfWebApp ? [self.selfWebApp[@"id"] UTF8String] : "browser");
+    fflush(stderr);
+}
+
 - (void)loadPersistedData {
     NSString *dir = CKDataDir();
     id s = CKReadJSONFile([dir stringByAppendingPathComponent:@"settings.json"]);
@@ -279,26 +313,52 @@ static CKBezelController * _Nullable gCtrl = nil;
         if ([s[@"darkDisabledHosts"] isKindOfClass:NSArray.class]) {
             [self.darkDisabledHosts addObjectsFromArray:s[@"darkDisabledHosts"]];
         }
+        if ([s[@"nativeDarkHosts"] isKindOfClass:NSArray.class]) {
+            [self.nativeDarkHosts addObjectsFromArray:s[@"nativeDarkHosts"]];
+        }
+        if ([s[@"homepage"] isKindOfClass:NSString.class]) {
+            self.homepage = s[@"homepage"];
+        }
         if (s[@"autoUpdate"] != nil) {
             self.updateState[@"autoUpdate"] = @([s[@"autoUpdate"] boolValue]);
         }
-    }
-    id bm = CKReadJSONFile([dir stringByAppendingPathComponent:@"bookmarks.json"]);
-    if ([bm isKindOfClass:NSArray.class]) [self.bookmarks addObjectsFromArray:bm];
-    id hi = CKReadJSONFile([dir stringByAppendingPathComponent:@"history.json"]);
-    if ([hi isKindOfClass:NSArray.class]) [self.history addObjectsFromArray:hi];
-
-    // Read cookie count fast
-    id jar = CKReadJSONFile(CKJarPath());
-    NSArray *arr = [jar isKindOfClass:NSDictionary.class] ? jar[@"cookies"] : ([jar isKindOfClass:NSArray.class] ? jar : @[]);
-    if ([s isKindOfClass:NSDictionary.class]) {
         NSString *fKey = self.selfWebApp ? [NSString stringWithFormat:@"webappFrame_%@", self.selfWebApp[@"id"] ?: @"app"] : @"windowFrame";
         if ([s[fKey] isKindOfClass:NSDictionary.class]) self.savedWindowFrame = s[fKey];
-        if (s[@"lastImportedJarMtime"] != nil) self.lastImportedJarMtime = [s[@"lastImportedJarMtime"] doubleValue];
+        NSString *jmKey = [self jarMtimeSettingsKey];
+        if (s[jmKey] != nil) self.lastImportedJarMtime = [s[jmKey] doubleValue];
+        if ([s[@"lastCookieCount"] isKindOfClass:NSNumber.class]) {
+            self.bridgeState[@"cookieCount"] = s[@"lastCookieCount"];
+        }
     }
-    self.bridgeState[@"cookieCount"] = @(arr.count);
     NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:CKJarPath() error:nil];
     self.lastJarMtime = [attrs.fileModificationDate timeIntervalSince1970];
+
+    // Never block first-draw parsing bookmarks/history on the main thread.
+    if (!self.selfWebApp) {
+        __weak CKBezelController *wself = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            id bm = CKReadJSONFile([dir stringByAppendingPathComponent:@"bookmarks.json"]);
+            id hi = CKReadJSONFile([dir stringByAppendingPathComponent:@"history.json"]);
+            id dl = CKReadJSONFile([dir stringByAppendingPathComponent:@"downloads.json"]);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                CKBezelController *st = wself;
+                if (!st) return;
+                if ([bm isKindOfClass:NSArray.class] && !st.bookmarks.count) [st.bookmarks addObjectsFromArray:bm];
+                if ([hi isKindOfClass:NSArray.class] && !st.history.count) [st.history addObjectsFromArray:hi];
+                if ([dl isKindOfClass:NSArray.class] && !st.downloads.count) {
+                    for (id it in dl) {
+                        if (![it isKindOfClass:NSDictionary.class]) continue;
+                        NSMutableDictionary *d = [it mutableCopy];
+                        if ([d[@"state"] isEqualToString:@"active"]) d[@"state"] = @"failed";
+                        [st.downloads addObject:d];
+                    }
+                }
+                if (st.readyForEvents) {
+                    [st emitPartialState:@{@"bookmarks": [st.bookmarks copy], @"history": [st.history copy], @"downloads": [st.downloads copy]}];
+                }
+            });
+        });
+    }
 }
 
 - (void)saveSettings {
@@ -310,8 +370,13 @@ static CKBezelController * _Nullable gCtrl = nil;
     s[@"shieldDisabledHosts"] = [self.shieldDisabledHosts.allObjects sortedArrayUsingSelector:@selector(compare:)];
     s[@"darkMode"] = self.darkModeSetting ?: @"auto";
     s[@"darkDisabledHosts"] = [self.darkDisabledHosts.allObjects sortedArrayUsingSelector:@selector(compare:)];
+    NSArray *nd = [self.nativeDarkHosts.allObjects sortedArrayUsingSelector:@selector(compare:)];
+    if (nd.count > 256) nd = [nd subarrayWithRange:NSMakeRange(0, 256)];
+    s[@"nativeDarkHosts"] = nd;
     s[@"autoUpdate"] = self.updateState[@"autoUpdate"] ?: @NO;
-    s[@"lastImportedJarMtime"] = @(self.lastImportedJarMtime);
+    s[@"homepage"] = self.homepage ?: @"";
+    s[[self jarMtimeSettingsKey]] = @(self.lastImportedJarMtime);
+    if (self.bridgeState[@"cookieCount"]) s[@"lastCookieCount"] = self.bridgeState[@"cookieCount"];
     if (self.savedWindowFrame) {
         NSString *fKey = self.selfWebApp ? [NSString stringWithFormat:@"webappFrame_%@", self.selfWebApp[@"id"] ?: @"app"] : @"windowFrame";
         s[fKey] = self.savedWindowFrame;
@@ -366,8 +431,15 @@ static CKBezelController * _Nullable gCtrl = nil;
 }
 
 - (void)saveHistory {
+    if (self.privateMode) return;
     NSArray *trimmed = self.history.count > 1000 ? [self.history subarrayWithRange:NSMakeRange(0, 1000)] : self.history;
     CKWriteJSONFile([CKDataDir() stringByAppendingPathComponent:@"history.json"], trimmed);
+}
+
+- (void)saveDownloads {
+    if (self.privateMode) return;
+    NSArray *trimmed = self.downloads.count > 40 ? [self.downloads subarrayWithRange:NSMakeRange(0, 40)] : self.downloads;
+    CKWriteJSONFile([CKDataDir() stringByAppendingPathComponent:@"downloads.json"], trimmed);
 }
 
 - (BOOL)effectiveDarkModeGlobal {
@@ -633,13 +705,55 @@ static CKBezelController * _Nullable gCtrl = nil;
 
 // ---- Cookie Bridge Import & Live Watcher ----
 
-- (void)importCookiesOverwriting:(BOOL)overwrite done:(void (^ _Nullable)(void))done {
-    WKHTTPCookieStore *cs = self.store.httpCookieStore;
-    id raw = CKReadJSONFile(CKJarPath());
-    NSArray *jar = [raw isKindOfClass:NSDictionary.class] ? raw[@"cookies"] : ([raw isKindOfClass:NSArray.class] ? raw : @[]);
-    self.bridgeState[@"cookieCount"] = @(jar.count);
+static NSString *CKRootDomain(NSString * _Nullable host) {
+    NSString *h = CKShieldNormalizeHost(host ?: @"");
+    NSArray<NSString *> *parts = [h componentsSeparatedByString:@"."];
+    if (parts.count <= 2) return h;
+    return [NSString stringWithFormat:@"%@.%@", parts[parts.count - 2], parts[parts.count - 1]];
+}
 
-    [cs getAllCookies:^(NSArray<NSHTTPCookie *> *have) {
+static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
+    NSString *d = [domain.lowercaseString stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"."]];
+    if (rootDom.length && ([d isEqualToString:rootDom] || [d hasSuffix:[@"." stringByAppendingString:rootDom]])) return YES;
+    static NSArray<NSString *> *sso = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sso = @[@"google.com", @"gstatic.com", @"googleapis.com", @"youtube.com", @"youtu.be", @"x.com", @"twitter.com", @"github.com", @"apple.com", @"linkedin.com"];
+    });
+    for (NSString *s in sso) {
+        if ([d isEqualToString:s] || [d hasSuffix:[@"." stringByAppendingString:s]]) return YES;
+    }
+    return NO;
+}
+
+- (void)importCookiesOverwriting:(BOOL)overwrite done:(void (^ _Nullable)(void))done {
+    [self importCookiesForPriorityHost:nil overwriting:overwrite done:done];
+}
+
+- (void)importCookiesForPriorityHost:(NSString * _Nullable)priorityHost overwriting:(BOOL)overwrite done:(void (^ _Nullable)(void))done {
+    NSString *jarPath = CKJarPath();
+    NSString *rootDom = priorityHost.length ? CKRootDomain(priorityHost) : @"";
+    __weak CKBezelController *wself = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        id raw = CKReadJSONFile(jarPath);
+        NSArray *allJar = [raw isKindOfClass:NSDictionary.class] ? raw[@"cookies"] : ([raw isKindOfClass:NSArray.class] ? raw : @[]);
+        NSArray *jar = allJar;
+        if (rootDom.length) {
+            NSMutableArray *filt = [NSMutableArray new];
+            for (id item in allJar) {
+                if (![item isKindOfClass:NSDictionary.class]) continue;
+                NSString *dom = item[@"domain"];
+                if ([dom isKindOfClass:NSString.class] && CKCookieMatchesPriorityHost(dom, rootDom)) [filt addObject:item];
+            }
+            jar = filt;
+        }
+        NSUInteger totalCount = allJar.count;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            CKBezelController *st = wself;
+            if (!st) { if (done) done(); return; }
+            st.bridgeState[@"cookieCount"] = @(totalCount);
+            WKHTTPCookieStore *cs = st.store.httpCookieStore;
+            [cs getAllCookies:^(NSArray<NSHTTPCookie *> *have) {
         NSMutableDictionary<NSString *, NSDictionary *> *haveMap = [NSMutableDictionary new];
         for (NSHTTPCookie *c in have) {
             NSString *k = CKCookieKey(c.name, c.domain, c.path);
@@ -685,10 +799,12 @@ static CKBezelController * _Nullable gCtrl = nil;
             dispatch_group_enter(g);
             [cs setCookie:c completionHandler:^{ dispatch_group_leave(g); }];
         }
-        dispatch_group_notify(g, dispatch_get_main_queue(), ^{
-            if (done) done();
+                dispatch_group_notify(g, dispatch_get_main_queue(), ^{
+                    if (done) done();
+                });
+            }];
         });
-    }];
+    });
 }
 
 - (void)pollBridgeStatusAsync:(void (^ _Nullable)(void))done {
@@ -737,12 +853,14 @@ static CKBezelController * _Nullable gCtrl = nil;
 }
 
 - (void)startBridgeWatcher {
-    if (self.bridgeTimer) return;
+    if (self.privateMode || self.bridgeTimer) return;
     __weak CKBezelController *wself = self;
     self.bridgeTimer = [NSTimer scheduledTimerWithTimeInterval:4.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
         [wself pollBridgeStatusAsync:nil];
     }];
-    [self pollBridgeStatusAsync:nil];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [wself pollBridgeStatusAsync:nil];
+    });
 }
 
 // ---- Shield & Dark Mode Compilation ----
@@ -751,11 +869,16 @@ static CKBezelController * _Nullable gCtrl = nil;
     NSArray<NSString *> *disabled = [self.shieldDisabledHosts.allObjects sortedArrayUsingSelector:@selector(compare:)];
     CKShieldCompileRuleList(disabled, ^(WKContentRuleList * _Nullable list, NSError * _Nullable err) {
         self.shieldRuleList = list;
+        self.shieldLookupDone = YES;
+        [self logBoot:@"shield_ready"];
         for (CKBezelTab *t in self.tabs) {
             WKUserContentController *ucc = t.webView.configuration.userContentController;
             [ucc removeAllContentRuleLists];
             if (self.shieldEnabled && list) [ucc addContentRuleList:list];
         }
+        void (^cb)(void) = self.onShieldReady;
+        self.onShieldReady = nil;
+        if (cb) cb();
         if (done) done();
     });
 }
@@ -815,11 +938,14 @@ static CKBezelController * _Nullable gCtrl = nil;
     [ucc addScriptMessageHandler:self name:@"clackiumWebApp"];
     [ucc addScriptMessageHandler:self name:@"clackiumPasskey"];
     [ucc addScriptMessageHandler:self name:@"clackiumAutofill"];
+    [ucc addScriptMessageHandler:self name:@"clackiumDarkMode"];
     if (self.shieldEnabled) {
         if (self.shieldRuleList) [ucc addContentRuleList:self.shieldRuleList];
         [ucc addUserScript:CKShieldUserScript()];
     }
-    [ucc addUserScript:CKDarkModeUserScript(self.systemIsDark, [self isDarkActiveForHost:host])];
+    NSString *normHost = CKShieldNormalizeHost(host ?: @"");
+    BOOL knownNative = (normHost.length && [self.nativeDarkHosts containsObject:normHost]);
+    [ucc addUserScript:CKDarkModeUserScriptWithHint(self.systemIsDark, [self isDarkActiveForHost:host], knownNative)];
     [ucc addUserScript:CKWebAppDetectorUserScript()];
     [ucc addUserScript:CKPasskeyUserScript()];
     [ucc addUserScript:CKAutofillUserScript()];
@@ -912,6 +1038,24 @@ static CKBezelController * _Nullable gCtrl = nil;
 // ---- KVO & Delegates ----
 
 - (void)observeValueForKeyPath:(NSString * _Nullable)keyPath ofObject:(id _Nullable)object change:(NSDictionary<NSKeyValueChangeKey,id> * _Nullable)change context:(void * _Nullable)context {
+    if ([object isKindOfClass:NSProgress.class] && ([keyPath isEqualToString:@"fractionCompleted"] || [keyPath isEqualToString:@"completedUnitCount"])) {
+        NSProgress *prog = (NSProgress *)object;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            WKDownload *dl = [self.downloadProgressMap objectForKey:prog];
+            NSMutableDictionary *rec = dl ? [self.activeDownloads objectForKey:dl] : nil;
+            if (!rec) return;
+            rec[@"receivedBytes"] = @(MAX(0LL, prog.completedUnitCount));
+            if (prog.totalUnitCount > 0) rec[@"totalBytes"] = @(prog.totalUnitCount);
+            double frac = prog.fractionCompleted;
+            if (frac >= 0.0 && frac <= 1.0) rec[@"progress"] = @(frac);
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (now - self.lastDownloadEmitTime >= 0.1) {
+                self.lastDownloadEmitTime = now;
+                [self emitPartialState:@{@"downloads": [self.downloads copy]}];
+            }
+        });
+        return;
+    }
     if (object == NSApp && [keyPath isEqualToString:@"effectiveAppearance"]) {
         BOOL dark = CKIsSystemDark(NSApp.effectiveAppearance);
         if (dark != self.systemIsDark) {
@@ -969,6 +1113,20 @@ static CKBezelController * _Nullable gCtrl = nil;
         if ([message.body isKindOfClass:NSDictionary.class]) {
             CKHandleAutofillMessage((NSDictionary *)message.body, message.webView);
         }
+    } else if ([message.name isEqualToString:@"clackiumDarkMode"]) {
+        if ([message.body isKindOfClass:NSDictionary.class]) {
+            NSString *st = message.body[@"state"];
+            NSString *h = CKShieldNormalizeHost(message.webView.URL.host ?: @"");
+            if (h.length && [st isKindOfClass:NSString.class]) {
+                if ([st isEqualToString:@"native-dark"] && ![self.nativeDarkHosts containsObject:h]) {
+                    [self.nativeDarkHosts addObject:h];
+                    [self saveSettings];
+                } else if ([st isEqualToString:@"themed"] && [self.nativeDarkHosts containsObject:h]) {
+                    [self.nativeDarkHosts removeObject:h];
+                    [self saveSettings];
+                }
+            }
+        }
     } else if ([message.name isEqualToString:@"clackiumWebApp"]) {
         if ([message.body isKindOfClass:NSDictionary.class]) {
             NSMutableDictionary *app = [(NSDictionary *)message.body mutableCopy];
@@ -1025,7 +1183,17 @@ static CKBezelController * _Nullable gCtrl = nil;
 }
 
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationResponse:(WKNavigationResponse *)response decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
-    if (!response.canShowMIMEType) {
+    BOOL isAttachment = NO;
+    if ([response.response isKindOfClass:NSHTTPURLResponse.class]) {
+        NSHTTPURLResponse *hr = (NSHTTPURLResponse *)response.response;
+        for (id k in hr.allHeaderFields) {
+            if ([k isKindOfClass:NSString.class] && [((NSString *)k).lowercaseString isEqualToString:@"content-disposition"]) {
+                NSString *v = [hr.allHeaderFields[k] description].lowercaseString ?: @"";
+                if ([v containsString:@"attachment"]) { isAttachment = YES; break; }
+            }
+        }
+    }
+    if (!response.canShowMIMEType || isAttachment) {
         decisionHandler(WKNavigationResponsePolicyDownload);
         return;
     }
@@ -1033,6 +1201,7 @@ static CKBezelController * _Nullable gCtrl = nil;
 }
 
 - (void)webView:(WKWebView *)webView didCommitNavigation:(null_unspecified WKNavigation *)navigation {
+    if (!self.bootCommitLogged) { self.bootCommitLogged = YES; [self logBoot:@"first_commit"]; }
     BOOL active = [self isDarkActiveForHost:webView.URL.host];
     [self applyDarkBackdropToWebView:webView dark:active];
     [webView evaluateJavaScript:CKDarkModeToggleJS(active) completionHandler:nil];
@@ -1047,6 +1216,7 @@ static CKBezelController * _Nullable gCtrl = nil;
     NSURL *u = webView.URL;
     if (u.absoluteString.length) tab.url = u.absoluteString;
     if (webView.title.length) tab.title = webView.title;
+    if (!self.bootFinishLogged) { self.bootFinishLogged = YES; [self logBoot:@"first_finish"]; }
     tab.loading = NO;
     tab.progress = 1.0;
 
@@ -1071,6 +1241,12 @@ static CKBezelController * _Nullable gCtrl = nil;
 
 - (WKWebView * _Nullable)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)windowFeatures {
     NSURL *u = action.request.URL;
+    if (action.shouldPerformDownload) {
+        [webView startDownloadUsingRequest:action.request completionHandler:^(WKDownload * _Nonnull dl) {
+            dl.delegate = self;
+        }];
+        return nil;
+    }
     NSString *urlLow = u.absoluteString.lowercaseString ?: @"";
     BOOL hasPopupSize = (windowFeatures.width != nil || windowFeatures.height != nil);
     BOOL isOAuth = ([urlLow containsString:@"accounts.google.com"] ||
@@ -1147,42 +1323,88 @@ static CKBezelController * _Nullable gCtrl = nil;
     download.delegate = self;
 }
 
+- (void)detachDownloadProgress:(WKDownload *)download {
+    NSProgress *prog = download.progress;
+    if (prog && [self.downloadProgressMap objectForKey:prog]) {
+        @try {
+            [prog removeObserver:self forKeyPath:@"fractionCompleted"];
+            [prog removeObserver:self forKeyPath:@"completedUnitCount"];
+        } @catch (NSException *e) {}
+        [self.downloadProgressMap removeObjectForKey:prog];
+    }
+}
+
 - (void)download:(WKDownload *)download decideDestinationUsingResponse:(NSURLResponse *)response suggestedFilename:(NSString *)suggestedFilename completionHandler:(void (^)(NSURL * _Nullable))completionHandler {
     NSString *dlDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
-    NSString *safe = suggestedFilename.lastPathComponent.length ? suggestedFilename.lastPathComponent : @"download";
+    [NSFileManager.defaultManager createDirectoryAtPath:dlDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *safe = suggestedFilename.lastPathComponent.length ? suggestedFilename.lastPathComponent : (response.suggestedFilename.lastPathComponent.length ? response.suggestedFilename.lastPathComponent : @"download");
     NSString *dst = [dlDir stringByAppendingPathComponent:safe];
     int n = 1;
+    NSString *baseName = safe.stringByDeletingPathExtension;
+    NSString *ext = safe.pathExtension;
     while ([NSFileManager.defaultManager fileExistsAtPath:dst]) {
-        dst = [dlDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%d.%@", safe.stringByDeletingPathExtension, n++, safe.pathExtension]];
+        NSString *cand = ext.length ? [NSString stringWithFormat:@"%@ (%d).%@", baseName, n++, ext] : [NSString stringWithFormat:@"%@ (%d)", safe, n++];
+        dst = [dlDir stringByAppendingPathComponent:cand];
     }
+    long long expected = response.expectedContentLength > 0 ? response.expectedContentLength : 0;
     NSMutableDictionary *rec = [@{
         @"id": NSUUID.UUID.UUIDString,
         @"filename": dst.lastPathComponent,
+        @"url": response.URL.absoluteString ?: @"",
         @"state": @"active",
-        @"path": dst
+        @"path": dst,
+        @"receivedBytes": @0,
+        @"totalBytes": @(expected),
+        @"progress": @0.0,
+        @"ts": @((long long)(NSDate.date.timeIntervalSince1970 * 1000.0))
     } mutableCopy];
     [self.downloads insertObject:rec atIndex:0];
+    if (self.downloads.count > 40) [self.downloads removeObjectsInRange:NSMakeRange(40, self.downloads.count - 40)];
     [self.activeDownloads setObject:rec forKey:download];
+    NSProgress *prog = download.progress;
+    if (prog) {
+        [self.downloadProgressMap setObject:download forKey:prog];
+        [prog addObserver:self forKeyPath:@"fractionCompleted" options:NSKeyValueObservingOptionNew context:(__bridge void *)prog];
+        [prog addObserver:self forKeyPath:@"completedUnitCount" options:NSKeyValueObservingOptionNew context:(__bridge void *)prog];
+    }
+    [self saveDownloads];
     [self emitPartialState:@{@"downloads": [self.downloads copy]}];
+    [self emitToast:[NSString stringWithFormat:@"Downloading %@", rec[@"filename"]] kind:@"info"];
     completionHandler([NSURL fileURLWithPath:dst]);
 }
 
 - (void)downloadDidFinish:(WKDownload *)download {
+    [self detachDownloadProgress:download];
     NSMutableDictionary *rec = [self.activeDownloads objectForKey:download];
     if (rec) {
         rec[@"state"] = @"done";
+        rec[@"progress"] = @1.0;
+        NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:rec[@"path"] error:nil];
+        if (attrs) {
+            unsigned long long sz = attrs.fileSize;
+            rec[@"receivedBytes"] = @(sz);
+            rec[@"totalBytes"] = @(sz);
+        }
         [self.activeDownloads removeObjectForKey:download];
+        [self saveDownloads];
         [self emitPartialState:@{@"downloads": [self.downloads copy]}];
         [self emitToast:[NSString stringWithFormat:@"Downloaded %@", rec[@"filename"]] kind:@"success"];
     }
 }
 
 - (void)download:(WKDownload *)download didFailWithError:(NSError *)error resumeData:(NSData * _Nullable)resumeData {
+    [self detachDownloadProgress:download];
     NSMutableDictionary *rec = [self.activeDownloads objectForKey:download];
     if (rec) {
-        rec[@"state"] = @"failed";
+        BOOL cancelled = (error.code == NSURLErrorCancelled);
+        rec[@"state"] = cancelled ? @"cancelled" : @"failed";
+        if (!cancelled && error.localizedDescription.length) rec[@"error"] = error.localizedDescription;
         [self.activeDownloads removeObjectForKey:download];
+        [self saveDownloads];
         [self emitPartialState:@{@"downloads": [self.downloads copy]}];
+        if (!cancelled) {
+            [self emitToast:[NSString stringWithFormat:@"Download failed: %@", rec[@"filename"]] kind:@"error"];
+        }
     }
 }
 
@@ -1242,6 +1464,8 @@ static CKBezelController * _Nullable gCtrl = nil;
         @"mode": self.selfWebApp ? @"webapp" : @"browser",
         @"appearance": self.systemIsDark ? @"dark" : @"light",
         @"compact": @(self.compactMode),
+        @"privateMode": @(self.privateMode),
+        @"homepage": self.homepage ?: @"",
         @"shield": [self shieldSnapshot],
         @"darkMode": [self darkModeSnapshot],
         @"bridge": [self.bridgeState copy],
@@ -1380,50 +1604,132 @@ static CKBezelController * _Nullable gCtrl = nil;
 
 // ---- IPC Dispatcher ----
 
-- (char * _Nullable)handleIPC:(NSString *)cmd payload:(NSDictionary *)p {
-    if ([cmd isEqualToString:@"native.init"]) {
-        [self attachToBezelWindow];
-        self.readyForEvents = YES;
-        if (!self.initialized) {
-            self.initialized = YES;
-            NSString *initialUrl = self.pendingOpenURL;
-            if (!initialUrl.length && self.selfWebApp) {
-                initialUrl = self.selfWebApp[@"url"];
+- (NSString *)resolveInitialURL {
+    NSString *initialUrl = self.pendingOpenURL;
+    if (!initialUrl.length && self.selfWebApp) {
+        initialUrl = self.selfWebApp[@"url"];
+    }
+    if (!initialUrl.length) {
+        NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
+        for (NSUInteger i = 1; i < args.count; i++) {
+            NSString *a = args[i];
+            if ([a hasPrefix:@"http://"] || [a hasPrefix:@"https://"] || [a hasPrefix:@"file://"]) {
+                initialUrl = a;
+                break;
             }
-            if (!initialUrl.length) {
-                // Check CLI arguments for a URL
-                NSArray<NSString *> *args = NSProcessInfo.processInfo.arguments;
-                for (NSUInteger i = 1; i < args.count; i++) {
-                    NSString *a = args[i];
-                    if ([a hasPrefix:@"http://"] || [a hasPrefix:@"https://"] || [a hasPrefix:@"file://"]) {
-                        initialUrl = a;
-                        break;
-                    }
-                }
-            }
-            if (!initialUrl.length) initialUrl = @"https://www.google.com/";
+        }
+    }
+    if (initialUrl.length) return initialUrl;
+    if (!self.privateMode) {
+        NSString *hp = [self.homepage stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (hp.length && ![hp.lowercaseString isEqualToString:@"start"] && ![hp.lowercaseString isEqualToString:@"about:blank"]) return hp;
+    }
+    return @"about:blank";
+}
 
-            // Instant startup: WKWebsiteDataStore.defaultDataStore already persists cookies; skip redundant 1,787-cookie re-import when jar unchanged!
-            __weak CKBezelController *wself = self;
-            BOOL jarNeedsImport = (self.lastJarMtime > self.lastImportedJarMtime + 0.1);
-            void (^openInitial)(void) = ^{
-                if (wself.tabs.count == 0) {
-                    [wself createTabWithURL:initialUrl select:YES];
-                    [wself emitPartialState:@{@"tabs": [wself tabsSnapshot], @"activeTabId": wself.activeTabId ?: @""}];
-                }
-                [wself startBridgeWatcher];
-            };
-            [self rebuildShieldRules:^{
-                if (jarNeedsImport) {
+- (void)prewarmShieldAndBoot {
+    // Kick off shared Shield DFA lookup at t = 0 ms, in parallel with NSWindow & chrome WebView creation.
+    if (self.shieldEnabled) {
+        [self rebuildShieldRules:nil];
+    } else {
+        self.shieldLookupDone = YES;
+    }
+    __weak CKBezelController *wself = self;
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    self.winBecomeObserver = [nc addObserverForName:NSWindowDidBecomeKeyNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        [wself tryEarlyBoot];
+    }];
+    self.winUpdateObserver = [nc addObserverForName:NSWindowDidUpdateNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        [wself tryEarlyBoot];
+    }];
+    dispatch_async(dispatch_get_main_queue(), ^{ [wself tryEarlyBoot]; });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{ [wself tryEarlyBoot]; });
+}
+
+- (void)tryEarlyBoot {
+    if (self.earlyBootStarted) return;
+    NSWindow *win = NSApp.mainWindow ?: NSApp.keyWindow ?: NSApp.windows.firstObject;
+    if (!win) return;
+    self.earlyBootStarted = YES;
+    self.initialized = YES;
+    if (self.winBecomeObserver) { [NSNotificationCenter.defaultCenter removeObserver:self.winBecomeObserver]; self.winBecomeObserver = nil; }
+    if (self.winUpdateObserver) { [NSNotificationCenter.defaultCenter removeObserver:self.winUpdateObserver]; self.winUpdateObserver = nil; }
+
+    [self attachToBezelWindow];
+    NSString *bootUrl = [self resolveInitialURL];
+    self.canvasVisible = ![bootUrl isEqualToString:@"about:blank"];
+    [self applyContainerLayout];
+    [self logBoot:@"window_attached"];
+
+    NSString *initialUrl = [self resolveInitialURL];
+    NSString *host = [NSURL URLWithString:CKResolveInputURL(initialUrl)].host;
+    BOOL isStartPage = [initialUrl isEqualToString:@"about:blank"];
+    BOOL jarNeedsImport = (!self.privateMode && self.lastJarMtime > self.lastImportedJarMtime + 0.1);
+    __weak CKBezelController *wself = self;
+    __block BOOL launched = NO;
+    void (^openInitial)(void) = ^{
+        CKBezelController *st = wself;
+        if (!st || launched) return;
+        launched = YES;
+        if (st.tabs.count == 0) {
+            [st logBoot:@"load_start"];
+            [st createTabWithURL:initialUrl select:YES];
+            if (st.readyForEvents) {
+                [st emitPartialState:@{@"tabs": [st tabsSnapshot], @"activeTabId": st.activeTabId ?: @""}];
+            }
+        }
+        [st startBridgeWatcher];
+    };
+    void (^afterCookies)(void) = ^{
+        CKBezelController *st = wself;
+        if (!st) return;
+        if (st.shieldLookupDone) {
+            openInitial();
+        } else {
+            // Wait at most 25 ms for the already-in-flight shared DFA lookup; attach asynchronously if cold-compiling.
+            st.onShieldReady = openInitial;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)), dispatch_get_main_queue(), openInitial);
+        }
+    };
+    if (jarNeedsImport && !isStartPage) {
+        [self importCookiesForPriorityHost:host overwriting:YES done:^{
+            CKBezelController *st = wself;
+            if (!st) return;
+            [st logBoot:@"priority_cookies"];
+            if (st.selfWebApp) {
+                st.lastImportedJarMtime = st.lastJarMtime;
+                [st saveSettings];
+            } else {
+                // Trickle-import remaining browser cookies after first paint completes.
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                     [wself importCookiesOverwriting:YES done:^{
                         wself.lastImportedJarMtime = wself.lastJarMtime;
                         [wself saveSettings];
-                        openInitial();
                     }];
-                } else {
-                    openInitial();
-                }
-            }];
+                });
+            }
+            afterCookies();
+        }];
+    } else {
+        afterCookies();
+        if (jarNeedsImport && isStartPage) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                [wself importCookiesOverwriting:YES done:^{
+                    wself.lastImportedJarMtime = wself.lastJarMtime;
+                    [wself saveSettings];
+                }];
+            });
+        }
+    }
+}
+
+- (char * _Nullable)handleIPC:(NSString *)cmd payload:(NSDictionary *)p {
+    if ([cmd isEqualToString:@"native.init"]) {
+        [self logBoot:@"native_init"];
+        [self attachToBezelWindow];
+        self.readyForEvents = YES;
+        if (!self.earlyBootStarted) {
+            [self tryEarlyBoot];
         }
         return CKDupJSON([self fullSnapshot]);
     }
@@ -1774,8 +2080,72 @@ static CKBezelController * _Nullable gCtrl = nil;
         }
         if ([op isEqualToString:@"revealDownload"]) {
             NSString *path = p[@"path"];
-            if ([path isKindOfClass:NSString.class] && path.length) {
+            if ([path isKindOfClass:NSString.class] && path.length && [NSFileManager.defaultManager fileExistsAtPath:path]) {
                 [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:path]]];
+            } else {
+                [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"]]];
+            }
+            return CKDupJSON(@{@"ok": @YES});
+        }
+        if ([op isEqualToString:@"openDownload"]) {
+            NSString *path = p[@"path"];
+            if ([path isKindOfClass:NSString.class] && path.length && [NSFileManager.defaultManager fileExistsAtPath:path]) {
+                [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:path]];
+            } else {
+                [self emitToast:@"File was moved or deleted" kind:@"error"];
+            }
+            return CKDupJSON(@{@"ok": @YES});
+        }
+        if ([op isEqualToString:@"cancelDownload"]) {
+            NSString *dlId = p[@"id"];
+            if ([dlId isKindOfClass:NSString.class] && dlId.length) {
+                for (WKDownload *dl in self.activeDownloads.keyEnumerator.allObjects) {
+                    NSMutableDictionary *rec = [self.activeDownloads objectForKey:dl];
+                    if ([rec[@"id"] isEqualToString:dlId]) {
+                        [dl cancel:^(NSData * _Nullable resumeData) {}];
+                        break;
+                    }
+                }
+            }
+            return CKDupJSON(@{@"ok": @YES, @"downloads": [self.downloads copy]});
+        }
+        if ([op isEqualToString:@"removeDownload"]) {
+            NSString *dlId = p[@"id"];
+            if ([dlId isKindOfClass:NSString.class] && dlId.length) {
+                NSUInteger idx = [self.downloads indexOfObjectPassingTest:^BOOL(NSDictionary *d, NSUInteger i, BOOL *stop) {
+                    return [d[@"id"] isEqualToString:dlId] && ![d[@"state"] isEqualToString:@"active"];
+                }];
+                if (idx != NSNotFound) [self.downloads removeObjectAtIndex:idx];
+                [self saveDownloads];
+                [self emitPartialState:@{@"downloads": [self.downloads copy]}];
+            }
+            return CKDupJSON(@{@"ok": @YES, @"downloads": [self.downloads copy]});
+        }
+        if ([op isEqualToString:@"clearDownloads"]) {
+            NSMutableArray *keep = [NSMutableArray new];
+            for (NSMutableDictionary *d in self.downloads) {
+                if ([d[@"state"] isEqualToString:@"active"]) [keep addObject:d];
+            }
+            [self.downloads setArray:keep];
+            [self saveDownloads];
+            [self emitPartialState:@{@"downloads": [self.downloads copy]}];
+            return CKDupJSON(@{@"ok": @YES, @"downloads": [self.downloads copy]});
+        }
+        if ([op isEqualToString:@"setHomepage"]) {
+            NSString *hp = [p[@"homepage"] isKindOfClass:NSString.class] ? [p[@"homepage"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : @"";
+            self.homepage = hp;
+            [self saveSettings];
+            [self emitPartialState:@{@"homepage": self.homepage}];
+            return CKDupJSON(@{@"ok": @YES, @"homepage": self.homepage});
+        }
+        if ([op isEqualToString:@"newWindow"] || [op isEqualToString:@"newPrivateWindow"]) {
+            BOOL priv = [op isEqualToString:@"newPrivateWindow"];
+            NSString *exe = NSProcessInfo.processInfo.arguments.firstObject;
+            if (exe.length) {
+                NSTask *t = [NSTask new];
+                t.executableURL = [NSURL fileURLWithPath:exe];
+                t.arguments = priv ? @[@"--private"] : @[];
+                [t launchAndReturnError:nil];
             }
             return CKDupJSON(@{@"ok": @YES});
         }
@@ -1912,6 +2282,8 @@ int bezel_app_start(void) {
     // Register native macOS menu shortcuts
     bezel_set_window_handler(CKOnBezelWindowEvent, NULL);
     bezel_menu_add("File", "new-tab", "New Tab", "Cmd+T");
+    bezel_menu_add("File", "new-window", "New Window", "Cmd+N");
+    bezel_menu_add("File", "new-private-window", "New Private Window", "Cmd+Shift+N");
     bezel_menu_add("File", "focus-url", "Open Location...", "Cmd+L");
     bezel_menu_add("File", "close-tab", "Close Tab", "Cmd+W");
     bezel_menu_add("File", "install-webapp", "Install Site as Web App...", "Cmd+Shift+A");
@@ -1923,6 +2295,7 @@ int bezel_app_start(void) {
     bezel_menu_add("View", "toggle-sidebar", "Toggle Compact Sidebar", "Cmd+\\");
     bezel_menu_add("View", "toggle-dark", "Toggle Smart Dark Mode", "Cmd+Shift+D");
     bezel_menu_add("View", "toggle-shield", "Toggle Ad & Tracker Shield", "Cmd+Shift+S");
+    bezel_menu_add("View", "downloads", "Downloads", "Cmd+Shift+J");
     bezel_menu_add("View", "toggle-qa", "Headless QA Runner", "Cmd+Shift+Q");
     bezel_menu_add("View", "devtools", "Web Inspector", "Cmd+Alt+I");
     bezel_menu_add("File", "sync-bridge", "Sync Chrome Logins", "Cmd+Shift+B");
@@ -1939,7 +2312,7 @@ int bezel_app_start(void) {
         opts[@"width"] = @1280;
         opts[@"height"] = @840;
     } else {
-        opts[@"title"] = @"Clackium";
+        opts[@"title"] = gCtrl.privateMode ? @"Clackium — Private" : @"Clackium";
         opts[@"width"] = @1440;
         opts[@"height"] = @920;
     }
@@ -1952,6 +2325,7 @@ int bezel_app_start(void) {
         }
     }
     bezel_set_window_options(CKToJSONString(opts).UTF8String);
+    [gCtrl prewarmShieldAndBoot];
     return 0;
 }
 

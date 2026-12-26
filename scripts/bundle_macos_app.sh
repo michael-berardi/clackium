@@ -266,6 +266,22 @@ install -m 755 "$desktop_bin" "$app/Contents/MacOS/clackium-desktop"
 install -m 755 "$bin" "$app/Contents/MacOS/clackium"
 if [ -d "$root/chrome-bridge" ]; then
   cp -R "$root/chrome-bridge" "$app/Contents/Resources/chrome-bridge"
+  if [ -f "$app/Contents/Resources/chrome-bridge/extension-public-key.pem" ]; then
+    ext_key=$(grep -v '^-----' "$app/Contents/Resources/chrome-bridge/extension-public-key.pem" | tr -d '\r\n')
+    clack -e "
+      let p = \"$app/Contents/Resources/chrome-bridge/manifest.json\";
+      let raw = std::fs::read_to_string(p).unwrap();
+      let mut out = Vec::new();
+      for line in raw.lines() {
+          out.push(line.to_string());
+          if line.trim_start().starts_with(\"\\\"version\\\":\") {
+              out.push(\"  \\\"key\\\": \\\"$ext_key\\\",\".to_string());
+          }
+      }
+      std::fs::write(p, out.join(\"\\n\") + \"\\n\").unwrap();
+    "
+    rm -f "$app/Contents/Resources/chrome-bridge/extension-public-key.pem"
+  fi
 fi
 
 cat > "$app/Contents/Info.plist" <<PLIST
