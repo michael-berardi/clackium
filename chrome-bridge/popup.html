@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Clackium Bridge</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { width: 300px; margin: 0; padding: 14px; font: 13px system-ui, sans-serif; }
+  h1 { font-size: 15px; margin: 0 0 10px; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 0 0 10px; }
+  dd { margin: 0; text-align: right; }
+  label { display: block; margin: 8px 0; }
+  input[type=text] { box-sizing: border-box; width: 100%; margin-top: 4px; padding: 5px; }
+  button { width: 100%; padding: 7px; }
+  code { display: block; overflow-wrap: anywhere; user-select: all; }
+  :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Clackium Bridge</h1>
+  <dl>
+    <dt>Connection</dt><dd id="state" role="status">Checking</dd>
+    <dt>Cookies synced</dt><dd id="count">0</dd>
+  </dl>
+  <label><input type="checkbox" id="live"> Live sync</label>
+  <label>Domains (comma separated, empty for all)
+    <input type="text" id="domain" placeholder="example.com" spellcheck="false">
+  </label>
+  <button id="sync" type="button">Sync Now</button>
+  <p id="note" role="status"></p>
+  <details><summary>Extension ID</summary><code id="id"></code></details>
+</main>
+<script src="popup.js"></script>
+</body>
+</html>

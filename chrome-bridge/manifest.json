@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Clackium Bridge",
+  "version": "0.1.0",
+  "description": "Syncs this browser's cookies with Clackium on this computer. No network calls, no telemetry.",
+  "minimum_chrome_version": "116",
+  "permissions": ["cookies", "storage", "nativeMessaging", "alarms"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Clackium Bridge", "default_popup": "popup.html" },
+  "content_security_policy": { "extension_pages": "default-src 'self'; style-src 'self' 'unsafe-inline'" }
+}

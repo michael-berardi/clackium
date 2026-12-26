@@ -1,0 +1,666 @@
+/* Headless WebKit engine: offscreen only. No window is ever ordered in, the
+ * process never gets a Dock icon and never takes focus. TLS uses system defaults. */
+#import <Cocoa/Cocoa.h>
+#import <WebKit/WebKit.h>
+#import <JavaScriptCore/JavaScriptCore.h>
+#define CK_WANT_PAGE_SCRIPTS
+#include "clackium_platform.h"
+#include <stdlib.h>
+#include <string.h>
+
+static const NSUInteger CKMaxLog = 2000;
+static const double CKMaxPagePoints = 16000;
+
+#pragma mark - JSON and run loop
+
+static char *CKEncode(id obj) {
+    NSData *d = [NSJSONSerialization isValidJSONObject:obj] ? [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil] : nil;
+    if (!d) return strdup("{\"ok\":false,\"error\":\"response_not_serializable\"}");
+    return strndup(d.bytes, d.length);
+}
+static char *CKError(NSString *msg) { return CKEncode(@{@"ok": @NO, @"error": msg}); }
+static id CKDecode(NSString *s) {
+    if (![s isKindOfClass:[NSString class]]) return nil;
+    return [NSJSONSerialization JSONObjectWithData:[s dataUsingEncoding:NSUTF8StringEncoding] options:NSJSONReadingFragmentsAllowed error:nil];
+}
+static NSDictionary *CKDecodeObject(const char *s) {
+    if (!s) return nil;
+    id o = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:s length:strlen(s)] options:0 error:nil];
+    return [o isKindOfClass:[NSDictionary class]] ? o : nil;
+}
+static NSString *CKStr(NSDictionary *d, NSString *k) {
+    id v = d[k];
+    if ([v isKindOfClass:[NSString class]]) return v;
+    if ([v isKindOfClass:[NSNumber class]]) return [v stringValue];
+    return @"";
+}
+static double CKNum(NSDictionary *d, NSString *k, double dflt) {
+    id v = d[k];
+    return [v isKindOfClass:[NSNumber class]] ? [v doubleValue] : dflt;
+}
+static BOOL CKFlag(NSDictionary *d, NSString *k, BOOL dflt) { return CKNum(d, k, dflt) != 0; }
+
+static void CKSpin(NSTimeInterval s) {
+    @autoreleasepool {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:s]];
+    }
+}
+static BOOL CKPump(NSDate *deadline, BOOL (^ready)(void)) {
+    while (!ready()) {
+        if (deadline.timeIntervalSinceNow <= 0) return NO;
+        CKSpin(0.005);
+    }
+    return YES;
+}
+static void CKSleep(double ms) {
+    NSDate *end = [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
+    while (end.timeIntervalSinceNow > 0) CKSpin(MIN(0.02, MAX(0.0, end.timeIntervalSinceNow)));
+}
+
+#pragma mark - Session
+
+@interface CKSession : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler>
+@property (nonatomic, strong) WKWebView *web;
+@property (nonatomic, strong) NSWindow *window;
+@property (nonatomic, strong) NSMutableArray *console;
+@property (nonatomic, strong) NSMutableArray *network;
+@property (nonatomic, strong) WKNavigation *pending;
+@property (nonatomic, copy) NSString *navError;
+@property (nonatomic, assign) BOOL navDone;
+@property (nonatomic, assign) NSInteger status;
+@property (nonatomic, assign) double width, height, dpr, timeoutMs;
+@end
+
+@implementation CKSession
+- (void)finish:(WKNavigation *)n error:(NSError *)e {
+    if (self.pending && n != self.pending) return;
+    if (e && e.code == NSURLErrorCancelled) return;
+    self.navError = e.localizedDescription;
+    self.navDone = YES;
+}
+- (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n { [self finish:n error:nil]; }
+- (void)webView:(WKWebView *)w didFailNavigation:(WKNavigation *)n withError:(NSError *)e { [self finish:n error:e]; }
+- (void)webView:(WKWebView *)w didFailProvisionalNavigation:(WKNavigation *)n withError:(NSError *)e { [self finish:n error:e]; }
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)w {
+    self.navError = @"web content process terminated";
+    self.navDone = YES;
+}
+- (void)webView:(WKWebView *)w decidePolicyForNavigationResponse:(WKNavigationResponse *)r decisionHandler:(void (^)(WKNavigationResponsePolicy))decide {
+    if (r.forMainFrame && [r.response isKindOfClass:[NSHTTPURLResponse class]]) self.status = ((NSHTTPURLResponse *)r.response).statusCode;
+    if (r.forMainFrame && !r.canShowMIMEType) {
+        self.navError = [NSString stringWithFormat:@"unsupported content type %@", r.response.MIMEType];
+        self.navDone = YES;
+        decide(WKNavigationResponsePolicyCancel);
+        return;
+    }
+    decide(WKNavigationResponsePolicyAllow);
+}
+/* New-window links load in place: there is only one view per session. */
+- (WKWebView *)webView:(WKWebView *)w createWebViewWithConfiguration:(WKWebViewConfiguration *)c forNavigationAction:(WKNavigationAction *)a windowFeatures:(WKWindowFeatures *)f {
+    [w loadRequest:a.request];
+    return nil;
+}
+- (void)userContentController:(WKUserContentController *)u didReceiveScriptMessage:(WKScriptMessage *)m {
+    NSDictionary *d = CKDecode(m.body);
+    if (![d isKindOfClass:[NSDictionary class]]) return;
+    NSMutableDictionary *entry = [d mutableCopy];
+    NSString *kind = CKStr(d, @"k");
+    [entry removeObjectForKey:@"k"];
+    NSMutableArray *log = [kind isEqualToString:@"console"] ? self.console : self.network;
+    if (log.count < CKMaxLog) [log addObject:entry];
+}
+@end
+
+static NSMutableDictionary<NSNumber *, CKSession *> *CKSessions;
+static int64_t CKNextId = 1;
+
+/* Private device-scale switch, used only when the running WebKit still has it. */
+static void CKPrivateDouble(id obj, NSString *name, double v) {
+    SEL s = NSSelectorFromString(name);
+    if (![obj respondsToSelector:s]) return;
+    CGFloat arg = v;
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:[obj methodSignatureForSelector:s]];
+    inv.selector = s;
+    [inv setArgument:&arg atIndex:2];
+    [inv invokeWithTarget:obj];
+}
+
+static void CKResize(CKSession *s, double w, double h) {
+    [s.window setContentSize:NSMakeSize(w, h)];
+    s.web.frame = NSMakeRect(0, 0, w, h);
+}
+
+static void CKApplyViewport(CKSession *s, NSDictionary *req) {
+    double w = MIN(MAX(CKNum(req, @"width", s.width), 1), 8192);
+    double h = MIN(MAX(CKNum(req, @"height", s.height), 1), 8192);
+    double dpr = MIN(MAX(CKNum(req, @"dpr", s.dpr), 0.5), 4);
+    if (w != s.width || h != s.height) CKResize(s, w, h);
+    if (dpr != s.dpr) CKPrivateDouble(s.web, @"_setOverrideDeviceScaleFactor:", dpr);
+    s.width = w; s.height = h; s.dpr = dpr;
+    s.timeoutMs = MAX(CKNum(req, @"timeout_ms", s.timeoutMs), 1);
+    NSString *ua = CKStr(req, @"user_agent");
+    if (ua.length) s.web.customUserAgent = ua;
+}
+
+static CKSession *CKCreate(void) {
+    [NSApplication sharedApplication];
+    if (!NSApp.running) [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+
+    CKSession *s = [CKSession new];
+    s.console = [NSMutableArray new];
+    s.network = [NSMutableArray new];
+    s.width = 1280; s.height = 720; s.dpr = 1; s.timeoutMs = 15000;
+
+    WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
+    cfg.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+    cfg.applicationNameForUserAgent = @"Version/18.0 Safari/605.1.15";
+    if (@available(macOS 14.0, *)) cfg.preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicyNone;
+    [cfg.userContentController addScriptMessageHandler:s name:@"ck"];
+    [cfg.userContentController addUserScript:[[WKUserScript alloc] initWithSource:@(CK_JS_HOOKS)
+        injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
+
+    NSRect frame = NSMakeRect(0, 0, s.width, s.height);
+    s.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(-20000, -20000, s.width, s.height)
+                styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    s.window.releasedWhenClosed = NO;
+    s.web = [[WKWebView alloc] initWithFrame:frame configuration:cfg];
+    s.web.navigationDelegate = s;
+    s.web.UIDelegate = s;
+    CKPrivateDouble(s.web, @"_setOverrideDeviceScaleFactor:", s.dpr);
+    [s.window.contentView addSubview:s.web];
+    return s;
+}
+
+static void CKDestroy(CKSession *s) {
+    [s.web stopLoading];
+    [s.web.configuration.userContentController removeScriptMessageHandlerForName:@"ck"];
+    s.web.navigationDelegate = nil;
+    s.web.UIDelegate = nil;
+    [s.web removeFromSuperview];
+    [s.window close];
+    s.web = nil;
+    s.window = nil;
+    CKSpin(0.001);
+}
+
+#pragma mark - JavaScript
+
+/* Run an async function body; the body must resolve to a JSON string or null. */
+static id CKCall(CKSession *s, NSString *body, NSDictionary *args, WKContentWorld *world, NSDate *deadline, NSString **err) {
+    __block BOOL done = NO;
+    __block id value = nil;
+    __block NSString *failure = nil;
+    [s.web callAsyncJavaScript:body arguments:args inFrame:nil inContentWorld:world completionHandler:^(id r, NSError *e) {
+        value = r;
+        if (e) failure = e.userInfo[@"WKJavaScriptExceptionMessage"] ?: e.localizedDescription;
+        done = YES;
+    }];
+    if (!CKPump(deadline, ^BOOL { return done; })) failure = @"timeout";
+    if (err) *err = failure;
+    return failure ? nil : CKDecode(value);
+}
+static id CKHelper(CKSession *s, NSString *expr, NSDictionary *args, NSDate *deadline, NSString **err) {
+    NSString *body = [NSString stringWithFormat:@"%s\nreturn JSON.stringify(window.__ckh.%@);", CK_JS_HELPERS, expr];
+    return CKCall(s, body, args, WKContentWorld.defaultClientWorld, deadline, err);
+}
+static BOOL CKWaitSelector(CKSession *s, NSString *target, NSDate *deadline) {
+    for (;;) {
+        id r = CKHelper(s, @"exists(t)", @{@"t": target}, deadline, NULL);
+        if ([r isKindOfClass:[NSNumber class]] && [r boolValue]) return YES;
+        if (deadline.timeIntervalSinceNow <= 0) return NO;
+        CKSleep(25);
+    }
+}
+static int js_syntax_ok(const char *script) {
+    static JSGlobalContextRef ctx;
+    if (!ctx) ctx = JSGlobalContextCreate(NULL);
+    JSStringRef s = JSStringCreateWithUTF8CString(script);
+    bool ok = JSCheckScriptSyntax(ctx, s, NULL, 1, NULL);
+    JSStringRelease(s);
+    return ok;
+}
+
+/* Page source is compiled as a function body, never passed to eval, so a content
+ * security policy without 'unsafe-eval' cannot block it. Syntax is checked first
+ * (nothing runs), so the source executes exactly once. */
+static int body_parses(const char *head, size_t n, const char *mid, const char *tail, const char *end) {
+    size_t cap = n + strlen(mid) + strlen(tail) + strlen(end) + 32;
+    char *t = malloc(cap);
+    if (!t) return 0;
+    snprintf(t, cap, "(async () => {\n%.*s%s%s%s\n})", (int)n, head, mid, tail, end);
+    int ok = js_syntax_ok(t);
+    free(t);
+    return ok;
+}
+
+/* A malloc'd body returning the value of an expression, or of the last statement
+ * when one can be split off; otherwise the source itself (explicit `return`). */
+static char *eval_body(const char *src) {
+    static const char open[] = "return await (\n", close[] = "\n);";
+    size_t n = strlen(src);
+    while (n && strchr(" \t\r\n;", src[n - 1])) n--;
+    char *s = strndup(src, n), *out = NULL;
+    if (!s) return NULL;
+    size_t cap = strlen(src) + sizeof open + sizeof close + 2;
+    if (body_parses("", 0, open, s, close)) {
+        if ((out = malloc(cap))) snprintf(out, cap, "%s%s%s", open, s, close);
+    }
+    for (size_t i = n, tries = 0; !out && i-- > 1 && tries < 256;) {
+        if (s[i] != ';' && s[i] != '\n') continue;
+        const char *tail = s + i + 1;
+        while (*tail && strchr(" \t\r\n", *tail)) tail++;
+        /* A newline before these continues the statement instead of ending it. */
+        if (!*tail || (s[i] == '\n' && strchr("([`+-/.*,?:&|=<>", *tail))) continue;
+        tries++;
+        if (body_parses(s, i + 1, "@", "", "")) continue; /* split inside a comment */
+        if (!body_parses(s, i + 1, "\nreturn await (\n", tail, close)) continue;
+        if ((out = malloc(cap))) snprintf(out, cap, "%.*s\n%s%s%s", (int)(i + 1), s, open, tail, close);
+    }
+    free(s);
+    return out ? out : strdup(src);
+}
+
+static id CKEval(CKSession *s, NSString *src, NSDate *deadline, NSString **err) {
+    char *body = eval_body(src.UTF8String ?: "");
+    if (!body) { if (err) *err = @"out of memory"; return nil; }
+    NSString *js = [NSString stringWithFormat:
+        @"const v = await (async () => {\n%@\n})(); const j = JSON.stringify(v); return j === undefined ? null : j;", @(body)];
+    free(body);
+    return CKCall(s, js, @{}, WKContentWorld.pageWorld, deadline, err);
+}
+
+#pragma mark - Cookies
+
+static NSArray<NSHTTPCookie *> *CKAllCookies(CKSession *s, NSDate *deadline) {
+    __block NSArray *out = nil;
+    [s.web.configuration.websiteDataStore.httpCookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *c) { out = c; }];
+    CKPump(deadline, ^BOOL { return out != nil; });
+    return out ?: @[];
+}
+static void CKSetCookies(CKSession *s, NSArray *cookies, NSDate *deadline) {
+    if (![cookies isKindOfClass:[NSArray class]]) return;
+    __block NSUInteger waiting = 0;
+    for (NSDictionary *c in cookies) {
+        if (![c isKindOfClass:[NSDictionary class]] || !CKStr(c, @"name").length || !CKStr(c, @"domain").length) continue;
+        NSMutableDictionary *p = [NSMutableDictionary new];
+        p[NSHTTPCookieName] = CKStr(c, @"name");
+        p[NSHTTPCookieValue] = CKStr(c, @"value");
+        p[NSHTTPCookieDomain] = CKStr(c, @"domain");
+        p[NSHTTPCookiePath] = CKStr(c, @"path").length ? CKStr(c, @"path") : @"/";
+        double exp = CKNum(c, @"expires", 0);
+        if (exp > 0) p[NSHTTPCookieExpires] = [NSDate dateWithTimeIntervalSince1970:exp];
+        if (CKFlag(c, @"secure", NO)) p[NSHTTPCookieSecure] = @"TRUE";
+        if (CKFlag(c, @"http_only", NO)) p[@"HttpOnly"] = @"TRUE";
+        NSString *ss = CKStr(c, @"same_site").lowercaseString;
+        if ([ss isEqualToString:@"lax"]) p[NSHTTPCookieSameSitePolicy] = NSHTTPCookieSameSiteLax;
+        if ([ss isEqualToString:@"strict"]) p[NSHTTPCookieSameSitePolicy] = NSHTTPCookieSameSiteStrict;
+        NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:p];
+        if (!cookie) continue;
+        waiting++;
+        [s.web.configuration.websiteDataStore.httpCookieStore setCookie:cookie completionHandler:^{ waiting--; }];
+    }
+    CKPump(deadline, ^BOOL { return waiting == 0; });
+}
+static NSArray *CKCookieJSON(NSArray<NSHTTPCookie *> *cookies) {
+    NSMutableArray *out = [NSMutableArray new];
+    for (NSHTTPCookie *c in cookies) {
+        NSString *ss = @"";
+        if ([c.sameSitePolicy.lowercaseString isEqualToString:@"lax"]) ss = @"Lax";
+        if ([c.sameSitePolicy.lowercaseString isEqualToString:@"strict"]) ss = @"Strict";
+        [out addObject:@{@"name": c.name, @"value": c.value, @"domain": c.domain, @"path": c.path,
+            @"expires": @((long long)(c.expiresDate ? c.expiresDate.timeIntervalSince1970 : 0)),
+            @"secure": c.secure ? @YES : @NO, @"http_only": c.HTTPOnly ? @YES : @NO, @"same_site": ss}];
+    }
+    return out;
+}
+
+#pragma mark - Navigation
+
+static BOOL CKWaitIdle(CKSession *s, NSDate *deadline) {
+    NSDate *quietSince = [NSDate date];
+    double last = -1;
+    while (deadline.timeIntervalSinceNow > 0) {
+        NSDictionary *st = CKHelper(s, @"state()", @{}, deadline, NULL);
+        id inflight = CKCall(s, @"return JSON.stringify(window.__ckNet ? window.__ckNet.inflight : 0);", @{}, WKContentWorld.pageWorld, deadline, NULL);
+        double count = [st isKindOfClass:[NSDictionary class]] ? CKNum(st, @"resources", 0) : 0;
+        if (count != last || [inflight doubleValue] > 0 || s.web.loading) quietSince = [NSDate date];
+        last = count;
+        if (-quietSince.timeIntervalSinceNow >= 0.5) return YES;
+        CKSleep(50);
+    }
+    return NO;
+}
+
+static NSString *CKNavigate(CKSession *s, NSDictionary *req, NSDate *deadline) {
+    NSString *url = CKStr(req, @"url");
+    BOOL hasHtml = [req[@"html"] isKindOfClass:[NSString class]];
+    if (!url.length && !hasHtml) return nil;
+    NSURL *u = url.length ? [NSURL URLWithString:url] : [NSURL URLWithString:@"about:blank"];
+    if (!u || (url.length && !u.scheme)) return [@"invalid url: " stringByAppendingString:url];
+
+    [s.console removeAllObjects];
+    [s.network removeAllObjects];
+    s.navDone = NO;
+    s.navError = nil;
+    s.status = 0;
+    if (hasHtml) {
+        s.status = 200;
+        s.pending = [s.web loadHTMLString:req[@"html"] baseURL:u];
+    } else if (u.fileURL) {
+        s.pending = [s.web loadFileURL:u allowingReadAccessToURL:u.URLByDeletingLastPathComponent];
+    } else {
+        NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:u];
+        NSDictionary *headers = req[@"headers"];
+        if ([headers isKindOfClass:[NSDictionary class]])
+            for (NSString *k in headers) [r setValue:CKStr(headers, k) forHTTPHeaderField:k];
+        s.pending = [s.web loadRequest:r];
+    }
+    /* A fragment-only change yields no navigation object and no callbacks. */
+    if (!s.pending) return nil;
+    BOOL ok = CKPump(deadline, ^BOOL { return s.navDone; });
+    s.pending = nil;
+    if (!ok) { [s.web stopLoading]; return @"timeout: navigation"; }
+    return s.navError ? [@"navigation: " stringByAppendingString:s.navError] : nil;
+}
+
+/* After an action: give handlers a turn, then wait out any load they started. */
+static void CKSettle(CKSession *s, NSDate *deadline) {
+    CKSleep(30);
+    CKPump(deadline, ^BOOL { return !s.web.loading; });
+}
+
+static NSString *CKActions(CKSession *s, NSArray *actions, NSDate *deadline, NSMutableArray *results) {
+    for (id item in actions) {
+        if (![item isKindOfClass:[NSDictionary class]]) return @"action is not an object";
+        NSDictionary *a = item;
+        NSString *op = CKStr(a, @"op"), *target = CKStr(a, @"target"), *value = CKStr(a, @"value");
+        NSString *error = nil;
+        NSDate *limit = [deadline earlierDate:[NSDate dateWithTimeIntervalSinceNow:5]];
+        if ([op isEqualToString:@"wait"]) {
+            if (target.length) { if (!CKWaitSelector(s, target, deadline)) error = @"timeout"; }
+            else CKSleep(MIN(value.doubleValue, MAX(0, deadline.timeIntervalSinceNow * 1000)));
+        } else {
+            for (;;) {
+                NSString *jsErr = nil;
+                NSDictionary *r = CKHelper(s, @"act(o, t, v)", @{@"o": op, @"t": target, @"v": value}, deadline, &jsErr);
+                if (jsErr) error = jsErr;
+                else if ([r isKindOfClass:[NSDictionary class]] && CKFlag(r, @"ok", NO)) error = nil;
+                else error = [r isKindOfClass:[NSDictionary class]] ? CKStr(r, @"error") : @"no result";
+                if (![error isEqualToString:@"not_found"] || limit.timeIntervalSinceNow <= 0) break;
+                CKSleep(25);
+            }
+            if (!error) CKSettle(s, deadline);
+        }
+        [results addObject:@{@"op": op, @"target": target, @"ok": error ? @NO : @YES, @"error": error ?: @""}];
+        if (error) return [NSString stringWithFormat:@"action %@ %@: %@", op, target, error];
+    }
+    return nil;
+}
+
+#pragma mark - Capture
+
+/* Snapshot `rect` (view points) at exactly rect * dpr pixels. */
+static NSData *CKImage(CKSession *s, NSRect rect, BOOL jpeg, double quality, NSDate *deadline, NSString **err) {
+    double scale = s.window.backingScaleFactor > 0 ? s.window.backingScaleFactor : 1;
+    WKSnapshotConfiguration *cfg = [WKSnapshotConfiguration new];
+    cfg.rect = rect;
+    cfg.snapshotWidth = @(rect.size.width * s.dpr / scale);
+    cfg.afterScreenUpdates = YES;
+    __block BOOL done = NO;
+    __block NSImage *image = nil;
+    __block NSString *failure = nil;
+    [s.web takeSnapshotWithConfiguration:cfg completionHandler:^(NSImage *i, NSError *e) {
+        image = i;
+        failure = e.localizedDescription;
+        done = YES;
+    }];
+    if (!CKPump(deadline, ^BOOL { return done; })) failure = @"timeout";
+    CGImageRef cg = image ? [image CGImageForProposedRect:NULL context:nil hints:nil] : NULL;
+    if (!cg) { *err = failure ?: @"no image"; return nil; }
+
+    NSInteger w = MAX(1, llround(rect.size.width * s.dpr)), h = MAX(1, llround(rect.size.height * s.dpr));
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:w pixelsHigh:h
+        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    NSGraphicsContext *gc = rep ? [NSGraphicsContext graphicsContextWithBitmapImageRep:rep] : nil;
+    if (!gc) { *err = @"bitmap allocation failed"; return nil; }
+    CGContextSetInterpolationQuality(gc.CGContext, kCGInterpolationHigh);
+    CGContextDrawImage(gc.CGContext, CGRectMake(0, 0, w, h), cg);
+    [gc flushGraphics];
+    return [rep representationUsingType:jpeg ? NSBitmapImageFileTypeJPEG : NSBitmapImageFileTypePNG
+                             properties:jpeg ? @{NSImageCompressionFactor: @(quality)} : @{}];
+}
+
+static NSString *CKDeliver(NSData *data, NSString *path, BOOL base64, NSString *kind, NSMutableDictionary *resp) {
+    if (path.length) {
+        NSError *e = nil;
+        if (![data writeToFile:path options:NSDataWritingAtomic error:&e])
+            return [NSString stringWithFormat:@"%@ write: %@", kind, e.localizedDescription];
+        resp[[kind stringByAppendingString:@"_path"]] = path;
+    }
+    if (base64 || !path.length) resp[[kind stringByAppendingString:@"_base64"]] = [data base64EncodedStringWithOptions:0];
+    return nil;
+}
+
+static NSString *CKScreenshot(CKSession *s, NSDictionary *req, NSDate *deadline, NSMutableDictionary *resp) {
+    NSString *path = CKStr(req, @"screenshot"), *element = CKStr(req, @"screenshot_selector");
+    BOOL full = CKFlag(req, @"full_page", NO), b64 = CKFlag(req, @"screenshot_base64", NO);
+    if (!path.length && !b64 && !element.length && !full) return nil;
+    BOOL jpeg = [CKStr(req, @"screenshot_format").lowercaseString isEqualToString:@"jpeg"];
+    double quality = MIN(MAX(CKNum(req, @"screenshot_quality", 85), 1), 100) / 100.0;
+
+    NSRect rect = NSMakeRect(0, 0, s.width, s.height);
+    BOOL grown = NO;
+    NSDictionary *scroll = nil;
+    NSString *error = nil;
+    if (full || element.length) {
+        scroll = CKEval(s, @"({x: scrollX, y: scrollY})", deadline, NULL);
+        CKEval(s, @"scrollTo(0, 0)", deadline, NULL);
+        NSDictionary *size = CKHelper(s, @"size()", @{}, deadline, NULL);
+        double h = [size isKindOfClass:[NSDictionary class]] ? CKNum(size, @"h", s.height) : s.height;
+        h = MIN(MAX(h, s.height), CKMaxPagePoints);
+        if (h > s.height) { CKResize(s, s.width, h); grown = YES; CKSleep(120); }
+        rect.size.height = h;
+        if (element.length) {
+            NSDictionary *r = CKHelper(s, @"rect(t)", @{@"t": element}, deadline, NULL);
+            if (![r isKindOfClass:[NSDictionary class]]) error = [@"screenshot: element not found: " stringByAppendingString:element];
+            else {
+                NSRect er = NSMakeRect(CKNum(r, @"x", 0), CKNum(r, @"y", 0), CKNum(r, @"width", 0), CKNum(r, @"height", 0));
+                rect = NSIntersectionRect(rect, er);
+                if (NSIsEmptyRect(rect)) error = @"screenshot: element has no visible area";
+            }
+        }
+    }
+    if (!error) {
+        NSString *imgErr = nil;
+        NSData *d = CKImage(s, rect, jpeg, quality, deadline, &imgErr);
+        error = d ? CKDeliver(d, path, b64, @"screenshot", resp) : [@"screenshot: " stringByAppendingString:imgErr ?: @"encode failed"];
+    }
+    if (grown) CKResize(s, s.width, s.height);
+    if ([scroll isKindOfClass:[NSDictionary class]])
+        CKEval(s, [NSString stringWithFormat:@"scrollTo(%f, %f)", CKNum(scroll, @"x", 0), CKNum(scroll, @"y", 0)], deadline, NULL);
+    return error;
+}
+
+static NSString *CKPDF(CKSession *s, NSDictionary *req, NSDate *deadline, NSMutableDictionary *resp) {
+    NSString *path = CKStr(req, @"pdf");
+    BOOL b64 = CKFlag(req, @"pdf_base64", NO);
+    if (!path.length && !b64) return nil;
+    __block BOOL done = NO;
+    __block NSData *data = nil;
+    __block NSString *failure = nil;
+    [s.web createPDFWithConfiguration:[WKPDFConfiguration new] completionHandler:^(NSData *d, NSError *e) {
+        data = d;
+        failure = e.localizedDescription;
+        done = YES;
+    }];
+    if (!CKPump(deadline, ^BOOL { return done; })) failure = @"timeout";
+    if (!data) return [@"pdf: " stringByAppendingString:failure ?: @"no data"];
+    return CKDeliver(data, path, b64, @"pdf", resp);
+}
+
+#pragma mark - Request
+
+static NSDictionary *CKRun(CKSession *s, NSDictionary *req) {
+    NSDate *start = [NSDate date];
+    CKApplyViewport(s, req);
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:s.timeoutMs / 1000.0];
+    NSMutableDictionary *resp = [NSMutableDictionary new];
+    NSMutableArray *results = [NSMutableArray new];
+
+    CKSetCookies(s, req[@"cookies"], deadline);
+    NSString *error = CKNavigate(s, req, deadline);
+    if (!error) {
+        if ([CKStr(req, @"wait_until") isEqualToString:@"networkidle"] && !CKWaitIdle(s, deadline)) error = @"timeout: networkidle";
+        NSString *want = CKStr(req, @"wait_selector");
+        if (!error && want.length && !CKWaitSelector(s, want, deadline)) error = [@"timeout: wait_selector " stringByAppendingString:want];
+        double pause = CKNum(req, @"wait_ms", 0);
+        if (!error && pause > 0) CKSleep(MIN(pause, 600000));
+        /* The explicit pause does not eat into the time left for the rest. */
+        deadline = [deadline dateByAddingTimeInterval:MAX(pause, 0) / 1000.0];
+    }
+    NSArray *actions = req[@"actions"];
+    if (!error && [actions isKindOfClass:[NSArray class]]) error = CKActions(s, actions, deadline, results);
+
+    /* Outputs are still collected after a failure, to show what the page looked like. */
+    NSDate *out = [deadline laterDate:[NSDate dateWithTimeIntervalSinceNow:5]];
+    NSString *script = CKStr(req, @"eval");
+    if (!error && script.length) {
+        NSString *jsErr = nil;
+        id v = CKEval(s, script, deadline, &jsErr);
+        if (jsErr) error = [@"eval: " stringByAppendingString:jsErr];
+        resp[@"eval_result"] = v ?: [NSNull null];
+    }
+    if (CKFlag(req, @"want_html", YES)) resp[@"html"] = CKHelper(s, @"html()", @{}, out, NULL) ?: @"";
+    if (CKFlag(req, @"want_snapshot", NO)) resp[@"snapshot"] = CKHelper(s, @"snapshot()", @{}, out, NULL) ?: [NSNull null];
+    NSDictionary *audit = CKFlag(req, @"want_audit", NO) ? CKHelper(s, @"audit()", @{}, out, NULL) : nil;
+    NSString *capture = CKScreenshot(s, req, out, resp);
+    if (!error) error = capture;
+    capture = CKPDF(s, req, out, resp);
+    if (!error) error = capture;
+    if ([audit isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *a = [audit mutableCopy];
+        NSMutableArray *violations = [a[@"violations"] mutableCopy] ?: [NSMutableArray new];
+        for (NSDictionary *c in s.console)
+            if ([CKStr(c, @"level") isEqualToString:@"error"])
+                [violations addObject:@{@"rule": @"console-error", @"severity": @"serious", @"message": CKStr(c, @"text"), @"selector": @""}];
+        a[@"violations"] = violations;
+        a[@"passed"] = violations.count ? @NO : @YES;
+        resp[@"audit"] = a;
+    }
+    if (CKFlag(req, @"want_console", NO)) resp[@"console"] = [s.console copy];
+    if (CKFlag(req, @"want_network", NO)) {
+        NSMutableArray *net = [NSMutableArray new];
+        if (s.web.URL) [net addObject:@{@"url": s.web.URL.absoluteString, @"type": @"document", @"method": @"GET", @"status": @(s.status), @"duration_ms": @0, @"size": @0}];
+        NSArray *res = CKHelper(s, @"resources()", @{}, out, NULL);
+        if ([res isKindOfClass:[NSArray class]]) [net addObjectsFromArray:res];
+        [net addObjectsFromArray:s.network];
+        resp[@"network"] = net;
+    }
+    if (CKFlag(req, @"want_cookies", YES)) resp[@"cookies"] = CKCookieJSON(CKAllCookies(s, out));
+
+    NSDictionary *state = CKHelper(s, @"state()", @{}, out, NULL);
+    resp[@"title"] = [state isKindOfClass:[NSDictionary class]] ? CKStr(state, @"title") : (s.web.title ?: @"");
+    resp[@"url"] = s.web.URL.absoluteString ?: @"";
+    resp[@"status"] = @(s.status);
+    resp[@"action_results"] = results;
+    resp[@"elapsed_ms"] = @((long long)(-start.timeIntervalSinceNow * 1000));
+    resp[@"ok"] = error ? @NO : @YES;
+    resp[@"error"] = error ?: @"";
+    return resp;
+}
+
+#pragma mark - C API
+
+int ck_render_is_available(void) { return 1; }
+
+char *ck_render_exec_json(const char *req_json) {
+    if (![NSThread isMainThread]) return CKError(@"render_requires_main_thread");
+    @autoreleasepool {
+        NSDictionary *req = CKDecodeObject(req_json);
+        if (!req) return CKError(@"invalid_request_json");
+        CKSession *s = CKCreate();
+        char *out = CKEncode(CKRun(s, req));
+        CKDestroy(s);
+        return out;
+    }
+}
+
+int64_t ck_session_open(const char *opts_json) {
+    if (![NSThread isMainThread]) return -1;
+    @autoreleasepool {
+        NSDictionary *opts = CKDecodeObject(opts_json && *opts_json ? opts_json : "{}");
+        if (!opts) return -1;
+        CKSession *s = CKCreate();
+        NSMutableDictionary *first = [opts mutableCopy];
+        if (!CKStr(first, @"url").length && ![first[@"html"] isKindOfClass:[NSString class]]) first[@"html"] = @"";
+        first[@"want_html"] = @NO;
+        first[@"want_cookies"] = @NO;
+        /* A failed first load leaves a usable session; the next command reports the page. */
+        CKRun(s, first);
+        if (!CKSessions) CKSessions = [NSMutableDictionary new];
+        int64_t sid = CKNextId++;
+        CKSessions[@(sid)] = s;
+        return sid;
+    }
+}
+
+char *ck_session_cmd(int64_t sid, const char *cmd_json) {
+    if (![NSThread isMainThread]) return CKError(@"render_requires_main_thread");
+    @autoreleasepool {
+        CKSession *s = CKSessions[@(sid)];
+        if (!s) return CKError(@"unknown_session");
+        NSDictionary *req = CKDecodeObject(cmd_json);
+        if (!req) return CKError(@"invalid_request_json");
+        if (req[@"op"] && !req[@"actions"]) {
+            NSMutableDictionary *wrapped = [req mutableCopy];
+            wrapped[@"actions"] = @[req];
+            req = wrapped;
+        }
+        return CKEncode(CKRun(s, req));
+    }
+}
+
+void ck_session_close(int64_t sid) {
+    if (![NSThread isMainThread]) return;
+    @autoreleasepool {
+        CKSession *s = CKSessions[@(sid)];
+        if (!s) return;
+        CKDestroy(s);
+        [CKSessions removeObjectForKey:@(sid)];
+    }
+}
+
+#pragma mark - Bare JavaScript
+
+static NSString *CKJSString(JSStringRef s) {
+    return s ? CFBridgingRelease(JSStringCopyCFString(kCFAllocatorDefault, s)) : @"";
+}
+
+char *ck_jsc_eval_json(const char *script) {
+    if (!script) return CKError(@"no_script");
+    @autoreleasepool {
+        JSGlobalContextRef ctx = JSGlobalContextCreate(NULL);
+        JSStringRef source = JSStringCreateWithUTF8CString(script);
+        JSValueRef thrown = NULL;
+        JSValueRef value = JSEvaluateScript(ctx, source, NULL, NULL, 1, &thrown);
+        JSStringRelease(source);
+        id result = [NSNull null];
+        if (!thrown && value) {
+            JSStringRef json = JSValueCreateJSONString(ctx, value, 0, &thrown);
+            if (json) {
+                result = CKDecode(CKJSString(json)) ?: [NSNull null];
+                JSStringRelease(json);
+            }
+        }
+        char *out;
+        if (thrown) {
+            JSStringRef msg = JSValueToStringCopy(ctx, thrown, NULL);
+            out = CKError(msg ? CKJSString(msg) : @"javascript exception");
+            if (msg) JSStringRelease(msg);
+        } else {
+            out = CKEncode(@{@"ok": @YES, @"error": @"", @"result": result});
+        }
+        JSGlobalContextRelease(ctx);
+        return out;
+    }
+}

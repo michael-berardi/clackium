@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Builds both release distributions from the same codebase:
+#   1. clackium-headless-<version>-<os>-<arch>.tar.gz  (lean headless CLI/CDP/WebDriver/MCP/QA binary)
+#   2. Clackium-<version>-macos-<arch>.zip             (full Clackium.app desktop browser + embedded headless CLI)
+#   3. SHA256SUMS
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' clack.toml | head -n 1)"
+OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+ARCH="$(uname -m)"
+[ "$ARCH" = "x86_64" ] && ARCH="x64"
+[ "$OS" = "darwin" ] && OS="macos"
+
+DIST="$ROOT/dist/release-$VERSION"
+rm -rf "$DIST"
+mkdir -p "$DIST"
+
+echo "==> Building full Clackium (desktop + headless) v$VERSION"
+clack build --release .
+cp .clack-out/clackium "$DIST/clackium"
+
+echo "==> Building lean Clackium Headless v$VERSION"
+cp clack.toml "$DIST/.clack.toml.bak"
+trap 'mv "$DIST/.clack.toml.bak" "$ROOT/clack.toml" 2>/dev/null || true' EXIT
+cp clack.headless.toml clack.toml
+clack build --release .
+cp .clack-out/clackium-headless "$DIST/clackium-headless"
+mv "$DIST/.clack.toml.bak" clack.toml
+trap - EXIT
+
+# Restore full release build in .clack-out/clackium
+clack build --release .
+
+echo "==> Packaging clackium-headless archive (sanitized ownership)"
+STAGE_HL="$DIST/stage-headless"
+mkdir -p "$STAGE_HL"
+cp "$DIST/clackium-headless" "$STAGE_HL/clackium-headless"
+cp "$DIST/clackium-headless" "$STAGE_HL/clackium"
+cp LICENSE PRIVACY.md README.md "$STAGE_HL/"
+HL_ARCHIVE="$DIST/clackium-headless-${VERSION}-${OS}-${ARCH}.tar.gz"
+COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname wheel -czf "$HL_ARCHIVE" -C "$STAGE_HL" .
+rm -rf "$STAGE_HL"
+
+# Verify no local username leaked into tar headers
+if tar -tzvf "$HL_ARCHIVE" | grep -qvE 'root[/ ]+wheel|root[/ ]+root'; then
+    echo "error: non-sanitized ownership detected in $HL_ARCHIVE" >&2
+    tar -tzvf "$HL_ARCHIVE" >&2
+    exit 1
+fi
+
+if [ "$OS" = "macos" ] && [ -x "$ROOT/scripts/bundle_macos_app.sh" ]; then
+    echo "==> Building Clackium.app desktop bundle"
+    "$ROOT/scripts/bundle_macos_app.sh" "$DIST"
+    STAGE_APP="$DIST/stage-app"
+    mkdir -p "$STAGE_APP"
+    cp -R "$DIST/Clackium.app" "$STAGE_APP/Clackium.app"
+    cp LICENSE PRIVACY.md README.md "$STAGE_APP/"
+    (cd "$STAGE_APP" && COPYFILE_DISABLE=1 ditto -c -k --sequesterRsrc . "$DIST/Clackium-${VERSION}-macos-${ARCH}.zip")
+    rm -rf "$STAGE_APP"
+fi
+
+echo "==> Generating SHA256SUMS"
+(cd "$DIST" && shasum -a 256 clackium-headless-*.tar.gz Clackium-*.zip 2>/dev/null > SHA256SUMS || shasum -a 256 clackium-headless-*.tar.gz > SHA256SUMS)
+cat "$DIST/SHA256SUMS"
+echo "==> Release artifacts ready in $DIST"

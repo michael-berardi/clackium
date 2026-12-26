@@ -1,0 +1,17 @@
+[package]
+name = "clackium-headless"
+version = "0.1.0"
+description = "Fast native headless web browser in Clack for QA testing, scraping, CDP/WebDriver/MCP automation, and Chrome cookie bridging."
+license = "Apache-2.0"
+repository = "https://github.com/michael-berardi/clackium"
+
+[dependencies]
+
+[build]
+c_flags = ["-Iplatform", "-O2", "-DCLACKIUM_HEADLESS_ONLY=1"]
+c_sources = ["platform/clackium_bridge.c", "platform/clackium_http.c", "platform/clackium_chrome_db.c"]
+macos_frameworks = ["Cocoa", "WebKit", "JavaScriptCore", "Security", "CoreFoundation"]
+macos_c_sources = ["platform/macos/clackium_webkit.m"]
+linux_c_sources = ["platform/linux/clackium_webkit_linux.c"]
+linux_pkg_config = ["gtk+-3.0", "webkit2gtk-4.1", "libcurl", "sqlite3"]
+link_libs = ["sqlite3", "curl"]
