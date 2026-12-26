@@ -43,6 +43,8 @@ extern WKUserScript *CKAutofillUserScript(void);
 extern void CKHandlePasskeyMessage(NSDictionary *msg, WKWebView *webView, WKFrameInfo * _Nullable frameInfo, NSWindow * _Nullable window);
 extern void CKHandleAutofillMessage(NSDictionary *msg, WKWebView *webView, WKFrameInfo * _Nullable frameInfo);
 extern NSInteger CKPasskeyCount(void);
+extern NSDictionary *CKPasskeyProvisioningStatus(void);
+extern void CKRequestICloudPasskeyAccess(void (^done)(NSString *authState));
 extern void CKUpdaterCheckLatest(NSString *repo, NSString *currentVersion, BOOL force, void (^completion)(NSDictionary *result));
 extern void CKUpdaterSkipVersion(NSString *version);
 extern NSString * _Nullable CKFaviconNormalizeHost(NSString * _Nullable raw);
@@ -2652,7 +2654,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         @"downloads": [self.downloads copy],
         @"webapps": CKWebAppList(),
         @"update": [self.updateState copy],
-        @"passwords": @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount())}
+        @"passwords": @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount()), @"icloud": CKPasskeyProvisioningStatus()}
     } mutableCopy];
     if (self.selfWebApp) m[@"webapp"] = self.selfWebApp;
     return m;
@@ -3622,7 +3624,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 NSDictionary *res = CKImportChromeLoginsOffline();
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    NSDictionary *pw = @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount())};
+                    NSDictionary *pw = @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount()), @"icloud": CKPasskeyProvisioningStatus()};
                     [self emitPartialState:@{@"passwords": pw}];
                     if ([res[@"ok"] boolValue]) {
                         [self emitToast:[NSString stringWithFormat:@"Imported %@ Chrome passwords (zero-PIN autofill ready)", res[@"imported"] ?: @0] kind:@"success"];
@@ -3631,6 +3633,24 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
                     out[@"passwords"] = pw;
                     bezel_ipc_resolve(ticket, CKToJSONString(out).UTF8String);
                 });
+            });
+            return NULL;
+        }
+        if ([op isEqualToString:@"requestICloudAccess"]) {
+            NSDictionary *st = CKPasskeyProvisioningStatus();
+            if (![st[@"entitled"] boolValue]) {
+                [self createTabWithURL:@"https://developer.apple.com/contact/request/macos-browsers-passkeys/" select:YES];
+                return CKDupJSON(@{@"ok": @YES, @"openedRequestForm": @YES, @"passwords": @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount()), @"icloud": st}});
+            }
+            if ([st[@"authState"] isEqualToString:@"denied"]) {
+                [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy"]];
+                return CKDupJSON(@{@"ok": @YES, @"openedSystemSettings": @YES, @"passwords": @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount()), @"icloud": st}});
+            }
+            uint64_t ticket = bezel_ipc_defer();
+            CKRequestICloudPasskeyAccess(^(NSString *authState) {
+                NSDictionary *pw = @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount()), @"icloud": CKPasskeyProvisioningStatus()};
+                [self emitPartialState:@{@"passwords": pw}];
+                bezel_ipc_resolve(ticket, CKToJSONString(@{@"ok": @YES, @"authState": authState ?: @"", @"passwords": pw}).UTF8String);
             });
             return NULL;
         }
@@ -3648,7 +3668,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
                     return;
                 }
                 NSDictionary *res = CKImportApplePasswordsCSV(panel.URL.path);
-                NSDictionary *pw = @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount())};
+                NSDictionary *pw = @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount()), @"icloud": CKPasskeyProvisioningStatus()};
                 [self emitPartialState:@{@"passwords": pw}];
                 if ([res[@"ok"] boolValue]) {
                     [self emitToast:[NSString stringWithFormat:@"Imported %@ Apple Passwords (zero-PIN autofill ready)", res[@"imported"] ?: @0] kind:@"success"];
@@ -3659,7 +3679,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
             }];
             return NULL;
         }
-        return CKDupJSON(@{@"ok": @YES, @"passwords": @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount())}});
+        return CKDupJSON(@{@"ok": @YES, @"passwords": @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount()), @"icloud": CKPasskeyProvisioningStatus()}});
     }
 
     if ([cmd isEqualToString:@"native.capture"]) {

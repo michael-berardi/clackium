@@ -323,28 +323,50 @@ PROV_PROFILE="${CLACKIUM_PROVISION_PROFILE:-$HOME/.config/clackium/Clackium.prov
 ENT_ARGS=()
 ENT_FILE=""
 if [ -f "$PROV_PROFILE" ]; then
+    PROF_XML="$(mktemp "${TMPDIR:-/tmp}/clackium-prof.XXXXXX.plist")"
+    if ! security cms -D -i "$PROV_PROFILE" > "$PROF_XML" 2>/dev/null; then
+        rm -f "$PROF_XML"
+        echo "bundle_macos_app: invalid provisioning profile (security cms -D failed): $PROV_PROFILE" >&2
+        exit 1
+    fi
+    PROF_HAS_PK="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.web-browser.public-key-credential' "$PROF_XML" 2>/dev/null || true)"
+    PROF_APP_ID="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.application-identifier' "$PROF_XML" 2>/dev/null || true)"
+    PROF_TEAM_ID="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.team-identifier' "$PROF_XML" 2>/dev/null || true)"
+    rm -f "$PROF_XML"
+    if [ "$PROF_HAS_PK" != "true" ]; then
+        echo "bundle_macos_app: provisioning profile lacks com.apple.developer.web-browser.public-key-credential=true: $PROV_PROFILE" >&2
+        exit 1
+    fi
+    TEAM_ID="${PROF_TEAM_ID:-$(echo "${CODESIGN_IDENTITY:-}" | sed -n 's/.*(\([A-Z0-9]*\)).*/\1/p')}"
+    APP_ID="${PROF_APP_ID:-${TEAM_ID}.dev.clackium.browser}"
+    if [ "$APP_ID" != "${TEAM_ID}.dev.clackium.browser" ]; then
+        echo "bundle_macos_app: provisioning profile app identifier ($APP_ID) does not match ${TEAM_ID}.dev.clackium.browser" >&2
+        exit 1
+    fi
     cp "$PROV_PROFILE" "$app/Contents/embedded.provisionprofile"
     ENT_FILE="$(mktemp "${TMPDIR:-/tmp}/clackium-ent.XXXXXX.plist")"
-    TEAM_ID=$(echo "${CODESIGN_IDENTITY:-}" | sed -n 's/.*(\([A-Z0-9]*\)).*/\1/p')
     cat > "$ENT_FILE" <<ENTPLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>com.apple.application-identifier</key><string>${TEAM_ID}.dev.clackium.browser</string>
+  <key>com.apple.application-identifier</key><string>${APP_ID}</string>
+  <key>com.apple.developer.team-identifier</key><string>${TEAM_ID}</string>
   <key>com.apple.developer.web-browser.public-key-credential</key><true/>
-  <key>keychain-access-groups</key><array><string>${TEAM_ID}.dev.clackium.browser</string></array>
+  <key>keychain-access-groups</key><array><string>${APP_ID}</string></array>
 </dict></plist>
 ENTPLIST
     ENT_ARGS=(--entitlements "$ENT_FILE")
+    echo "bundle_macos_app: embedded Apple Web Browser Passkey provisioning profile (${APP_ID})" >&2
 fi
 
 SIGN_ID="${CODESIGN_IDENTITY:--}"
 if [ "$SIGN_ID" = "-" ]; then
     codesign --force --sign - "$app/Contents/MacOS/clackium"
-    codesign --force --deep --sign - "$app"
+    codesign --force --sign - "$app"
 else
+    # Sign nested headless CLI binary without browser passkey entitlements, then sign the app bundle itself (no --deep bleed).
     codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$app/Contents/MacOS/clackium"
-    codesign --force --deep --options runtime --timestamp ${ENT_ARGS[@]+"${ENT_ARGS[@]}"} --sign "$SIGN_ID" "$app"
+    codesign --force --options runtime --timestamp ${ENT_ARGS[@]+"${ENT_ARGS[@]}"} --sign "$SIGN_ID" "$app"
     codesign --verify --strict --verbose=2 "$app"
 fi
 [ -n "$ENT_FILE" ] && rm -f "$ENT_FILE"

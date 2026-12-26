@@ -52,6 +52,65 @@ static BOOL CKHasWebBrowserPasskeyEntitlement(void) {
     return cached;
 }
 
+static NSString *CKPasskeyAuthStateString(void) {
+    if (!CKHasWebBrowserPasskeyEntitlement()) return @"unentitled";
+    if (@available(macOS 13.3, *)) {
+        ASAuthorizationWebBrowserPublicKeyCredentialManager *mgr = [ASAuthorizationWebBrowserPublicKeyCredentialManager new];
+        switch (mgr.authorizationStateForPlatformCredentials) {
+            case ASAuthorizationWebBrowserPublicKeyCredentialManagerAuthorizationStateAuthorized:
+                return @"authorized";
+            case ASAuthorizationWebBrowserPublicKeyCredentialManagerAuthorizationStateDenied:
+                return @"denied";
+            case ASAuthorizationWebBrowserPublicKeyCredentialManagerAuthorizationStateNotDetermined:
+            default:
+                return @"not_determined";
+        }
+    }
+    return @"unentitled";
+}
+
+NSDictionary *CKPasskeyProvisioningStatus(void) {
+    BOOL entitled = CKHasWebBrowserPasskeyEntitlement();
+    return @{
+        @"entitled": @(entitled),
+        @"authState": CKPasskeyAuthStateString(),
+        @"profilePath": [NSHomeDirectory() stringByAppendingPathComponent:@".config/clackium/Clackium.provisionprofile"]
+    };
+}
+
+void CKRequestICloudPasskeyAccess(void (^done)(NSString *authState)) {
+    if (!CKHasWebBrowserPasskeyEntitlement()) {
+        if (done) dispatch_async(dispatch_get_main_queue(), ^{ done(@"unentitled"); });
+        return;
+    }
+    if (@available(macOS 13.3, *)) {
+        ASAuthorizationWebBrowserPublicKeyCredentialManager *mgr = [ASAuthorizationWebBrowserPublicKeyCredentialManager new];
+        [mgr requestAuthorizationForPublicKeyCredentials:^(ASAuthorizationWebBrowserPublicKeyCredentialManagerAuthorizationState st) {
+            NSString *s = @"not_determined";
+            if (st == ASAuthorizationWebBrowserPublicKeyCredentialManagerAuthorizationStateAuthorized) s = @"authorized";
+            else if (st == ASAuthorizationWebBrowserPublicKeyCredentialManagerAuthorizationStateDenied) s = @"denied";
+            if (done) dispatch_async(dispatch_get_main_queue(), ^{ done(s); });
+        }];
+        return;
+    }
+    if (done) dispatch_async(dispatch_get_main_queue(), ^{ done(@"unentitled"); });
+}
+
+static ASAuthorizationPublicKeyCredentialUserVerificationPreference CKMapUVPreference(NSString * _Nullable raw) {
+    NSString *v = [raw isKindOfClass:NSString.class] ? raw.lowercaseString : @"";
+    if ([v isEqualToString:@"required"]) return ASAuthorizationPublicKeyCredentialUserVerificationPreferenceRequired;
+    if ([v isEqualToString:@"discouraged"]) return ASAuthorizationPublicKeyCredentialUserVerificationPreferenceDiscouraged;
+    return ASAuthorizationPublicKeyCredentialUserVerificationPreferencePreferred;
+}
+
+static ASAuthorizationPublicKeyCredentialAttestationKind CKMapAttestationKind(NSString * _Nullable raw) {
+    NSString *v = [raw isKindOfClass:NSString.class] ? raw.lowercaseString : @"";
+    if ([v isEqualToString:@"direct"]) return ASAuthorizationPublicKeyCredentialAttestationKindDirect;
+    if ([v isEqualToString:@"indirect"]) return ASAuthorizationPublicKeyCredentialAttestationKindIndirect;
+    if ([v isEqualToString:@"enterprise"]) return ASAuthorizationPublicKeyCredentialAttestationKindEnterprise;
+    return ASAuthorizationPublicKeyCredentialAttestationKindNone;
+}
+
 // ---- Base64URL helpers ----
 
 static NSString *CKB64URLEncode(NSData *data) {
@@ -233,6 +292,7 @@ static void CKAuthenticateTouchID(NSString *reason, void (^done)(BOOL ok, NSStri
 
 @interface CKSecurityKeyDelegate : NSObject <ASAuthorizationControllerDelegate, ASAuthorizationControllerPresentationContextProviding>
 @property(nonatomic, weak) NSWindow *anchorWin;
+@property(nonatomic, strong, nullable) ASAuthorizationController *controller;
 @property(nonatomic, copy) void (^finish)(NSDictionary * _Nullable res, NSString * _Nullable err);
 @end
 
@@ -254,7 +314,8 @@ static NSMutableArray<CKSecurityKeyDelegate *> *gActiveSKDelegates = nil;
             @"authenticatorAttachment": @"platform",
             @"response": @{
                 @"clientDataJSON": CKB64URLEncode(r.rawClientDataJSON),
-                @"attestationObject": r.rawAttestationObject ? CKB64URLEncode(r.rawAttestationObject) : @""
+                @"attestationObject": r.rawAttestationObject ? CKB64URLEncode(r.rawAttestationObject) : @"",
+                @"transports": @[@"internal", @"hybrid"]
             }
         };
     } else if ([cred isKindOfClass:ASAuthorizationPlatformPublicKeyCredentialAssertion.class]) {
@@ -280,7 +341,8 @@ static NSMutableArray<CKSecurityKeyDelegate *> *gActiveSKDelegates = nil;
             @"authenticatorAttachment": @"cross-platform",
             @"response": @{
                 @"clientDataJSON": CKB64URLEncode(r.rawClientDataJSON),
-                @"attestationObject": r.rawAttestationObject ? CKB64URLEncode(r.rawAttestationObject) : @""
+                @"attestationObject": r.rawAttestationObject ? CKB64URLEncode(r.rawAttestationObject) : @"",
+                @"transports": @[@"usb", @"nfc", @"ble", @"hybrid"]
             }
         };
     } else if ([cred isKindOfClass:ASAuthorizationSecurityKeyPublicKeyCredentialAssertion.class]) {
@@ -298,11 +360,16 @@ static NSMutableArray<CKSecurityKeyDelegate *> *gActiveSKDelegates = nil;
             }
         };
     }
-    if (self.finish) self.finish(out, out ? nil : @"unsupported credential response");
+    self.controller = nil;
+    if (self.finish) self.finish(out, out ? nil : @"NotAllowedError: unsupported credential response");
     [gActiveSKDelegates removeObject:self];
 }
 - (void)authorizationController:(ASAuthorizationController *)controller didCompleteWithError:(NSError *)error {
-    if (self.finish) self.finish(nil, error.localizedDescription ?: @"Security key authorization failed");
+    self.controller = nil;
+    NSString *msg = error.code == ASAuthorizationErrorCanceled
+        ? @"NotAllowedError: User cancelled"
+        : [NSString stringWithFormat:@"NotAllowedError: %@", error.localizedDescription ?: @"Passkey authorization failed"];
+    if (self.finish) self.finish(nil, msg);
     [gActiveSKDelegates removeObject:self];
 }
 @end
@@ -402,55 +469,116 @@ void CKHandlePasskeyMessage(NSDictionary *msg, WKWebView *webView, WKFrameInfo *
     if (hasAppleBrowserEnt) {
         if (isConditional) { reply(nil, @"NotAllowedError: conditional mediation not active"); return; }
         if (@available(macOS 13.5, *)) {
-            if (!gActiveSKDelegates) gActiveSKDelegates = [NSMutableArray new];
-            ASPublicKeyCredentialClientData *cd = [[ASPublicKeyCredentialClientData alloc] initWithChallenge:challenge origin:origin];
-            cd.crossOrigin = ASPublicKeyCredentialClientDataCrossOriginValueSameOriginWithAncestors;
-            NSMutableArray<ASAuthorizationRequest *> *reqs = [NSMutableArray new];
-            ASAuthorizationPlatformPublicKeyCredentialProvider *pp = [[ASAuthorizationPlatformPublicKeyCredentialProvider alloc] initWithRelyingPartyIdentifier:rpId];
-            ASAuthorizationSecurityKeyPublicKeyCredentialProvider *skp = [[ASAuthorizationSecurityKeyPublicKeyCredentialProvider alloc] initWithRelyingPartyIdentifier:rpId];
-            if ([op isEqualToString:@"create"]) {
-                NSDictionary *user = [opts[@"user"] isKindOfClass:NSDictionary.class] ? opts[@"user"] : @{};
-                NSData *uid = CKB64URLDecode(user[@"id"] ?: @"") ?: [@"user" dataUsingEncoding:NSUTF8StringEncoding];
-                NSString *uname = [user[@"name"] isKindOfClass:NSString.class] ? user[@"name"] : @"User";
-                NSString *dname = [user[@"displayName"] isKindOfClass:NSString.class] ? user[@"displayName"] : uname;
-                if (!forceSecurityKey) {
-                    ASAuthorizationPlatformPublicKeyCredentialRegistrationRequest *pr = [pp createCredentialRegistrationRequestWithClientData:cd name:uname userID:uid];
-                    pr.displayName = dname;
-                    if ([pr respondsToSelector:@selector(setShouldShowHybridTransport:)]) pr.shouldShowHybridTransport = YES;
-                    [reqs addObject:pr];
-                }
-                ASAuthorizationSecurityKeyPublicKeyCredentialRegistrationRequest *sr = [skp createCredentialRegistrationRequestWithClientData:cd displayName:dname name:uname userID:uid];
-                sr.credentialParameters = @[[[ASAuthorizationPublicKeyCredentialParameters alloc] initWithAlgorithm:ASCOSEAlgorithmIdentifierES256]];
-                [reqs addObject:sr];
+            NSString *uvStr = [op isEqualToString:@"create"]
+                ? ([authSel[@"userVerification"] isKindOfClass:NSString.class] ? authSel[@"userVerification"] : nil)
+                : ([opts[@"userVerification"] isKindOfClass:NSString.class] ? opts[@"userVerification"] : nil);
+            ASAuthorizationPublicKeyCredentialUserVerificationPreference uvPref = CKMapUVPreference(uvStr);
+            ASAuthorizationPublicKeyCredentialAttestationKind attKind = CKMapAttestationKind(opts[@"attestation"]);
+
+            void (^runAppleSheet)(void) = ^{
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!gActiveSKDelegates) gActiveSKDelegates = [NSMutableArray new];
+                    ASPublicKeyCredentialClientData *cd = [[ASPublicKeyCredentialClientData alloc] initWithChallenge:challenge origin:origin];
+                    cd.crossOrigin = ASPublicKeyCredentialClientDataCrossOriginValueSameOriginWithAncestors;
+                    NSMutableArray<ASAuthorizationRequest *> *reqs = [NSMutableArray new];
+                    ASAuthorizationPlatformPublicKeyCredentialProvider *pp = [[ASAuthorizationPlatformPublicKeyCredentialProvider alloc] initWithRelyingPartyIdentifier:rpId];
+
+                    if ([op isEqualToString:@"create"]) {
+                        NSDictionary *user = [opts[@"user"] isKindOfClass:NSDictionary.class] ? opts[@"user"] : @{};
+                        NSData *uid = CKB64URLDecode(user[@"id"] ?: @"") ?: [@"user" dataUsingEncoding:NSUTF8StringEncoding];
+                        NSString *uname = [user[@"name"] isKindOfClass:NSString.class] ? user[@"name"] : @"User";
+                        NSString *dname = [user[@"displayName"] isKindOfClass:NSString.class] ? user[@"displayName"] : uname;
+
+                        NSArray *excl = [opts[@"excludeCredentials"] isKindOfClass:NSArray.class] ? opts[@"excludeCredentials"] : @[];
+                        NSMutableArray<ASAuthorizationPlatformPublicKeyCredentialDescriptor *> *pExcl = [NSMutableArray new];
+                        NSMutableArray<ASAuthorizationSecurityKeyPublicKeyCredentialDescriptor *> *sExcl = [NSMutableArray new];
+                        for (id it in excl) {
+                            if (![it isKindOfClass:NSDictionary.class]) continue;
+                            NSData *cid = CKB64URLDecode([it[@"id"] isKindOfClass:NSString.class] ? it[@"id"] : @"");
+                            if (!cid.length) continue;
+                            [pExcl addObject:[[ASAuthorizationPlatformPublicKeyCredentialDescriptor alloc] initWithCredentialID:cid]];
+                            [sExcl addObject:[[ASAuthorizationSecurityKeyPublicKeyCredentialDescriptor alloc] initWithCredentialID:cid transports:ASAuthorizationAllSupportedPublicKeyCredentialDescriptorTransports()]];
+                        }
+
+                        if (!forceSecurityKey) {
+                            ASAuthorizationPlatformPublicKeyCredentialRegistrationRequest *pr = [pp createCredentialRegistrationRequestWithClientData:cd name:uname userID:uid];
+                            pr.displayName = dname;
+                            pr.userVerificationPreference = uvPref;
+                            pr.attestationPreference = attKind;
+                            if (pExcl.count) pr.excludedCredentials = pExcl;
+                            if ([pr respondsToSelector:@selector(setShouldShowHybridTransport:)]) pr.shouldShowHybridTransport = YES;
+                            [reqs addObject:pr];
+                        }
+                        if (@available(macOS 14.4, *)) {
+                            ASAuthorizationSecurityKeyPublicKeyCredentialProvider *skp = [[ASAuthorizationSecurityKeyPublicKeyCredentialProvider alloc] initWithRelyingPartyIdentifier:rpId];
+                            ASAuthorizationSecurityKeyPublicKeyCredentialRegistrationRequest *sr = [skp createCredentialRegistrationRequestWithClientData:cd displayName:dname name:uname userID:uid];
+                            sr.userVerificationPreference = uvPref;
+                            sr.attestationPreference = attKind;
+                            if (sExcl.count) sr.excludedCredentials = sExcl;
+                            NSMutableArray<ASAuthorizationPublicKeyCredentialParameters *> *params = [NSMutableArray new];
+                            NSArray *rawParams = [opts[@"pubKeyCredParams"] isKindOfClass:NSArray.class] ? opts[@"pubKeyCredParams"] : @[];
+                            for (id rpItem in rawParams) {
+                                if (![rpItem isKindOfClass:NSDictionary.class]) continue;
+                                NSNumber *alg = rpItem[@"alg"];
+                                if ([alg isKindOfClass:NSNumber.class]) {
+                                    [params addObject:[[ASAuthorizationPublicKeyCredentialParameters alloc] initWithAlgorithm:(ASCOSEAlgorithmIdentifier)alg.integerValue]];
+                                }
+                            }
+                            if (!params.count) {
+                                [params addObject:[[ASAuthorizationPublicKeyCredentialParameters alloc] initWithAlgorithm:ASCOSEAlgorithmIdentifierES256]];
+                                [params addObject:[[ASAuthorizationPublicKeyCredentialParameters alloc] initWithAlgorithm:(ASCOSEAlgorithmIdentifier)-257]];
+                            }
+                            sr.credentialParameters = params;
+                            [reqs addObject:sr];
+                        }
+                    } else {
+                        NSArray *allow = [opts[@"allowCredentials"] isKindOfClass:NSArray.class] ? opts[@"allowCredentials"] : @[];
+                        NSMutableArray<ASAuthorizationPlatformPublicKeyCredentialDescriptor *> *pAllow = [NSMutableArray new];
+                        NSMutableArray<ASAuthorizationSecurityKeyPublicKeyCredentialDescriptor *> *sAllow = [NSMutableArray new];
+                        for (id it in allow) {
+                            if (![it isKindOfClass:NSDictionary.class]) continue;
+                            NSData *cid = CKB64URLDecode([it[@"id"] isKindOfClass:NSString.class] ? it[@"id"] : @"");
+                            if (!cid.length) continue;
+                            [pAllow addObject:[[ASAuthorizationPlatformPublicKeyCredentialDescriptor alloc] initWithCredentialID:cid]];
+                            [sAllow addObject:[[ASAuthorizationSecurityKeyPublicKeyCredentialDescriptor alloc] initWithCredentialID:cid transports:ASAuthorizationAllSupportedPublicKeyCredentialDescriptorTransports()]];
+                        }
+                        if (!forceSecurityKey) {
+                            ASAuthorizationPlatformPublicKeyCredentialAssertionRequest *pa = [pp createCredentialAssertionRequestWithClientData:cd];
+                            pa.userVerificationPreference = uvPref;
+                            if (pAllow.count) pa.allowedCredentials = pAllow;
+                            if ([pa respondsToSelector:@selector(setShouldShowHybridTransport:)]) pa.shouldShowHybridTransport = YES;
+                            [reqs addObject:pa];
+                        }
+                        if (@available(macOS 14.4, *)) {
+                            ASAuthorizationSecurityKeyPublicKeyCredentialProvider *skp = [[ASAuthorizationSecurityKeyPublicKeyCredentialProvider alloc] initWithRelyingPartyIdentifier:rpId];
+                            ASAuthorizationSecurityKeyPublicKeyCredentialAssertionRequest *sa = [skp createCredentialAssertionRequestWithClientData:cd];
+                            sa.userVerificationPreference = uvPref;
+                            if (sAllow.count) sa.allowedCredentials = sAllow;
+                            [reqs addObject:sa];
+                        }
+                    }
+                    if (!reqs.count) { reply(nil, @"NotSupportedError: no passkey provider available"); return; }
+                    CKSecurityKeyDelegate *del = [CKSecurityKeyDelegate new];
+                    del.anchorWin = window;
+                    del.finish = reply;
+                    ASAuthorizationController *ac = [[ASAuthorizationController alloc] initWithAuthorizationRequests:reqs];
+                    ac.delegate = del;
+                    ac.presentationContextProvider = del;
+                    del.controller = ac;
+                    [gActiveSKDelegates addObject:del];
+                    if (window && !window.isKeyWindow) [window makeKeyAndOrderFront:nil];
+                    [ac performRequests];
+                });
+            };
+
+            ASAuthorizationWebBrowserPublicKeyCredentialManager *mgr = [ASAuthorizationWebBrowserPublicKeyCredentialManager new];
+            if (mgr.authorizationStateForPlatformCredentials == ASAuthorizationWebBrowserPublicKeyCredentialManagerAuthorizationStateNotDetermined) {
+                [mgr requestAuthorizationForPublicKeyCredentials:^(__unused ASAuthorizationWebBrowserPublicKeyCredentialManagerAuthorizationState st) {
+                    runAppleSheet();
+                }];
             } else {
-                NSArray *allow = [opts[@"allowCredentials"] isKindOfClass:NSArray.class] ? opts[@"allowCredentials"] : @[];
-                NSMutableArray<ASAuthorizationPlatformPublicKeyCredentialDescriptor *> *pAllow = [NSMutableArray new];
-                NSMutableArray<ASAuthorizationSecurityKeyPublicKeyCredentialDescriptor *> *sAllow = [NSMutableArray new];
-                for (id it in allow) {
-                    if (![it isKindOfClass:NSDictionary.class]) continue;
-                    NSData *cid = CKB64URLDecode([it[@"id"] isKindOfClass:NSString.class] ? it[@"id"] : @"");
-                    if (!cid.length) continue;
-                    [pAllow addObject:[[ASAuthorizationPlatformPublicKeyCredentialDescriptor alloc] initWithCredentialID:cid]];
-                    [sAllow addObject:[[ASAuthorizationSecurityKeyPublicKeyCredentialDescriptor alloc] initWithCredentialID:cid transports:ASAuthorizationAllSupportedPublicKeyCredentialDescriptorTransports()]];
-                }
-                if (!forceSecurityKey) {
-                    ASAuthorizationPlatformPublicKeyCredentialAssertionRequest *pa = [pp createCredentialAssertionRequestWithClientData:cd];
-                    if (pAllow.count) pa.allowedCredentials = pAllow;
-                    if ([pa respondsToSelector:@selector(setShouldShowHybridTransport:)]) pa.shouldShowHybridTransport = YES;
-                    [reqs addObject:pa];
-                }
-                ASAuthorizationSecurityKeyPublicKeyCredentialAssertionRequest *sa = [skp createCredentialAssertionRequestWithClientData:cd];
-                if (sAllow.count) sa.allowedCredentials = sAllow;
-                [reqs addObject:sa];
+                runAppleSheet();
             }
-            CKSecurityKeyDelegate *del = [CKSecurityKeyDelegate new];
-            del.anchorWin = window;
-            del.finish = reply;
-            [gActiveSKDelegates addObject:del];
-            ASAuthorizationController *ac = [[ASAuthorizationController alloc] initWithAuthorizationRequests:reqs];
-            ac.delegate = del;
-            ac.presentationContextProvider = del;
-            [ac performRequests];
             return;
         }
     }

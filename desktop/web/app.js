@@ -953,7 +953,19 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
         toggle('Ad & Tracker Shield', state.shield.enabled, () => setShield({ op: 'toggleGlobal' })),
         line('Smart Dark Mode', h('div', { class: 'seg' }, [['auto', 'Auto'], ['on', 'On'], ['off', 'Off']].map(([mode, label]) =>
           h('button', { type: 'button', 'aria-pressed': String(d.mode === mode), 'data-key': 'g' + mode, on: { click: () => setDark({ op: 'setMode', mode }) } }, label)))),
-        line('Touch ID Passkeys', ((state.passwords && state.passwords.passkeys) || 0) + ' saved (WebAuthn active)'),
+        (() => {
+          const ic = (state.passwords && state.passwords.icloud) || { entitled: false, authState: 'unentitled' };
+          const stLabel = ic.entitled
+            ? (ic.authState === 'authorized' ? 'Connected (iCloud Keychain + Touch ID)' : (ic.authState === 'denied' ? 'Denied in System Settings' : 'Ready to enable'))
+            : 'Awaiting Apple Browser Profile';
+          const btnLabel = ic.entitled
+            ? (ic.authState === 'authorized' ? null : (ic.authState === 'denied' ? 'Open System Settings' : 'Enable iCloud Passkeys'))
+            : 'Request Apple Profile';
+          return line('iCloud Passkeys', h('div', { class: 'actions' },
+            h('span', { class: 'status' + (ic.entitled && ic.authState === 'authorized' ? ' ok' : '') }, stLabel),
+            btnLabel ? button('secondary', btnLabel, () => act('native.passwords', { op: 'requestICloudAccess' })) : null));
+        })(),
+        line('Local Touch ID Passkeys', ((state.passwords && state.passwords.passkeys) || 0) + ' saved'),
         line('Saved Passwords (Zero-PIN)', ((state.passwords && state.passwords.count) || 0) + ' logins'),
         h('label', { class: 'field' }, 'Startup Homepage (blank = Start Page)',
           h('input', { id: 'set-homepage', type: 'text', value: state.homepage || '', placeholder: 'Start Page (default) or https://…', 'data-key': 'homepage', on: { keydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); act('native.data', { op: 'setHomepage', homepage: e.target.value }); toast('Homepage saved', 'success'); } } } })),

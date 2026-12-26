@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.4 — 2026-12-26
+
+- **Direct iCloud Keychain Passkeys & Apple Web Browser Provisioning:**
+- Fixed `ASAuthorizationController` ARC retention in `CKSecurityKeyDelegate` so native macOS Touch ID / iCloud Keychain passkey sheets are never dropped prematurely.
+- Wired `ASAuthorizationWebBrowserPublicKeyCredentialManager` (`authorizationStateForPlatformCredentials` and `requestAuthorizationForPublicKeyCredentials:`) so macOS prompts cleanly for Passkeys Access for Web Browsers on first sign-in or from **Settings → General → iCloud Passkeys**.
+- Guarded `ASAuthorizationWebBrowserSecurityKeyPublicKeyCredentialProvider` behind `@available(macOS 14.4, *)` (preventing macOS 14.0–14.3 crashes), forwarded `userVerificationPreference`, `attestationPreference`, `excludedCredentials`, and `pubKeyCredParams` (ES256/RS256/EdDSA), and mapped user cancellation cleanly to `NotAllowedError`.
+- Hardened `scripts/bundle_macos_app.sh` to validate embedded Apple `.provisionprofile` entitlements (`com.apple.developer.web-browser.public-key-credential` + `dev.clackium.browser` + Team ID) and sign nested CLI helpers without `--deep` entitlement bleed.
+- Added `scripts/install_passkey_profile.sh` and `docs/PASSKEYS.md` for one-command installation, signing, and notarization once Apple approves the Web Browser Passkey entitlement.
+
 ## 0.3.3 — 2026-12-26
 
 - **Security Hardening Sweep (zero performance impact):**
