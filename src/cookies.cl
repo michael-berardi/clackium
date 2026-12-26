@@ -731,7 +731,7 @@ fn lock_jar(path: &str) -> Result<String, String> {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(lock.as_str()) {
             Ok(_) => return Ok(lock),
             Err(e) => {
-                if !std::path::Path::new(lock.as_str()).exists() {
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
                     return Err(format!("cannot lock cookie jar {}: {}", path, e));
                 }
             }

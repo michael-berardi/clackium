@@ -544,7 +544,7 @@ static void import_cookies(void) {
                 soup_cookie_set_same_site_policy(c, g_ascii_strcasecmp(ss, "strict") == 0 ? SOUP_SAME_SITE_POLICY_STRICT
                     : g_ascii_strcasecmp(ss, "lax") == 0 ? SOUP_SAME_SITE_POLICY_LAX : SOUP_SAME_SITE_POLICY_NONE);
                 if (!jar_imported) jar_imported = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-                char *fp = g_strdup_printf("%s\n%lld\n%d\n%d\n%s", value, (long long)exp, is_sec, is_ho, ss_norm);
+                char *fp = g_strdup_printf("%s\n%lld\n%d\n%d\n%s", value, (long long)expires, is_sec, is_ho, ss_norm);
                 g_hash_table_replace(jar_imported, cookie_key(name, domain, path), fp);
                 g_free(ss);
                 webkit_cookie_manager_add_cookie(cm, c, NULL, NULL, NULL);
