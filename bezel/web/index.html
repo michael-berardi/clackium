@@ -34,6 +34,7 @@
 <div id="app">
   <div id="side-slot"></div>
   <div id="edge" aria-hidden="true"></div>
+  <div id="webapp-edge" aria-hidden="true"></div>
 
   <aside id="sidebar" class="glass" aria-label="Sidebar" data-bezel-drag-region>
     <nav class="navrow" data-bezel-drag-region>
@@ -72,19 +73,21 @@
   <main id="main">
     <header id="appbar" class="glass" data-bezel-drag-region>
       <div class="ab-left" data-bezel-drag-region>
-        <button class="btn" data-act="back" title="Back" aria-label="Back"><svg><use href="#i-back"/></svg></button>
-        <button class="btn" data-act="forward" title="Forward" aria-label="Forward"><svg><use href="#i-fwd"/></svg></button>
-        <button class="btn" data-act="reload" title="Reload" aria-label="Reload"><svg><use href="#i-reload"/></svg></button>
+        <button class="btn mini" data-act="back" title="Back (⌘[)" aria-label="Back"><svg><use href="#i-back"/></svg></button>
+        <button class="btn mini" data-act="forward" title="Forward (⌘])" aria-label="Forward"><svg><use href="#i-fwd"/></svg></button>
+        <button class="btn mini" data-act="reload" title="Reload (⌘R)" aria-label="Reload"><svg><use href="#i-reload"/></svg></button>
       </div>
+      <span class="ab-sep" aria-hidden="true"></span>
       <div class="ab-title" data-bezel-drag-region><span id="ab-icon"></span><strong id="ab-name"></strong><span id="ab-host" class="hostpill"></span></div>
+      <span class="ab-sep" aria-hidden="true"></span>
       <div class="ab-right" data-bezel-drag-region>
-        <button class="btn" id="ab-shield" data-act="pop:shield" title="Ad &amp; Tracker Shield" aria-label="Ad and Tracker Shield"><svg><use href="#i-shield"/></svg></button>
-        <button class="btn" id="ab-dark" data-act="darktoggle" title="Smart Dark Mode" aria-label="Smart Dark Mode"><svg><use href="#i-moon"/></svg></button>
-        <button class="btn" data-act="copylink" title="Copy Link" aria-label="Copy link"><svg><use href="#i-link"/></svg></button>
-        <button class="btn text" data-act="openext"><svg><use href="#i-external"/></svg><span>Open in Clackium</span></button>
+        <button class="btn mini" id="ab-shield" data-act="pop:shield" title="Ad &amp; Tracker Shield" aria-label="Ad and Tracker Shield"><svg><use href="#i-shield"/></svg></button>
+        <button class="btn mini" id="ab-dark" data-act="darktoggle" title="Smart Dark Mode" aria-label="Smart Dark Mode"><svg><use href="#i-moon"/></svg></button>
+        <button class="btn mini" data-act="copylink" title="Copy Link" aria-label="Copy link"><svg><use href="#i-link"/></svg></button>
+        <button class="btn mini text" data-act="openext" title="Open in Clackium"><svg><use href="#i-external"/></svg><span>Open</span></button>
       </div>
-      <div id="toasts-bar" class="toasts" aria-live="polite"></div>
     </header>
+    <div id="toasts-bar" class="toasts" aria-live="polite"></div>
 
     <div id="strip" data-bezel-drag-region><div id="toasts-strip" class="toasts" aria-live="polite"></div></div>
 

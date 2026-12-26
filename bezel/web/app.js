@@ -14,7 +14,7 @@
   };
   const ui = {
     spot: false, spotIntent: 'go', spotItems: [], spotSel: 0,
-    modal: null, popover: null, anchor: null, peek: false, find: false,
+    modal: null, popover: null, anchor: null, peek: false, appbar: false, find: false,
     qa: false, qaBusy: '', qaResult: null, settingsTab: 'general', install: null
   };
 
@@ -92,7 +92,7 @@
       const t = tab();
       const rect = {
         x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height),
-        radius: state.mode === 'webapp' ? 0 : 12,
+        radius: 0,
         visible: !!t && !isBlank(t.url)
       };
       const key = JSON.stringify(rect);
@@ -103,7 +103,7 @@
   }
   let overlayOpen = false;
   function syncOverlay() {
-    const want = !!(ui.spot || ui.modal || ui.popover || ui.peek || ui.find);
+    const want = !!(ui.spot || ui.modal || ui.popover || ui.peek || ui.appbar || ui.find);
     if (want === overlayOpen) return;
     overlayOpen = want;
     document.body.dataset.overlay = String(want);
@@ -168,7 +168,9 @@
     b.classList.toggle('webapp', state.mode === 'webapp');
     b.classList.toggle('compact', !!state.compact);
     b.classList.toggle('peek', ui.peek);
+    b.classList.toggle('bar-open', ui.appbar || (state.mode === 'webapp' && !!ui.popover));
     if (!state.compact && ui.peek) { ui.peek = false; syncOverlay(); }
+    if (state.mode !== 'webapp' && ui.appbar) { ui.appbar = false; syncOverlay(); }
 
     renderTabs();
     const input = $('url');
@@ -192,7 +194,17 @@
 
     const host = pageHost();
     const shieldOn = state.shield.enabled && !state.shield.disabledHosts.includes(host);
-    const darkOn = state.darkMode.effectiveOn && !state.darkMode.disabledHosts.includes(host);
+    const hostMatches = (h, list) => {
+      if (!h) return false;
+      const hl = h.toLowerCase();
+      return (list || []).some((p) => {
+        const pl = String(p || '').toLowerCase();
+        if (!pl) return false;
+        if (pl.startsWith('*.')) { const b = pl.slice(2); return hl === b || hl.endsWith('.' + b); }
+        return hl === pl || hl.endsWith('.' + pl);
+      });
+    };
+    const darkOn = state.darkMode.effectiveOn && !hostMatches(host, state.darkMode.disabledHosts);
     setDot('d-bridge', state.bridge.connected);
     $('d-bridge').classList.toggle('spin', !!state.bridge.syncing);
     setDot('d-shield', shieldOn);
@@ -302,14 +314,23 @@
     render();
     call('native.data', { op: 'setCompact', compact: state.compact });
   }
-  let peekTimer = 0;
+  let peekTimer = 0, barTimer = 0;
   function setPeek(on) {
     clearTimeout(peekTimer);
     if (ui.peek === on) return;
     ui.peek = on;
     document.body.classList.toggle('peek', on);
     if (on) syncOverlay();
-    else peekTimer = setTimeout(syncOverlay, mirror ? 0 : 300);
+    else peekTimer = setTimeout(syncOverlay, mirror ? 0 : 280);
+  }
+  function setAppBar(on) {
+    clearTimeout(barTimer);
+    if (state.mode !== 'webapp') on = false;
+    if (ui.appbar === on) return;
+    ui.appbar = on;
+    document.body.classList.toggle('bar-open', on || (state.mode === 'webapp' && !!ui.popover));
+    if (on) syncOverlay();
+    else barTimer = setTimeout(syncOverlay, mirror ? 0 : 250);
   }
 
   // ---------- spotlight ----------
@@ -462,7 +483,7 @@
         h('div', { class: 'seg', role: 'group', 'aria-label': 'Mode' }, [['auto', 'Auto'], ['on', 'Always On'], ['off', 'Off']].map(([mode, label]) =>
           h('button', { type: 'button', 'aria-pressed': String(d.mode === mode), 'data-key': 'm' + mode, on: { click: () => setDark({ op: 'setMode', mode }) } }, label))),
         d.mode === 'auto' ? line('macOS', d.systemDark ? 'Dark' : 'Light') : null,
-        toggle(host ? 'On ' + bare(host) : 'On this site', !d.disabledHosts.includes(host), () => setDark({ op: 'toggleSite', host }), !host || d.mode === 'off')
+        toggle(host ? 'On ' + bare(host) : 'On this site', !((d.disabledHosts || []).some((p) => { const hl = (host || '').toLowerCase(); const pl = String(p || '').toLowerCase(); return pl.startsWith('*.') ? (hl === pl.slice(2) || hl.endsWith(pl.slice(1))) : (hl === pl || hl.endsWith('.' + pl)); })), () => setDark({ op: 'toggleSite', host }), !host || d.mode === 'off')
       ]];
     },
     webapps() {
@@ -478,7 +499,7 @@
     const w = 288;
     pop.style.left = pop.style.right = pop.style.top = pop.style.bottom = '';
     if (state.mode === 'webapp' || !a || !a.width) {
-      if (state.mode === 'webapp') { pop.style.top = '44px'; pop.style.right = '8px'; }
+      if (state.mode === 'webapp') { pop.style.top = '54px'; pop.style.right = '16px'; }
       else { pop.style.left = '12px'; pop.style.bottom = '52px'; }
     } else {
       pop.style.left = Math.max(12, Math.min(a.left - 8, innerWidth - w - 12)) + 'px';
@@ -774,6 +795,13 @@
     clearTimeout(peekTimer);
     peekTimer = setTimeout(() => setPeek(false), 180);
   });
+  $('webapp-edge').addEventListener('mouseenter', () => setAppBar(true));
+  $('appbar').addEventListener('mouseenter', () => clearTimeout(barTimer));
+  $('appbar').addEventListener('mouseleave', () => {
+    if (!ui.appbar || ui.popover) return;
+    clearTimeout(barTimer);
+    barTimer = setTimeout(() => setAppBar(false), 200);
+  });
 
   const MENU = {
     'new-tab': newTab,
@@ -797,6 +825,7 @@
     if (e.key === 'Escape') {
       if (ui.spot || ui.modal || ui.popover || ui.find) { e.preventDefault(); closeOverlays(); }
       else if (ui.peek) setPeek(false);
+      else if (ui.appbar) setAppBar(false);
       else if (document.activeElement === $('url')) $('url').blur();
       return;
     }
@@ -825,7 +854,7 @@
       { id: 't3', title: 'Google', url: 'https://www.google.com/', host: 'www.google.com', loading: false, progress: 1, canGoBack: false, canGoForward: false, favicon: '', blockedCount: 3, installableApp: null }
     ];
     return {
-      version: '0.2.0', mode: 'browser', appearance: 'dark', compact: false, tabs, activeTabId: 't1',
+      version: '0.2.1', mode: 'browser', appearance: 'dark', compact: false, tabs, activeTabId: 't1',
       webapp: null,
       shield: { enabled: true, ruleCount: 148, disabledHosts: [] },
       darkMode: { mode: 'auto', systemDark: true, effectiveOn: true, disabledHosts: [] },
@@ -839,20 +868,22 @@
   }
   function mirrorSet(patch) {
     const p = patch || {};
-    const { modal, qaOpen, updateAvailable, mode, compact, peek, find: findOpen, settingsTab, ...rest } = p;
+    const { modal, qaOpen, updateAvailable, mode, compact, peek, barOpen, find: findOpen, settingsTab, ...rest } = p;
     closeOverlays();
     setPeek(false);
+    setAppBar(false);
     if (mode) {
       state.mode = mode;
       state.webapp = mode === 'webapp' ? { id: 'youtube', name: 'YouTube', url: 'https://www.youtube.com/', host: 'www.youtube.com', iconDataUrl: '' } : null;
       if (mode === 'webapp') state.activeTabId = 't1';
     }
     if (compact !== undefined) state.compact = !!compact;
-    if (updateAvailable !== undefined) state.update = { ...state.update, available: !!updateAvailable, latest: updateAvailable ? '0.2.1' : state.version, notes: updateAvailable ? 'Stability fixes' : '' };
+    if (updateAvailable !== undefined) state.update = { ...state.update, available: !!updateAvailable, latest: updateAvailable ? '0.2.2' : state.version, notes: updateAvailable ? 'Stability fixes' : '' };
     if (qaOpen !== undefined) { ui.qa = !!qaOpen; ui.qaResult = qaOpen ? sampleQa('audit') : null; }
     if (settingsTab) ui.settingsTab = settingsTab;
     apply(rest);
     if (peek) setPeek(true);
+    if (barOpen) setAppBar(true);
     if (findOpen) openFind();
     if (modal === 'spotlight') openSpot('go');
     else if (modal === 'install') openInstall();
@@ -874,6 +905,11 @@
     bz.on('state', apply);
     bz.on('toast', (t) => toast(t.message, t.kind));
     bz.on('menu', (m) => { if (MENU[m && m.id]) MENU[m.id](); });
+    bz.on('edge', (e) => {
+      if (!e) return;
+      if (e.kind === 'peek') setPeek(!!e.open);
+      else if (e.kind === 'appbar') setAppBar(!!e.open);
+    });
     try {
       apply(await bz.invoke('native.init', {}));
     } catch (e) {

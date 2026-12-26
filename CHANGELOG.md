@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.1 — 2026-12-26
+
+### Fixed
+- **Native macOS Traffic-Light Placement & Spacing:** Switched to native `NSToolbar` (`NSWindowToolbarStyleUnified`, `NSTitlebarSeparatorStyleNone`) so Close / Minimize / Fullscreen buttons sit at exact macOS Sequoia/Tahoe inset (`19, 19`, `23px` spacing) with aligned sidebar navigation controls and zero button squishing.
+- **Zero Gray Window Frames (Main & Compact Modes):** Removed the 10px outer gray frame around the main browser canvas and the 38px gray top bar in Compact Mode (`Cmd+\`). Content now runs flush edge-to-edge with native edge-hover sidebar peek tracking.
+- **Truly Seamless Full-Bleed Standalone Web Apps:** Fixed `bezel_set_window_options` preserving `titleBar: "overlay"` (eliminating the native gray titlebar and 34px bottom offset bar) and replaced the fixed 38px Web App header with an auto-hiding floating Liquid Glass hover pill revealed only when hovering the top edge.
+- **Zero-White-Flash Smart Dark Mode:** Added dark `WKWebView` backing store (`underPageBackgroundColor` + transparent `drawsBackground` over `#121317` container) plus a synchronous `DocumentStart` pre-paint veil released only once Smart Dark Mode applies; eliminated live-page white-flash flicker by processing `MutationObserver` additions synchronously before paint, skipping non-color style churn, and stopping destructive `restoreAll()` resets during re-classification.
+- **Wildcard & Subdomain `darkDisabledHosts` Matching:** Per-site Dark Mode exclusions now cleanly match subdomains and `*.domain` patterns.
+
 ## 0.2.0 (2026-12-26)
 
 - **Bezel-Powered Liquid Glass Desktop Browser:** Rebuilt `Clackium.app` on [Bezel](https://github.com/michael-berardi/bezel) (`bezel/bezel.toml`, `bezel/web/`, `bezel/native/`), producing a 699 KB macOS desktop shell with real `NSVisualEffectView` vibrancy, crisp Liquid Glass panels, silky left-fade-scale compact sidebar peek microanimations, centered Spotlight Command Palette, native Bezel `--mirror` visual QA, and bundled headless CLI engine (`Contents/MacOS/clackium`).

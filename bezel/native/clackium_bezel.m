@@ -34,7 +34,7 @@ extern BOOL CKWebAppOpen(NSString *idOrName);
 extern NSDictionary *CKWebAppRemove(NSString *idOrName);
 extern NSDictionary *CKWebAppRefreshAll(void);
 
-static NSString *const CKVersion = @"0.2.0";
+static NSString *const CKVersion = @"0.2.1";
 static NSString *const CKDefaultRepo = @"michael-berardi/clackium";
 static NSString *const CKBridgeExtensionId = @"olmfodaelmnacdidmenfknoojoifchbl";
 
@@ -176,6 +176,9 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
 @property(nonatomic) CGRect layoutRect; // CSS top-left coordinates
 @property(nonatomic) CGFloat layoutRadius;
 @property(nonatomic) BOOL compactMode;
+@property(nonatomic, strong, nullable) id mouseMonitor;
+@property(nonatomic) BOOL edgePeekSent;
+@property(nonatomic) BOOL edgeBarSent;
 
 @property(nonatomic) BOOL shieldEnabled;
 @property(nonatomic, strong) NSMutableSet<NSString *> *shieldDisabledHosts;
@@ -207,8 +210,8 @@ static CKBezelController * _Nullable gCtrl = nil;
     _tabs = [NSMutableArray new];
     _nextTabSeq = 1;
     _canvasVisible = YES;
-    _layoutRect = CGRectMake(246, 10, 1184, 900);
-    _layoutRadius = 12.0;
+    _layoutRect = CGRectMake(236, 0, 1204, 920);
+    _layoutRadius = 0.0;
     _shieldEnabled = YES;
     _shieldDisabledHosts = [NSMutableSet new];
     _darkModeSetting = @"auto";
@@ -303,10 +306,27 @@ static CKBezelController * _Nullable gCtrl = nil;
     return self.systemIsDark;
 }
 
+- (BOOL)host:(NSString *)host matchesDisabledSet:(NSSet<NSString *> *)set {
+    NSString *h = CKShieldNormalizeHost(host ?: @"");
+    if (!h.length) return NO;
+    if ([set containsObject:h]) return YES;
+    for (NSString *pat in set) {
+        NSString *p = [pat.lowercaseString stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!p.length) continue;
+        if ([p hasPrefix:@"*."]) {
+            NSString *bare = [p substringFromIndex:2];
+            NSString *suf = [p substringFromIndex:1];
+            if ([h isEqualToString:bare] || [h hasSuffix:suf]) return YES;
+        } else if ([h isEqualToString:p] || [h hasSuffix:[@"." stringByAppendingString:p]]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 - (BOOL)isDarkActiveForHost:(NSString * _Nullable)host {
     if (![self effectiveDarkModeGlobal]) return NO;
-    NSString *h = CKShieldNormalizeHost(host ?: @"");
-    if (h.length && [self.darkDisabledHosts containsObject:h]) return NO;
+    if (host.length && [self host:host matchesDisabledSet:self.darkDisabledHosts]) return NO;
     return YES;
 }
 
@@ -333,10 +353,29 @@ static CKBezelController * _Nullable gCtrl = nil;
         }
     }
 
+    // Native Apple unified toolbar style: gives exact macOS Messages.app traffic-light inset (19, 19) and 23px spacing with zero bar tint.
+    win.styleMask |= NSWindowStyleMaskFullSizeContentView;
+    win.titlebarAppearsTransparent = YES;
+    win.titleVisibility = NSWindowTitleHidden;
+    if (!win.toolbar) {
+        NSToolbar *tb = [[NSToolbar alloc] initWithIdentifier:@"clackium.unified"];
+        win.toolbar = tb;
+        win.toolbarStyle = NSWindowToolbarStyleUnified;
+        win.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    }
+
+    if (self.selfWebApp || self.compactMode) {
+        self.layoutRect = CGRectMake(0, 0, root.bounds.size.width, root.bounds.size.height);
+    } else {
+        CGFloat sw = 236.0;
+        self.layoutRect = CGRectMake(sw, 0, MAX(0, root.bounds.size.width - sw), root.bounds.size.height);
+    }
+    self.layoutRadius = 0.0;
+
     NSView *container = [[NSView alloc] initWithFrame:root.bounds];
     container.wantsLayer = YES;
     container.layer.masksToBounds = YES;
-    container.layer.cornerRadius = self.selfWebApp ? 0.0 : self.layoutRadius;
+    container.layer.cornerRadius = 0.0;
     container.layer.backgroundColor = [NSColor clearColor].CGColor;
     [root addSubview:container positioned:NSWindowAbove relativeTo:self.chromeWebView];
     self.pageContainer = container;
@@ -344,6 +383,37 @@ static CKBezelController * _Nullable gCtrl = nil;
     // Observe macOS Light/Dark appearance changes live
     [NSApp addObserver:self forKeyPath:@"effectiveAppearance" options:NSKeyValueObservingOptionNew context:NULL];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(windowDidResize:) name:NSWindowDidResizeNotification object:win];
+
+    // Native edge hover monitor for full-bleed Compact Mode sidebar peek & Standalone Web App floating pill
+    if (!self.mouseMonitor) {
+        __weak CKBezelController *wself = self;
+        self.mouseMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^NSEvent * _Nullable(NSEvent *ev) {
+            CKBezelController *s = wself;
+            if (!s || !s.bezelWindow || !s.readyForEvents || ev.window != s.bezelWindow) return ev;
+            NSRect bounds = s.bezelWindow.contentView.bounds;
+            NSPoint pt = ev.locationInWindow;
+            CGFloat mx = pt.x;
+            CGFloat my = bounds.size.height - pt.y;
+            if (s.selfWebApp) {
+                if (!s.edgeBarSent && !s.overlayOpen && my >= 0 && my <= 8 && mx >= 96 && mx <= bounds.size.width - 16) {
+                    s.edgeBarSent = YES;
+                    bezel_emit_event_to("main", "edge", "{\"kind\":\"appbar\",\"open\":true}");
+                } else if (s.edgeBarSent && (my > 62 || my < -2 || mx < 0 || mx > bounds.size.width)) {
+                    s.edgeBarSent = NO;
+                    bezel_emit_event_to("main", "edge", "{\"kind\":\"appbar\",\"open\":false}");
+                }
+            } else if (s.compactMode) {
+                if (!s.edgePeekSent && !s.overlayOpen && mx >= 0 && mx <= 10 && my >= 48 && my <= bounds.size.height) {
+                    s.edgePeekSent = YES;
+                    bezel_emit_event_to("main", "edge", "{\"kind\":\"peek\",\"open\":true}");
+                } else if (s.edgePeekSent && (mx > 258 || mx < -2 || my < 0 || my > bounds.size.height)) {
+                    s.edgePeekSent = NO;
+                    bezel_emit_event_to("main", "edge", "{\"kind\":\"peek\",\"open\":false}");
+                }
+            }
+            return ev;
+        }];
+    }
 
     if (self.selfWebApp) {
         NSString *name = self.selfWebApp[@"name"];
@@ -353,6 +423,14 @@ static CKBezelController * _Nullable gCtrl = nil;
 }
 
 - (void)windowDidResize:(NSNotification *)note {
+    if (self.bezelWindow) {
+        CGSize sz = self.bezelWindow.contentView.bounds.size;
+        if (self.layoutRect.origin.y <= 1.0 && (self.selfWebApp || self.compactMode)) {
+            if (self.layoutRect.origin.x <= 1.0 && fabs(self.layoutRect.size.width - sz.width) < 400.0) {
+                self.layoutRect = CGRectMake(0, 0, sz.width, sz.height);
+            }
+        }
+    }
     [self applyContainerLayout];
 }
 
@@ -523,10 +601,26 @@ static CKBezelController * _Nullable gCtrl = nil;
     });
 }
 
+- (void)applyDarkBackdropToWebView:(WKWebView *)wv dark:(BOOL)dark {
+    if (!wv) return;
+    NSColor *darkBg = [NSColor colorWithSRGBRed:0.071 green:0.075 blue:0.090 alpha:1.0];
+    if (@available(macOS 12.0, *)) {
+        wv.underPageBackgroundColor = dark ? darkBg : NSColor.whiteColor;
+    }
+    @try {
+        [wv setValue:@(!dark) forKey:@"drawsBackground"];
+    } @catch (NSException *ex) {}
+    CKBezelTab *act = [self activeTab];
+    if (act && act.webView == wv && self.pageContainer) {
+        self.pageContainer.layer.backgroundColor = dark ? darkBg.CGColor : NSColor.whiteColor.CGColor;
+    }
+}
+
 - (void)refreshDarkModeAcrossTabs {
     for (CKBezelTab *t in self.tabs) {
         NSURL *u = t.webView.URL ?: [NSURL URLWithString:t.url ?: @""];
         BOOL active = [self isDarkActiveForHost:u.host];
+        [self applyDarkBackdropToWebView:t.webView dark:active];
         [t.webView evaluateJavaScript:CKDarkModeToggleJS(active) completionHandler:nil];
     }
     [self emitPartialState:@{
@@ -581,6 +675,7 @@ static CKBezelController * _Nullable gCtrl = nil;
     wv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     wv.customUserAgent = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
     if (@available(macOS 13.3, *)) wv.inspectable = YES;
+    [self applyDarkBackdropToWebView:wv dark:[self isDarkActiveForHost:u.host]];
 
     CKBezelTab *tab = [CKBezelTab new];
     tab.tabId = [NSString stringWithFormat:@"t%ld", (long)self.nextTabSeq++];
@@ -620,6 +715,8 @@ static CKBezelController * _Nullable gCtrl = nil;
     for (CKBezelTab *t in self.tabs) {
         t.webView.hidden = (t != target);
     }
+    NSURL *tu = target.webView.URL ?: [NSURL URLWithString:target.url ?: @""];
+    [self applyDarkBackdropToWebView:target.webView dark:[self isDarkActiveForHost:tu.host]];
     if (self.bezelWindow && !self.selfWebApp) {
         self.bezelWindow.title = target.title.length ? [NSString stringWithFormat:@"%@ — Clackium", target.title] : @"Clackium";
     }
@@ -762,6 +859,12 @@ static CKBezelController * _Nullable gCtrl = nil;
         return;
     }
     decisionHandler(WKNavigationResponsePolicyAllow);
+}
+
+- (void)webView:(WKWebView *)webView didCommitNavigation:(null_unspecified WKNavigation *)navigation {
+    BOOL active = [self isDarkActiveForHost:webView.URL.host];
+    [self applyDarkBackdropToWebView:webView dark:active];
+    [webView evaluateJavaScript:CKDarkModeToggleJS(active) completionHandler:nil];
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(null_unspecified WKNavigation *)navigation {
@@ -1096,6 +1199,10 @@ static CKBezelController * _Nullable gCtrl = nil;
 
     if ([cmd isEqualToString:@"native.overlay"]) {
         self.overlayOpen = [p[@"open"] boolValue];
+        if (!self.overlayOpen) {
+            self.edgePeekSent = NO;
+            self.edgeBarSent = NO;
+        }
         [self updateZOrder];
         return CKDupJSON(@{@"ok": @YES});
     }
@@ -1510,11 +1617,19 @@ int bezel_app_start(void) {
     bezel_menu_add("View", "devtools", "Web Inspector", "Cmd+Alt+I");
     bezel_menu_add("File", "sync-bridge", "Sync Chrome Logins", "Cmd+Shift+B");
 
-    // In Standalone Web App mode, customize initial window title & slightly sleeker default size
+    // In Standalone Web App mode, keep overlay titleBar + vibrancy + transparency so page renders 100% seamless full-bleed
     if (gCtrl.selfWebApp) {
         NSString *name = gCtrl.selfWebApp[@"name"];
         if ([name isKindOfClass:NSString.class] && name.length) {
-            NSDictionary *opts = @{@"title": name, @"width": @1280, @"height": @840};
+            NSDictionary *opts = @{
+                @"title": name,
+                @"width": @1280,
+                @"height": @840,
+                @"titleBar": @"overlay",
+                @"vibrancy": @"sidebar",
+                @"vibrancyState": @"active",
+                @"transparent": @YES
+            };
             bezel_set_window_options(CKToJSONString(opts).UTF8String);
         }
     }
@@ -1530,6 +1645,10 @@ void bezel_app_shutdown(void) {
     if (gCtrl) {
         [gCtrl.bridgeTimer invalidate];
         gCtrl.bridgeTimer = nil;
+        if (gCtrl.mouseMonitor) {
+            [NSEvent removeMonitor:gCtrl.mouseMonitor];
+            gCtrl.mouseMonitor = nil;
+        }
         [gCtrl saveSettings];
         [gCtrl saveBookmarks];
         [gCtrl saveHistory];

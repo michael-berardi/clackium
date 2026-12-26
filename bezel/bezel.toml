@@ -1,6 +1,6 @@
 [app]
 name = "Clackium"
-version = "0.2.0"
+version = "0.2.1"
 web = "web"
 
 [window]
@@ -14,7 +14,6 @@ transparent = true
 vibrancy = "sidebar"
 vibrancy_state = "active"
 title_bar = "overlay"
-traffic_light_position = [16, 16]
 
 [security]
 capabilities = [
