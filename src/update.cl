@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
-pub const VERSION: &str = "0.3.5";
+pub const VERSION: &str = "0.3.6";
 
 const AGENT: &str = "clackium-update-check";
 const DAY: u64 = 86400;

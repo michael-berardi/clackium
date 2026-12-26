@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.6 — 2026-12-26
+
+- **Smart Dark Mode Shadow DOM & Zero-Flash Transition Freeze:** Hooked open `Element.prototype.attachShadow` for instant Shadow DOM theming, extended `BASE`, `VARS`, `PSEUDO`, and `FREEZE` stylesheets into Shadow Roots via `adoptedStyleSheets` (overriding `.theme--light` custom properties inside portals such as LinkedIn's `#interop-outlet` Messaging box), and committed styles synchronously before double-rAF transition unfreeze so repeated DOM mutations can never trigger white-flash oscillation.
+- **LinkedIn Right-Rail Ad Iframe Blocking:** Added same-origin `about:blank` 300×250 Promoted ad iframe detection to `clackium_shield.m` without touching legitimate embedded frames.
+- **Regression Tests:** Added `tests/darkmode_shadow_flash_test.m` covering late `attachShadow`, rapid transitioned class/style mutations across Shadow DOM and Light DOM, dynamic shadow `<style>` injection, LinkedIn right-rail ad iframe blocking, and clean `setEnabled(false)` restoration.
+
 ## 0.3.5 — 2026-12-26
 
 - **In-App Updater Version Sync Fix:** Read the active desktop version directly from `Info.plist` (`CFBundleShortVersionString`) instead of a hardcoded constant, added pre-download version monotonicity validation in `clackium_updater.m`, and added a build-time version-alignment guard in `scripts/bundle_macos_app.sh` so in-app updates never trigger false version-mismatch aborts.

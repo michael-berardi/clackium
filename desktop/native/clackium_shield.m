@@ -784,6 +784,11 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
 
         "var liPromoRe=/^Promoted(?:[\\s\\u00a0]*[\\u00b7\\u2022|][\\s\\u00a0]*(?:[\\d,.]+[KMBkmb]?[\\s\\u00a0]*followers?|Ad))?$/i;"
         "var sweepLI=function(roots){try{"
+            "document.querySelectorAll('iframe').forEach(function(fr){if(seen.has(fr)||gone(fr))return;var src=String(fr.getAttribute('src')||'');var tit=String(fr.title||fr.getAttribute('aria-label')||'');"
+            "var r=fr.getBoundingClientRect();if(r.width<200||r.width>420||r.height<150||r.height>650)return;"
+            "var isAd=/advertisement|promoted|sponsored/i.test(tit);"
+            "if(!isAd&&(!src||src==='about:blank'||/\\/ad\\b|doubleclick|googlesyndication/i.test(src))){try{var fd=fr.contentDocument;if(fd&&fd.body){var ft=(fd.body.innerText||'').trim();if(/\\bPromoted\\b|\\bAdvertisement\\b/i.test(ft)||fd.querySelector('a[href*=\"/ad/\"],[data-ad],[class*=\"ad-banner\"]'))isAd=true;}}catch(e){}}"
+            "if(isAd){seen.add(fr);hideEl(fr);collapse(fr);count++;}});"
             "document.querySelectorAll('.contextual-sign-in-modal,.modal__overlay,.google-one-tap__module,.google-auth__tnc-container,#sdui-google-one-tap-consent-wrapper,#credential_picker_container').forEach(function(m){"
             "if(m.classList.contains('modal__overlay')&&!m.querySelector('.contextual-sign-in-modal'))return;"
             "if(!gone(m)){hideNag(m);}});"
