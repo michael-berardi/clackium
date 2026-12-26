@@ -533,6 +533,7 @@ fn cmd_cookies(args: &[String]) -> i32 {
                 eprintln!("error: `cookies set` requires --name, --value, and --domain");
                 return 2;
             }
+            let before = jar.cookies.clone();
             jar.set(cookies::Cookie {
                 name,
                 value,
@@ -543,7 +544,7 @@ fn cmd_cookies(args: &[String]) -> i32 {
                 http_only: has_flag(rest, "--http-only", ""),
                 same_site: "Lax".to_string(),
             });
-            if let Err(e) = jar.save(&jpath) {
+            if let Err(e) = save_changes(&mut jar, &jpath, &before) {
                 eprintln!("error: {}", e);
                 return 1;
             }
@@ -552,8 +553,9 @@ fn cmd_cookies(args: &[String]) -> i32 {
         }
         "clear" => {
             let domain = get_flag_val(rest, "--domain", "-d").unwrap_or_default();
+            let before = jar.cookies.clone();
             let removed = jar.clear(&domain);
-            if let Err(e) = jar.save(&jpath) {
+            if let Err(e) = save_changes(&mut jar, &jpath, &before) {
                 eprintln!("error: {}", e);
                 return 1;
             }
@@ -602,8 +604,9 @@ fn cmd_cookies(args: &[String]) -> i32 {
             };
             let domain = get_flag_val(rest, "--domain", "-d").unwrap_or_default();
             let exclude = get_flag_val(rest, "--exclude", "").unwrap_or_default();
+            let before = jar.cookies.clone();
             let merged = jar.merge(&incoming, &domain, &exclude);
-            if let Err(e) = jar.save(&jpath) {
+            if let Err(e) = save_changes(&mut jar, &jpath, &before) {
                 eprintln!("error: {}", e);
                 return 1;
             }

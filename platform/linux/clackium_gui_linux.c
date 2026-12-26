@@ -534,14 +534,19 @@ static void import_cookies(void) {
                     soup_cookie_set_expires(c, t);
                     g_date_time_unref(t);
                 }
-                soup_cookie_set_secure(c, prop_number(o, "secure") != 0);
-                soup_cookie_set_http_only(c, prop_number(o, "http_only") != 0);
+                int is_sec = prop_number(o, "secure") != 0 ? 1 : 0;
+                int is_ho = prop_number(o, "http_only") != 0 ? 1 : 0;
+                soup_cookie_set_secure(c, is_sec);
+                soup_cookie_set_http_only(c, is_ho);
                 char *ss = prop_string(o, "same_site");
+                const char *ss_norm = g_ascii_strcasecmp(ss, "strict") == 0 ? "strict"
+                    : g_ascii_strcasecmp(ss, "lax") == 0 ? "lax" : "";
                 soup_cookie_set_same_site_policy(c, g_ascii_strcasecmp(ss, "strict") == 0 ? SOUP_SAME_SITE_POLICY_STRICT
                     : g_ascii_strcasecmp(ss, "lax") == 0 ? SOUP_SAME_SITE_POLICY_LAX : SOUP_SAME_SITE_POLICY_NONE);
+                if (!jar_imported) jar_imported = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+                char *fp = g_strdup_printf("%s\n%lld\n%d\n%d\n%s", value, (long long)exp, is_sec, is_ho, ss_norm);
+                g_hash_table_replace(jar_imported, cookie_key(name, domain, path), fp);
                 g_free(ss);
-                if (!jar_imported) jar_imported = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-                g_hash_table_add(jar_imported, cookie_key(name, domain, path));
                 webkit_cookie_manager_add_cookie(cm, c, NULL, NULL, NULL);
                 soup_cookie_free(c);
             }
@@ -800,6 +805,20 @@ static void init_state(const char *jar, const char *data_dir, gboolean mirror) {
     g_signal_connect(B.context, "download-started", G_CALLBACK(on_download_started), NULL);
 }
 
+static char *lock_jar_linux(const char *jar_path) {
+    if (!jar_path || !*jar_path) return NULL;
+    char *lock = g_strdup_printf("%s.lock", jar_path);
+    for (int i = 0; i < 400; i++) {
+        int fd = open(lock, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) { close(fd); return lock; }
+        struct stat st;
+        if (stat(lock, &st) == 0 && (time(NULL) - st.st_mtime) > 10) unlink(lock);
+        g_usleep(5000);
+    }
+    g_free(lock);
+    return NULL;
+}
+
 static void export_done(GObject *o, GAsyncResult *r, gpointer loop) {
     GError *e = NULL;
     GList *all = webkit_cookie_manager_get_all_cookies_finish(WEBKIT_COOKIE_MANAGER(o), r, &e);
@@ -807,48 +826,79 @@ static void export_done(GObject *o, GAsyncResult *r, gpointer loop) {
         g_warning("clackium: cannot read cookies: %s", e->message);
         g_clear_error(&e);
     } else {
-        /* The store wins. Jar entries added by others since launch are kept; ones this run
-         * imported and the store no longer has were deleted (sign-out) and stay deleted. */
+        /* Lock the jar, reload on-disk entries, and only overwrite entries that actually
+         * changed in WebKit since import; never clobber newer values written by another process. */
+        char *lock = lock_jar_linux(B.jar_path);
+        if (!lock) {
+            g_list_free_full(all, (GDestroyNotify)soup_cookie_free);
+            g_main_loop_quit(loop);
+            return;
+        }
         JSCValue *old = read_json(B.jar_path);
         gboolean is_object = !old || !jsc_value_is_array(old);
+        JSCValue *prior = !old ? NULL : jsc_value_is_array(old) ? g_object_ref(old) : jsc_value_object_get_property(old, "cookies");
+        GHashTable *disk_map = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+        for (int i = 0; i < array_len(prior); i++) {
+            JSCValue *entry = jsc_value_object_get_property_at_index(prior, i);
+            if (jsc_value_is_object(entry)) {
+                char *name = prop_string(entry, "name"), *domain = prop_string(entry, "domain"), *path = prop_string(entry, "path");
+                g_hash_table_replace(disk_map, cookie_key(name, domain, path), g_object_ref(entry));
+                g_free(name); g_free(domain); g_free(path);
+            }
+            g_object_unref(entry);
+        }
         JSCValue *list = jsc_value_new_array(B.js, G_TYPE_NONE);
         int n = 0;
         GHashTable *stored = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
         for (GList *l = all; l; l = l->next) {
             SoupCookie *c = l->data;
             GDateTime *exp = soup_cookie_get_expires(c);
-            JSCValue *x = jsc_value_new_object(B.js, NULL, NULL);
-#define SET(key, val) do { JSCValue *v_ = (val); jsc_value_object_set_property(x, key, v_); g_object_unref(v_); } while (0)
-            SET("name", jsc_value_new_string(B.js, soup_cookie_get_name(c)));
-            SET("value", jsc_value_new_string(B.js, soup_cookie_get_value(c)));
-            SET("domain", jsc_value_new_string(B.js, soup_cookie_get_domain(c)));
-            SET("path", jsc_value_new_string(B.js, soup_cookie_get_path(c)));
-            SET("expires", jsc_value_new_number(B.js, exp ? (double)g_date_time_to_unix(exp) : 0));
-            SET("secure", jsc_value_new_boolean(B.js, soup_cookie_get_secure(c)));
-            SET("http_only", jsc_value_new_boolean(B.js, soup_cookie_get_http_only(c)));
+            long long exp_s = exp ? (long long)g_date_time_to_unix(exp) : 0;
+            int is_sec = soup_cookie_get_secure(c) ? 1 : 0;
+            int is_ho = soup_cookie_get_http_only(c) ? 1 : 0;
             SoupSameSitePolicy ss = soup_cookie_get_same_site_policy(c);
-            SET("same_site", jsc_value_new_string(B.js, ss == SOUP_SAME_SITE_POLICY_LAX ? "Lax" : ss == SOUP_SAME_SITE_POLICY_STRICT ? "Strict" : ""));
-            g_hash_table_add(stored, cookie_key(soup_cookie_get_name(c), soup_cookie_get_domain(c), soup_cookie_get_path(c)));
+            const char *ss_norm = ss == SOUP_SAME_SITE_POLICY_STRICT ? "strict" : ss == SOUP_SAME_SITE_POLICY_LAX ? "lax" : "";
+            char *key = cookie_key(soup_cookie_get_name(c), soup_cookie_get_domain(c), soup_cookie_get_path(c));
+            char *fp = g_strdup_printf("%s\n%lld\n%d\n%d\n%s", soup_cookie_get_value(c), exp_s, is_sec, is_ho, ss_norm);
+            const char *base_fp = jar_imported ? g_hash_table_lookup(jar_imported, key) : NULL;
+            JSCValue *disk_entry = g_hash_table_lookup(disk_map, key);
+            g_hash_table_add(stored, key);
+            if (base_fp && disk_entry && g_strcmp0(base_fp, fp) == 0) {
+                /* Unchanged in WebKit since import — preserve whatever is on disk now. */
+                jsc_value_object_set_property_at_index(list, n++, disk_entry);
+            } else {
+                JSCValue *x = jsc_value_new_object(B.js, NULL, NULL);
+#define SET(k, val) do { JSCValue *v_ = (val); jsc_value_object_set_property(x, k, v_); g_object_unref(v_); } while (0)
+                SET("name", jsc_value_new_string(B.js, soup_cookie_get_name(c)));
+                SET("value", jsc_value_new_string(B.js, soup_cookie_get_value(c)));
+                SET("domain", jsc_value_new_string(B.js, soup_cookie_get_domain(c)));
+                SET("path", jsc_value_new_string(B.js, soup_cookie_get_path(c)));
+                SET("expires", jsc_value_new_number(B.js, (double)exp_s));
+                SET("secure", jsc_value_new_boolean(B.js, is_sec != 0));
+                SET("http_only", jsc_value_new_boolean(B.js, is_ho != 0));
+                SET("same_site", jsc_value_new_string(B.js, ss == SOUP_SAME_SITE_POLICY_LAX ? "Lax" : ss == SOUP_SAME_SITE_POLICY_STRICT ? "Strict" : ""));
 #undef SET
-            jsc_value_object_set_property_at_index(list, n++, x);
-            g_object_unref(x);
+                jsc_value_object_set_property_at_index(list, n++, x);
+                g_object_unref(x);
+            }
+            g_free(fp);
         }
-        JSCValue *prior = !old ? NULL : jsc_value_is_array(old) ? g_object_ref(old) : jsc_value_object_get_property(old, "cookies");
         double now = (double)(g_get_real_time() / G_USEC_PER_SEC);
         for (int i = 0; i < array_len(prior); i++) {
-            JSCValue *o = jsc_value_object_get_property_at_index(prior, i);
-            if (jsc_value_is_object(o)) {
-                char *name = prop_string(o, "name"), *domain = prop_string(o, "domain"), *path = prop_string(o, "path");
+            JSCValue *entry = jsc_value_object_get_property_at_index(prior, i);
+            if (jsc_value_is_object(entry)) {
+                char *name = prop_string(entry, "name"), *domain = prop_string(entry, "domain"), *path = prop_string(entry, "path");
                 char *key = cookie_key(name, domain, path);
-                double expires = prop_number(o, "expires");
+                double expires = prop_number(entry, "expires");
                 if (!g_hash_table_contains(stored, key) && !(jar_imported && g_hash_table_contains(jar_imported, key)) &&
                     (expires <= 0 || expires > now))
-                    jsc_value_object_set_property_at_index(list, n++, o);
+                    jsc_value_object_set_property_at_index(list, n++, entry);
                 g_free(key); g_free(name); g_free(domain); g_free(path);
             }
-            g_object_unref(o);
+            g_object_unref(entry);
         }
         g_clear_object(&prior);
+        g_hash_table_destroy(disk_map);
         g_hash_table_destroy(stored);
         if (is_object) {
             JSCValue *wrap = jsc_value_new_object(B.js, NULL, NULL);
@@ -858,6 +908,8 @@ static void export_done(GObject *o, GAsyncResult *r, gpointer loop) {
         } else {
             write_json(list, B.jar_path);
         }
+        unlink(lock);
+        g_free(lock);
         g_object_unref(list);
         g_clear_object(&old);
         g_list_free_full(all, (GDestroyNotify)soup_cookie_free);

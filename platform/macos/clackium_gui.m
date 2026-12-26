@@ -848,6 +848,7 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
 @property(nonatomic, strong) NSMutableArray<NSURL *> *closed;
 @property(nonatomic, strong) NSMutableArray<NSURL *> *pendingURLs;
 @property(nonatomic, strong) NSSet<NSString *> *storeCookieKeys;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *storeCookieBaseline;
 @property(nonatomic, strong) NSTimer *downloadTimer;
 @property(nonatomic, copy) NSString *installedVersion;
 @property(nonatomic) BOOL showBookmarks, showFind, showDrawer, showSidebar, showBanner, peek, editing, typed;
@@ -2319,42 +2320,110 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
             dispatch_group_enter(g);
             [cs setCookie:c completionHandler:^{ dispatch_group_leave(g); }];
         }
-        dispatch_group_notify(g, dispatch_get_main_queue(), done);
+        dispatch_group_notify(g, dispatch_get_main_queue(), ^{
+            [cs getAllCookies:^(NSArray<NSHTTPCookie *> *after) {
+                NSMutableDictionary *base = [NSMutableDictionary new];
+                NSMutableSet *nowKeys = [NSMutableSet new];
+                for (NSHTTPCookie *c in after) {
+                    NSString *k = [self cookieKey:c.name domain:c.domain path:c.path];
+                    [nowKeys addObject:k];
+                    NSString *ss = c.sameSitePolicy.length ? c.sameSitePolicy.lowercaseString : @"";
+                    base[k] = @{@"name": c.name, @"value": c.value, @"domain": c.domain, @"path": c.path,
+                                @"expires": @(c.expiresDate ? (long long)c.expiresDate.timeIntervalSince1970 : 0),
+                                @"secure": @((BOOL)c.isSecure), @"http_only": @((BOOL)c.isHTTPOnly), @"same_site": ss};
+                }
+                self.storeCookieBaseline = base;
+                self.storeCookieKeys = nowKeys;
+                if (done) done();
+            }];
+        });
     }];
+}
+
+static NSString *CKLockJarPath(NSString *jarPath) {
+    if (!jarPath.length) return nil;
+    NSString *dir = [jarPath stringByDeletingLastPathComponent];
+    if (dir.length) {
+        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0700} error:nil];
+    }
+    NSString *lockPath = [jarPath stringByAppendingString:@".lock"];
+    const char *lp = lockPath.fileSystemRepresentation;
+    for (int i = 0; i < 400; i++) {
+        int fd = open(lp, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) { close(fd); return lockPath; }
+        struct stat st;
+        if (stat(lp, &st) == 0 && (time(NULL) - st.st_mtime) > 10) unlink(lp);
+        usleep(5000);
+    }
+    return nil;
+}
+
+static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
+    if (!a || !b) return NO;
+    return [a[@"value"] isEqual:b[@"value"]] &&
+           [a[@"expires"] longLongValue] == [b[@"expires"] longLongValue] &&
+           [a[@"secure"] boolValue] == [b[@"secure"] boolValue] &&
+           [a[@"http_only"] boolValue] == [b[@"http_only"] boolValue] &&
+           [[a[@"same_site"] ?: @"" lowercaseString] isEqualToString:[b[@"same_site"] ?: @"" lowercaseString]];
 }
 
 - (void)exportCookies:(void (^)(void))done {
     [self.store.httpCookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *all) {
-        BOOL isObject = NO;
-        NSArray *jar = [self jarCookies:&isObject];
-        if (![NSFileManager.defaultManager fileExistsAtPath:self.jarPath]) isObject = YES;
-        else if (!CKReadJSON(self.jarPath)) { if (done) done(); return; } // never overwrite an unreadable jar
-        NSMutableDictionary *merged = [NSMutableDictionary new];
-        NSMutableArray *order = [NSMutableArray new];
-        void (^put)(NSString *, NSDictionary *) = ^(NSString *k, NSDictionary *d) {
-            if (!merged[k]) [order addObject:k];
-            merged[k] = d;
-        };
-        for (NSDictionary *d in jar)
-            if ([d isKindOfClass:NSDictionary.class] && d[@"name"] && [d[@"domain"] isKindOfClass:NSString.class])
-                put([self cookieKey:d[@"name"] domain:d[@"domain"] path:d[@"path"]], d);
-        NSMutableSet *now = [NSMutableSet new];
-        for (NSHTTPCookie *c in all) {
-            NSString *k = [self cookieKey:c.name domain:c.domain path:c.path];
-            [now addObject:k];
-            NSString *ss = c.sameSitePolicy.length ? c.sameSitePolicy.lowercaseString : @"";
-            put(k, @{@"name": c.name, @"value": c.value, @"domain": c.domain, @"path": c.path,
-                     @"expires": @(c.expiresDate ? (long long)c.expiresDate.timeIntervalSince1970 : 0),
-                     @"secure": @((BOOL)c.isSecure), @"http_only": @((BOOL)c.isHTTPOnly), @"same_site": ss});
+        NSString *lockPath = CKLockJarPath(self.jarPath);
+        if (!lockPath) { if (done) done(); return; }
+        @try {
+            BOOL isObject = NO;
+            NSArray *jar = [self jarCookies:&isObject];
+            if (![NSFileManager.defaultManager fileExistsAtPath:self.jarPath]) isObject = YES;
+            else if (!CKReadJSON(self.jarPath)) return; // never overwrite an unreadable jar
+            NSMutableDictionary *merged = [NSMutableDictionary new];
+            NSMutableArray *order = [NSMutableArray new];
+            void (^put)(NSString *, NSDictionary *) = ^(NSString *k, NSDictionary *d) {
+                if (!merged[k]) [order addObject:k];
+                merged[k] = d;
+            };
+            for (NSDictionary *d in jar)
+                if ([d isKindOfClass:NSDictionary.class] && d[@"name"] && [d[@"domain"] isKindOfClass:NSString.class])
+                    put([self cookieKey:d[@"name"] domain:d[@"domain"] path:d[@"path"]], d);
+            NSMutableSet *now = [NSMutableSet new];
+            NSMutableDictionary *nextBase = [NSMutableDictionary new];
+            NSDictionary *prevBase = self.storeCookieBaseline;
+            BOOL dirty = NO;
+            for (NSHTTPCookie *c in all) {
+                NSString *k = [self cookieKey:c.name domain:c.domain path:c.path];
+                [now addObject:k];
+                NSString *ss = c.sameSitePolicy.length ? c.sameSitePolicy.lowercaseString : @"";
+                NSDictionary *cur = @{@"name": c.name, @"value": c.value, @"domain": c.domain, @"path": c.path,
+                                      @"expires": @(c.expiresDate ? (long long)c.expiresDate.timeIntervalSince1970 : 0),
+                                      @"secure": @((BOOL)c.isSecure), @"http_only": @((BOOL)c.isHTTPOnly), @"same_site": ss};
+                nextBase[k] = cur;
+                // Only write if this cookie was added or modified in WebKit since the last import/export,
+                // or is absent from disk. Never clobber a newer on-disk value with an unchanged WebKit copy.
+                NSDictionary *baseEntry = prevBase[k];
+                if (!baseEntry || !CKCookieDictEqual(baseEntry, cur) || !merged[k]) {
+                    put(k, cur);
+                    dirty = YES;
+                }
+            }
+            // Cookies the site removed during this run (sign-out) leave the jar too.
+            for (NSString *k in self.storeCookieKeys) {
+                if (![now containsObject:k]) {
+                    if (merged[k]) dirty = YES;
+                    [merged removeObjectForKey:k];
+                    [order removeObject:k];
+                }
+            }
+            self.storeCookieKeys = now;
+            self.storeCookieBaseline = nextBase;
+            if (dirty) {
+                NSMutableArray *out = [NSMutableArray new];
+                for (NSString *k in order) if (merged[k]) [out addObject:merged[k]];
+                CKWriteJSON(isObject ? @{@"cookies": out} : (id)out, self.jarPath);
+            }
+        } @finally {
+            unlink(lockPath.fileSystemRepresentation);
+            if (done) done();
         }
-        // Cookies the site removed during this run (sign-out) leave the jar too.
-        for (NSString *k in self.storeCookieKeys)
-            if (![now containsObject:k]) { [merged removeObjectForKey:k]; [order removeObject:k]; }
-        self.storeCookieKeys = now;
-        NSMutableArray *out = [NSMutableArray new];
-        for (NSString *k in order) if (merged[k]) [out addObject:merged[k]];
-        CKWriteJSON(isObject ? @{@"cookies": out} : (id)out, self.jarPath);
-        if (done) done();
     }];
 }
 
