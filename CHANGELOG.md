@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.5 — 2026-12-26
+
+- **In-App Updater Version Sync Fix:** Read the active desktop version directly from `Info.plist` (`CFBundleShortVersionString`) instead of a hardcoded constant, added pre-download version monotonicity validation in `clackium_updater.m`, and added a build-time version-alignment guard in `scripts/bundle_macos_app.sh` so in-app updates never trigger false version-mismatch aborts.
+- **Smart Dark Mode Fixes (LinkedIn & SPA/CDN Sites):** Expanded cross-origin CSS variable token discovery (`--color-background-*`, `--color-surface-*`, `--color-canvas-*`, `--color-text-*`), added `::before`/`::after` solid light backdrop darkening (fixing full-bleed beige pseudo-element sections on LinkedIn), added dynamic `<style>` injection and SPA root-wrapper re-checks so late-styled canvases never split light against dark cards, and enforced legible light placeholder contrast (`data-ck-ph`) on dark-surface inputs.
+- **LinkedIn Promoted Feed Blocking & Background-Tab Ad Shield:** Upgraded `clackium_shield.m` with a dedicated `sweepLI` pass running on every DOM sweep for both classic Voyager and 2026 SDUI promoted feed posts (`Promoted · N followers` / `Promoted`, including infinite scroll) without affecting normal posts mentioning the word, and added a `visibilitychange` sweep trigger for background tabs.
+
 ## 0.3.4 — 2026-12-26
 
 - **Direct iCloud Keychain Passkeys & Apple Web Browser Provisioning:**

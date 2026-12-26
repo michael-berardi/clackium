@@ -16,6 +16,14 @@ done
 
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' clack.toml | head -1)"
 [ -n "$version" ] || { echo "bundle_macos_app: no version in clack.toml" >&2; exit 1; }
+for vf in clack.headless.toml desktop/bezel.toml; do
+  fv="$(sed -n 's/^version = "\(.*\)"/\1/p' "$vf" | head -1)"
+  [ "$fv" = "$version" ] || { echo "bundle_macos_app: version drift in $vf ($fv != $version)" >&2; exit 1; }
+done
+for sf in src/main.cl src/update.cl; do
+  grep -q "VERSION: &str = \"$version\"" "$sf" || { echo "bundle_macos_app: version drift in $sf (!= $version)" >&2; exit 1; }
+done
+grep -q "CKFallbackVersion = @\"$version\"" desktop/native/clackium_bezel.m || { echo "bundle_macos_app: version drift in desktop/native/clackium_bezel.m (!= $version)" >&2; exit 1; }
 
 repository="$(sed -n 's/^repository = "\(.*\)"/\1/p' clack.toml | head -1)"
 

@@ -305,6 +305,13 @@ void CKUpdaterInstallAndRelaunch(NSString *repo, NSString *version,
         dispatch_async(dispatch_get_main_queue(), ^{ onError(@"Invalid release version"); });
         return;
     }
+    NSString *runningVer = [NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] isKindOfClass:NSString.class] ? NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] : @"0.0.0";
+    if (!CKUpdaterIsNewer(cleanVer, runningVer)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            onError([NSString stringWithFormat:@"Already running Clackium v%@", runningVer]);
+        });
+        return;
+    }
 
     dispatch_async(dispatch_get_main_queue(), ^{
         onStatus(@"downloading", 0.04, [NSString stringWithFormat:@"Preparing Clackium v%@…", cleanVer]);
@@ -398,9 +405,12 @@ void CKUpdaterInstallAndRelaunch(NSString *repo, NSString *version,
                     }
                     NSDictionary *stagedPlist = [NSDictionary dictionaryWithContentsOfFile:[stagedApp stringByAppendingPathComponent:@"Contents/Info.plist"]];
                     NSString *stagedVer = [stagedPlist[@"CFBundleShortVersionString"] isKindOfClass:NSString.class] ? stagedPlist[@"CFBundleShortVersionString"] : @"";
-                    NSString *curVer = [NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] isKindOfClass:NSString.class] ? NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] : @"0.0.0";
-                    if (![stagedVer isEqualToString:cleanVer] || !CKUpdaterIsNewer(stagedVer, curVer)) {
-                        fail(@"Unpacked update version mismatch — aborted safely");
+                    if (![stagedVer isEqualToString:cleanVer]) {
+                        fail([NSString stringWithFormat:@"Unpacked update version mismatch (expected %@, got %@) — aborted safely", cleanVer, stagedVer.length ? stagedVer : @"unknown"]);
+                        return;
+                    }
+                    if (!CKUpdaterIsNewer(stagedVer, runningVer)) {
+                        fail([NSString stringWithFormat:@"Already running Clackium v%@", runningVer]);
                         return;
                     }
 

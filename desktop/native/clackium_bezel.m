@@ -74,7 +74,16 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKVersion = @"0.3.3";
+static NSString *const CKFallbackVersion = @"0.3.5";
+static NSString *CKCurrentVersion(void) {
+    static NSString *cached = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *v = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"];
+        cached = ([v isKindOfClass:NSString.class] && v.length > 0) ? [v copy] : CKFallbackVersion;
+    });
+    return cached;
+}
 static NSString *const CKDefaultRepo = @"michael-berardi/clackium";
 static NSString *const CKBridgeExtensionId = @"olmfodaelmnacdidmenfknoojoifchbl";
 
@@ -506,7 +515,7 @@ static CKBezelController * _Nullable gCtrl = nil;
     } mutableCopy];
     _updateState = [@{
         @"available": @NO,
-        @"latest": CKVersion,
+        @"latest": CKCurrentVersion(),
         @"notes": @"",
         @"autoUpdate": @NO,
         @"checking": @NO,
@@ -2634,7 +2643,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
 
 - (NSDictionary *)fullSnapshot {
     NSMutableDictionary *m = [@{
-        @"version": CKVersion,
+        @"version": CKCurrentVersion(),
         @"mode": self.selfWebApp ? @"webapp" : @"browser",
         @"appearance": self.systemIsDark ? @"dark" : @"light",
         @"compact": @(self.compactMode),
@@ -2948,12 +2957,12 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         [self emitPartialState:@{@"update": [self.updateState copy]}];
     }
     __weak CKBezelController *wself = self;
-    CKUpdaterCheckLatest(CKDefaultRepo, CKVersion, force, ^(NSDictionary *res) {
+    CKUpdaterCheckLatest(CKDefaultRepo, CKCurrentVersion(), force, ^(NSDictionary *res) {
         CKBezelController *st = wself;
         if (!st) return;
         st.updateState[@"checking"] = @NO;
         st.updateState[@"available"] = res[@"available"] ?: @NO;
-        st.updateState[@"latest"] = res[@"latest"] ?: CKVersion;
+        st.updateState[@"latest"] = res[@"latest"] ?: CKCurrentVersion();
         st.updateState[@"notes"] = res[@"notes"] ?: @"";
         st.updateState[@"status"] = res[@"status"] ?: @"Up to date";
         [st emitPartialState:@{@"update": [st.updateState copy]}];
