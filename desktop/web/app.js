@@ -5,7 +5,7 @@
   let mirror = window.__bezelMirror === true || !bz;
 
   const state = {
-    version: '', mode: 'browser', webapp: null, appearance: 'dark', compact: false, privateMode: false, homepage: '',
+    version: '', mode: 'browser', webapp: null, appearance: 'dark', compact: false, fullscreen: false, privateMode: false, homepage: '', windowLights: null,
     shield: { enabled: false, ruleCount: 0, disabledHosts: [] },
     darkMode: { mode: 'auto', systemDark: true, effectiveOn: false, disabledHosts: [] },
     bridge: { connected: false, hostInstalled: false, cookieCount: 0, syncing: false, lastError: '' },
@@ -74,7 +74,7 @@
     if (res) apply(res);
     return res;
   }
-  const KEYS = ['version', 'mode', 'webapp', 'appearance', 'compact', 'privateMode', 'homepage', 'tabs', 'activeTabId', 'bookmarks', 'history', 'downloads', 'webapps'];
+  const KEYS = ['version', 'mode', 'webapp', 'appearance', 'compact', 'fullscreen', 'privateMode', 'homepage', 'windowLights', 'tabs', 'activeTabId', 'bookmarks', 'history', 'downloads', 'webapps'];
   const MERGED = ['shield', 'darkMode', 'bridge', 'update', 'passwords'];
   function apply(patch) {
     if (!patch) return;
@@ -220,6 +220,11 @@
     document.documentElement.dataset.appearance = state.appearance === 'light' ? 'light' : 'dark';
     b.classList.toggle('webapp', state.mode === 'webapp');
     b.classList.toggle('compact', !!state.compact);
+    b.classList.toggle('fullscreen', !!state.fullscreen);
+    if (state.windowLights) {
+      if (Number.isFinite(state.windowLights.cy)) document.documentElement.style.setProperty('--lights-cy', state.windowLights.cy + 'px');
+      if (Number.isFinite(state.windowLights.right)) document.documentElement.style.setProperty('--lights-right', state.windowLights.right + 'px');
+    }
     b.classList.toggle('peek', ui.peek);
     b.classList.toggle('bar-open', ui.appbar || (state.mode === 'webapp' && !!ui.popover));
     if (!state.compact && ui.peek) { ui.peek = false; syncOverlay(); }
@@ -1131,7 +1136,7 @@ bookmarks() {
       { id: 't3', title: 'Google', url: 'https://www.google.com/', host: 'www.google.com', loading: false, progress: 1, canGoBack: false, canGoForward: false, favicon: '', blockedCount: 3, installableApp: null }
     ];
     return {
-      version: '0.2.8', mode: 'browser', appearance: 'dark', compact: false, tabs, activeTabId: 't1',
+      version: '0.2.9', mode: 'browser', appearance: 'dark', compact: false, tabs, activeTabId: 't1',
       webapp: null,
       shield: { enabled: true, ruleCount: 148, disabledHosts: [] },
       darkMode: { mode: 'auto', systemDark: true, effectiveOn: true, disabledHosts: [] },

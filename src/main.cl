@@ -21,7 +21,7 @@ mod webapp;
 
 use serde_json::{json, Value};
 
-const VERSION: &str = "0.2.8";
+const VERSION: &str = "0.2.9";
 
 fn print_help() {
     println!("Clackium {} — fast native browser in Clack (desktop + headless QA/agent engine)", VERSION);

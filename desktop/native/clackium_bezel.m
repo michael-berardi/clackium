@@ -67,7 +67,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKVersion = @"0.2.8";
+static NSString *const CKVersion = @"0.2.9";
 static NSString *const CKDefaultRepo = @"michael-berardi/clackium";
 static NSString *const CKBridgeExtensionId = @"olmfodaelmnacdidmenfknoojoifchbl";
 
@@ -445,7 +445,7 @@ static CKBezelController * _Nullable gCtrl = nil;
     _configuredControllers = [NSHashTable weakObjectsHashTable];
     _nextTabSeq = 1;
     _canvasVisible = YES;
-    _layoutRect = CGRectMake(236, 0, 1204, 920);
+    _layoutRect = CGRectMake(256, 0, 1184, 920);
     _layoutRadius = 0.0;
     _shieldEnabled = YES;
     _shieldDisabledHosts = [NSMutableSet new];
@@ -822,7 +822,7 @@ static CKBezelController * _Nullable gCtrl = nil;
     if (self.selfWebApp || self.compactMode) {
         self.layoutRect = CGRectMake(0, 0, root.bounds.size.width, root.bounds.size.height);
     } else {
-        CGFloat sw = 236.0;
+        CGFloat sw = 256.0;
         self.layoutRect = CGRectMake(sw, 0, MAX(0, root.bounds.size.width - sw), root.bounds.size.height);
     }
     self.layoutRadius = 0.0;
@@ -904,7 +904,7 @@ static CKBezelController * _Nullable gCtrl = nil;
                     if (s.cornerOpen) [s setCornerOpenAnimated:NO];
                     [s syncTrafficLightVisibility];
                     bezel_emit_event_to("main", "edge", "{\"kind\":\"peek\",\"open\":true}");
-                } else if (s.edgePeekSent && (mx > 258 || mx < -2 || my < 0 || my > bounds.size.height)) {
+                } else if (s.edgePeekSent && (mx > 278 || mx < -2 || my < 0 || my > bounds.size.height)) {
                     s.edgePeekSent = NO;
                     [s syncTrafficLightVisibility];
                     bezel_emit_event_to("main", "edge", "{\"kind\":\"peek\",\"open\":false}");
@@ -927,7 +927,7 @@ static CKBezelController * _Nullable gCtrl = nil;
             BOOL onLights = (mx >= 14 && mx <= 84 && my >= 12 && my <= 36 && ((!s.selfWebApp && !s.compactMode) || s.cornerOpen || s.edgePeekSent));
             if (onLights) return ev;
             if (s.overlayOpen && (s.edgePeekSent || s.edgeBarSent)) {
-                BOOL overPage = (s.edgePeekSent && mx > 248.0) || (s.edgeBarSent && my > 56.0);
+                BOOL overPage = (s.edgePeekSent && mx > 268.0) || (s.edgeBarSent && my > 56.0);
                 if (overPage) {
                     s.edgePeekSent = NO;
                     s.edgeBarSent = NO;
@@ -973,7 +973,7 @@ static CKBezelController * _Nullable gCtrl = nil;
             NSPoint pt = ev.locationInWindow;
             CGFloat mx = pt.x;
             CGFloat my = bounds.size.height - pt.y;
-            BOOL overPage = (s.edgePeekSent && mx > 244.0) || (s.edgeBarSent && my > 56.0);
+            BOOL overPage = (s.edgePeekSent && mx > 264.0) || (s.edgeBarSent && my > 56.0);
             if (overPage) {
                 s.edgePeekSent = NO;
                 s.edgeBarSent = NO;
@@ -1012,6 +1012,25 @@ static CKBezelController * _Nullable gCtrl = nil;
     }
 }
 
+- (NSDictionary *)windowLightsMetrics {
+    CGFloat cy = 26.0, right = 79.0;
+    NSWindow *w = self.bezelWindow;
+    if (w && !self.inFullScreen && !(w.styleMask & NSWindowStyleMaskFullScreen)) {
+        NSButton *closeBtn = [w standardWindowButton:NSWindowCloseButton];
+        NSButton *zoomBtn = [w standardWindowButton:NSWindowZoomButton];
+        CGFloat h = w.frame.size.height;
+        if (closeBtn && zoomBtn && h > 0) {
+            NSRect cr = [closeBtn convertRect:closeBtn.bounds toView:nil];
+            NSRect zr = [zoomBtn convertRect:zoomBtn.bounds toView:nil];
+            CGFloat c = h - NSMidY(cr);
+            CGFloat r = NSMaxX(zr);
+            if (c >= 12.0 && c <= 44.0) cy = round(c * 2.0) / 2.0;
+            if (r >= 50.0 && r <= 120.0) right = round(r * 2.0) / 2.0;
+        }
+    }
+    return @{@"cy": @(cy), @"right": @(right)};
+}
+
 - (void)windowWillEnterFullScreen:(NSNotification *)note {
     self.inFullScreen = YES;
     self.cornerOpen = NO;
@@ -1019,6 +1038,7 @@ static CKBezelController * _Nullable gCtrl = nil;
         self.bezelWindow.toolbar = nil;
     }
     [self applyContainerLayout];
+    [self emitPartialState:@{@"fullscreen": @YES}];
 }
 
 - (void)windowDidExitFullScreen:(NSNotification *)note {
@@ -1030,6 +1050,7 @@ static CKBezelController * _Nullable gCtrl = nil;
     }
     [self syncTrafficLightVisibility];
     [self applyContainerLayout];
+    [self emitPartialState:@{@"fullscreen": @NO, @"windowLights": [self windowLightsMetrics]}];
 }
 
 - (void)windowDidResize:(NSNotification *)note {
@@ -2403,6 +2424,8 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         @"mode": self.selfWebApp ? @"webapp" : @"browser",
         @"appearance": self.systemIsDark ? @"dark" : @"light",
         @"compact": @(self.compactMode),
+        @"fullscreen": @(self.inFullScreen),
+        @"windowLights": [self windowLightsMetrics],
         @"privateMode": @(self.privateMode),
         @"homepage": self.homepage ?: @"",
         @"shield": [self shieldSnapshot],

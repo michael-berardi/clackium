@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.9 — 2026-12-26
+
+- **Sidebar header alignment & reclaimed space:** Vertically centered Back, Forward, Reload, Downloads, and Toggle Sidebar dead-on with the macOS stoplight buttons (`--lights-cy`, dynamically synced from AppKit `standardWindowButton` metrics) in both Docked and Compact Hover-Peek modes, added a clean 14px gap past the green stoplight button, and tightened vertical rhythm above the address pill and tab list.
+
 ## 0.2.8 — 2026-12-26
 
 - **Liquid Glass Start Page Update Indicator & Smooth One-Click Self-Updater:** Added an Antigravity-style Liquid Glass "Update Available" capsule on the Clackium Start Page with one-click **Update & Relaunch**, live streaming download progress (`NSURLSessionDownloadDelegate`), strict SHA-256 checksum + `codesign --verify --deep --strict` verification, atomic `.app` swap with durable rollback, automatic standalone Web App refresh, and instant `NSWorkspace` relaunch.
