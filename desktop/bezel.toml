@@ -1,6 +1,6 @@
 [app]
 name = "Clackium"
-version = "0.2.7"
+version = "0.2.8"
 web = "web"
 
 [window]
@@ -45,9 +45,11 @@ c_sources = [
     "native/clackium_darkmode.m",
     "native/clackium_webapps.m",
     "native/clackium_passkeys.m",
+    "native/clackium_updater.m",
+    "native/clackium_favicons.m",
     "native/clackium_bezel.m"
 ]
-macos_frameworks = ["Cocoa", "WebKit", "JavaScriptCore", "QuartzCore", "Security", "CoreFoundation", "AuthenticationServices", "LocalAuthentication"]
+macos_frameworks = ["Cocoa", "WebKit", "JavaScriptCore", "QuartzCore", "CoreImage", "Security", "CoreFoundation", "AuthenticationServices", "LocalAuthentication"]
 link_libs = ["sqlite3"]
 
 [updates]

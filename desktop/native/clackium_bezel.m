@@ -6,6 +6,7 @@
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreImage/CoreImage.h>
 #import <CommonCrypto/CommonDigest.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -26,6 +27,7 @@ extern BOOL CKIsSystemDark(NSAppearance * _Nullable appearance);
 extern NSString *CKDarkModeToggleJS(BOOL enabled);
 extern WKUserScript *CKDarkModeUserScript(BOOL systemDark, BOOL enabledForHost);
 extern WKUserScript *CKDarkModeUserScriptWithHint(BOOL systemDark, BOOL enabledForHost, BOOL knownNativeDark);
+extern WKUserScript *CKDarkModeUserScriptWithConfig(BOOL globalEnabled, NSSet<NSString *> * _Nullable disabledHosts, NSSet<NSString *> * _Nullable knownNativeHosts);
 
 extern NSDictionary * _Nullable CKWebAppDetectSelfConfig(void);
 extern WKUserScript *CKWebAppDetectorUserScript(void);
@@ -39,12 +41,33 @@ extern WKUserScript *CKAutofillUserScript(void);
 extern void CKHandlePasskeyMessage(NSDictionary *msg, WKWebView *webView, WKFrameInfo * _Nullable frameInfo, NSWindow * _Nullable window);
 extern void CKHandleAutofillMessage(NSDictionary *msg, WKWebView *webView, WKFrameInfo * _Nullable frameInfo);
 extern NSInteger CKPasskeyCount(void);
+extern void CKUpdaterCheckLatest(NSString *repo, NSString *currentVersion, BOOL force, void (^completion)(NSDictionary *result));
+extern void CKUpdaterSkipVersion(NSString *version);
+extern NSString * _Nullable CKFaviconNormalizeHost(NSString * _Nullable raw);
+extern NSString * _Nullable CKFaviconCachedForHost(NSString * _Nullable host);
+extern NSString * _Nullable CKFaviconCachedForURL(NSString * _Nullable urlStr);
+extern void CKFaviconResolveForHost(NSString * _Nullable rawHost, NSString * _Nullable originURL, NSArray<NSString *> * _Nullable pageCandidates, BOOL forceRefresh, void (^completion)(NSString * _Nullable dataUrl));
+extern void CKFaviconPrefetchForURL(NSString *urlStr, void (^completion)(NSString * _Nullable dataUrl));
+extern void CKUpdaterInstallAndRelaunch(NSString *repo, NSString *version, void (^onStatus)(NSString *stage, double progress, NSString *status), void (^onBeforeRelaunch)(void), void (^onError)(NSString *errMsg));
+
+static NSString *CKSafariUserAgent(void) {
+static NSString *ua = nil;
+static dispatch_once_t onceToken;
+dispatch_once(&onceToken, ^{
+NSString *ver = @"18.4";
+NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:@"/Applications/Safari.app/Contents/Info.plist"];
+NSString *shortVer = [plist[@"CFBundleShortVersionString"] isKindOfClass:NSString.class] ? plist[@"CFBundleShortVersionString"] : nil;
+if (shortVer.length) ver = shortVer;
+ua = [NSString stringWithFormat:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/%@ Safari/605.1.15", ver];
+});
+return ua;
+}
 extern NSInteger CKPasswordTotalCount(void);
 extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKVersion = @"0.2.7";
+static NSString *const CKVersion = @"0.2.8";
 static NSString *const CKDefaultRepo = @"michael-berardi/clackium";
 static NSString *const CKBridgeExtensionId = @"olmfodaelmnacdidmenfknoojoifchbl";
 
@@ -162,6 +185,11 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
 // untouched to WebKit. Physical discrete scroll-wheel mice get native 120Hz cursor-targeted pixel
 // interpolation with a low-speed floor so macOS HID acceleration never feels stuck or choppy.
 @interface CKWebView : WKWebView
+@property(nonatomic, copy, nullable) NSString *ctxLinkURL;
+@property(nonatomic, copy, nullable) NSString *ctxImageURL;
+@property(nonatomic, copy, nullable) void (^onCtxOpenNewTab)(NSString *url);
+@property(nonatomic, copy, nullable) void (^onCtxOpenPrivate)(NSString *url);
+@property(nonatomic, copy, nullable) void (^onCtxSaveImage)(NSString *url);
 - (void)stopSmoothScroll;
 @end
 
@@ -270,6 +298,46 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
         [self stopSmoothScroll];
     }
 }
+
+- (void)willOpenMenu:(NSMenu *)menu withEvent:(NSEvent *)event {
+    [super willOpenMenu:menu withEvent:event];
+    NSString *link = self.ctxLinkURL;
+    NSString *img = self.ctxImageURL;
+    NSInteger idx = 0;
+    if (link.length && ([link hasPrefix:@"http://"] || [link hasPrefix:@"https://"])) {
+        NSMenuItem *openTab = [[NSMenuItem alloc] initWithTitle:@"Open Link in New Tab" action:@selector(ckCtxOpenTab:) keyEquivalent:@""];
+        openTab.target = self;
+        openTab.representedObject = link;
+        [menu insertItem:openTab atIndex:idx++];
+        NSMenuItem *openPriv = [[NSMenuItem alloc] initWithTitle:@"Open Link in Private Window" action:@selector(ckCtxOpenPrivate:) keyEquivalent:@""];
+        openPriv.target = self;
+        openPriv.representedObject = link;
+        [menu insertItem:openPriv atIndex:idx++];
+        [menu insertItem:[NSMenuItem separatorItem] atIndex:idx++];
+    }
+    if (img.length && ([img hasPrefix:@"http://"] || [img hasPrefix:@"https://"])) {
+        NSMenuItem *saveImg = [[NSMenuItem alloc] initWithTitle:@"Save Image to Downloads" action:@selector(ckCtxSaveImage:) keyEquivalent:@""];
+        saveImg.target = self;
+        saveImg.representedObject = img;
+        [menu insertItem:saveImg atIndex:idx++];
+        if (!link.length) [menu insertItem:[NSMenuItem separatorItem] atIndex:idx++];
+    }
+}
+
+- (void)ckCtxOpenTab:(NSMenuItem *)sender {
+    NSString *u = [sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : nil;
+    if (u.length && self.onCtxOpenNewTab) self.onCtxOpenNewTab(u);
+}
+
+- (void)ckCtxOpenPrivate:(NSMenuItem *)sender {
+    NSString *u = [sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : nil;
+    if (u.length && self.onCtxOpenPrivate) self.onCtxOpenPrivate(u);
+}
+
+- (void)ckCtxSaveImage:(NSMenuItem *)sender {
+    NSString *u = [sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : nil;
+    if (u.length && self.onCtxSaveImage) self.onCtxSaveImage(u);
+}
 @end
 
 // ---- Tab Model ----
@@ -283,6 +351,9 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
 @property(nonatomic) BOOL loading;
 @property(nonatomic) double progress;
 @property(nonatomic) NSInteger blockedCount;
+@property(nonatomic) NSUInteger navGen;
+@property(nonatomic) BOOL pageReady;
+@property(nonatomic) BOOL darkVeiled;
 @property(nonatomic, strong, nullable) NSDictionary *installableApp;
 @end
 
@@ -315,6 +386,7 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
 @property(nonatomic) BOOL edgePeekSent;
 @property(nonatomic) BOOL edgeBarSent;
 @property(nonatomic) BOOL cornerOpen;
+@property(nonatomic) BOOL lightsHovered;
 @property(nonatomic) BOOL inFullScreen;
 @property(nonatomic, strong, nullable) NSToolbar *unifiedToolbar;
 @property(nonatomic, strong) NSMutableArray<NSWindow *> *popupWindows;
@@ -410,6 +482,9 @@ static CKBezelController * _Nullable gCtrl = nil;
         @"autoUpdate": @NO,
         @"checking": @NO,
         @"installing": @NO,
+        @"stage": @"",
+        @"progress": @0,
+        @"error": @"",
         @"status": @""
     } mutableCopy];
     [self loadPersistedData];
@@ -574,6 +649,26 @@ static CKBezelController * _Nullable gCtrl = nil;
     [self scheduleSettingsSave];
 }
 
+- (void)updateTrafficLightsTint {
+    NSWindow *w = self.bezelWindow;
+    if (!w) return;
+    static CIFilter *grayFilter = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        grayFilter = [CIFilter filterWithName:@"CIColorControls"];
+        [grayFilter setDefaults];
+        [grayFilter setValue:@(0.0) forKey:kCIInputSaturationKey];
+        [grayFilter setValue:@(0.06) forKey:kCIInputBrightnessKey];
+    });
+    for (NSWindowButton b = NSWindowCloseButton; b <= NSWindowZoomButton; b++) {
+        NSButton *btn = [w standardWindowButton:b];
+        if (!btn) continue;
+        btn.wantsLayer = YES;
+        btn.contentFilters = self.lightsHovered ? @[] : (grayFilter ? @[grayFilter] : @[]);
+        if (!btn.hidden) btn.alphaValue = self.lightsHovered ? 1.0 : 0.72;
+    }
+}
+
 - (void)setTrafficLightsVisible:(BOOL)visible {
     NSWindow *w = self.bezelWindow;
     if (!w) return;
@@ -581,14 +676,15 @@ static CKBezelController * _Nullable gCtrl = nil;
         NSButton *btn = [w standardWindowButton:b];
         if (!btn) continue;
         btn.hidden = !visible;
-        btn.alphaValue = visible ? 1.0 : 0.0;
+        btn.alphaValue = visible ? (self.lightsHovered ? 1.0 : 0.72) : 0.0;
     }
+    if (visible) [self updateTrafficLightsTint];
 }
 
 - (void)syncTrafficLightVisibility {
     if (self.inFullScreen) return;
     BOOL wantsAlways = (!self.selfWebApp && !self.compactMode);
-    [self setTrafficLightsVisible:(wantsAlways || self.cornerOpen)];
+    [self setTrafficLightsVisible:(wantsAlways || self.cornerOpen || self.edgePeekSent)];
 }
 
 - (void)setCornerOpenAnimated:(BOOL)open {
@@ -735,9 +831,8 @@ static CKBezelController * _Nullable gCtrl = nil;
     container.wantsLayer = YES;
     container.layer.masksToBounds = YES;
     container.layer.cornerRadius = 0.0;
-    container.layer.backgroundColor = [self effectiveDarkModeGlobal]
-        ? [NSColor colorWithSRGBRed:0.071 green:0.075 blue:0.090 alpha:1.0].CGColor
-        : NSColor.whiteColor.CGColor;
+    // Keep pageContainer clear so Bezel's native macOS gray Liquid Glass vibrancy backdrop shows during page loads/transitions (never white!).
+    container.layer.backgroundColor = NSColor.clearColor.CGColor;
     [root addSubview:container positioned:NSWindowAbove relativeTo:self.chromeWebView];
     self.pageContainer = container;
     if (!self.chromeWebView) {
@@ -782,15 +877,20 @@ static CKBezelController * _Nullable gCtrl = nil;
             CGFloat mx = pt.x;
             CGFloat my = bounds.size.height - pt.y;
 
-            if (!s.inFullScreen && (s.selfWebApp || s.compactMode)) {
-                if (!s.cornerOpen && mx >= 0 && mx <= 104 && my >= 0 && my <= 16) {
-                    [s setCornerOpenAnimated:YES];
-                } else if (s.cornerOpen && (mx > 118 || my > 56 || mx < -2 || my < -2)) {
-                    [s setCornerOpenAnimated:NO];
-                }
+            BOOL overLights = (mx >= 10 && mx <= 86 && my >= 8 && my <= 38);
+            if (overLights != s.lightsHovered) {
+                s.lightsHovered = overLights;
+                [s updateTrafficLightsTint];
             }
 
             if (s.selfWebApp) {
+                if (!s.inFullScreen) {
+                    if (!s.cornerOpen && mx >= 0 && mx <= 104 && my >= 0 && my <= 16) {
+                        [s setCornerOpenAnimated:YES];
+                    } else if (s.cornerOpen && (mx > 118 || my > 56 || mx < -2 || my < -2)) {
+                        [s setCornerOpenAnimated:NO];
+                    }
+                }
                 if (!s.edgeBarSent && !s.overlayOpen && my >= 0 && my <= 8 && mx >= 112 && mx <= bounds.size.width - 16) {
                     s.edgeBarSent = YES;
                     bezel_emit_event_to("main", "edge", "{\"kind\":\"appbar\",\"open\":true}");
@@ -799,11 +899,14 @@ static CKBezelController * _Nullable gCtrl = nil;
                     bezel_emit_event_to("main", "edge", "{\"kind\":\"appbar\",\"open\":false}");
                 }
             } else if (s.compactMode) {
-                if (!s.edgePeekSent && !s.overlayOpen && mx >= 0 && mx <= 10 && my >= 52 && my <= bounds.size.height) {
+                if (!s.edgePeekSent && !s.overlayOpen && mx >= 0 && mx <= 12 && my >= 0 && my <= bounds.size.height) {
                     s.edgePeekSent = YES;
+                    if (s.cornerOpen) [s setCornerOpenAnimated:NO];
+                    [s syncTrafficLightVisibility];
                     bezel_emit_event_to("main", "edge", "{\"kind\":\"peek\",\"open\":true}");
                 } else if (s.edgePeekSent && (mx > 258 || mx < -2 || my < 0 || my > bounds.size.height)) {
                     s.edgePeekSent = NO;
+                    [s syncTrafficLightVisibility];
                     bezel_emit_event_to("main", "edge", "{\"kind\":\"peek\",\"open\":false}");
                 }
             }
@@ -821,7 +924,7 @@ static CKBezelController * _Nullable gCtrl = nil;
             NSPoint pt = ev.locationInWindow;
             CGFloat mx = pt.x;
             CGFloat my = bounds.size.height - pt.y;
-            BOOL onLights = (mx >= 14 && mx <= 84 && my >= 12 && my <= 36 && ((!s.selfWebApp && !s.compactMode) || s.cornerOpen));
+            BOOL onLights = (mx >= 14 && mx <= 84 && my >= 12 && my <= 36 && ((!s.selfWebApp && !s.compactMode) || s.cornerOpen || s.edgePeekSent));
             if (onLights) return ev;
             if (s.overlayOpen && (s.edgePeekSent || s.edgeBarSent)) {
                 BOOL overPage = (s.edgePeekSent && mx > 248.0) || (s.edgeBarSent && my > 56.0);
@@ -950,7 +1053,7 @@ static CKBezelController * _Nullable gCtrl = nil;
     CGFloat y = MAX(0, self.layoutRect.origin.y);
     CGFloat w = MAX(0, self.layoutRect.size.width);
     CGFloat h = MAX(0, self.layoutRect.size.height);
-    if (self.cornerOpen && !self.inFullScreen && (self.selfWebApp || self.compactMode) && y < 44.0) {
+    if (self.cornerOpen && !self.edgePeekSent && !self.inFullScreen && self.selfWebApp && y < 44.0) {
         CGFloat push = 44.0 - y;
         y = 44.0;
         h = MAX(0, h - push);
@@ -1178,10 +1281,14 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         self.shieldRuleList = list;
         self.shieldLookupDone = YES;
         [self logBoot:@"shield_ready"];
+        NSHashTable<WKUserContentController *> *seen = [NSHashTable weakObjectsHashTable];
         for (CKBezelTab *t in self.tabs) {
             WKUserContentController *ucc = t.webView.configuration.userContentController;
+            if (!ucc || [seen containsObject:ucc]) continue;
+            [seen addObject:ucc];
             [ucc removeAllContentRuleLists];
             if (self.shieldEnabled && list) [ucc addContentRuleList:list];
+            [self installUserScriptsOnController:ucc];
         }
         void (^cb)(void) = self.onShieldReady;
         self.onShieldReady = nil;
@@ -1190,26 +1297,104 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     });
 }
 
+- (CKBezelTab * _Nullable)tabForWebView:(WKWebView * _Nullable)wv {
+    if (!wv) return nil;
+    for (CKBezelTab *t in self.tabs) {
+        if (t.webView == wv) return t;
+    }
+    return nil;
+}
+
 - (void)applyDarkBackdropToWebView:(WKWebView *)wv dark:(BOOL)dark {
     if (!wv) return;
+    CKBezelTab *tab = [self tabForWebView:wv];
+    BOOL ready = tab ? tab.pageReady : (wv.URL != nil && ![wv.URL.absoluteString isEqualToString:@"about:blank"] && !wv.isLoading);
+    NSColor *darkBg = [NSColor colorWithSRGBRed:0.071 green:0.075 blue:0.090 alpha:1.0];
+    if (@available(macOS 12.0, *)) {
+        wv.underPageBackgroundColor = ready ? (dark ? darkBg : NSColor.whiteColor) : NSColor.clearColor;
+    }
+    // Keep drawsBackground=NO while navigating/loading so WebKit NEVER paints a white flash on link clicks or process swaps;
+    // restore drawsBackground=YES only after the dark/ready frame has painted so scrolling uses the opaque fast path.
+    @try {
+        [wv setValue:@(ready) forKey:@"drawsBackground"];
+    } @catch (NSException *ex) {}
+    if (self.pageContainer) {
+        self.pageContainer.layer.backgroundColor = NSColor.clearColor.CGColor;
+    }
+}
+
+- (void)beginNavigationVeilForWebView:(WKWebView *)wv hideContent:(BOOL)hide scheduleSafety:(BOOL)scheduleSafety {
+    if (!wv) return;
+    CKBezelTab *tab = [self tabForWebView:wv];
+    NSUInteger gen = 0;
+    if (tab) {
+        tab.navGen++;
+        gen = tab.navGen;
+        tab.pageReady = NO;
+        tab.darkVeiled = hide;
+    }
+    if (@available(macOS 12.0, *)) {
+        wv.underPageBackgroundColor = NSColor.clearColor;
+    }
+    @try {
+        [wv setValue:@NO forKey:@"drawsBackground"];
+    } @catch (NSException *ex) {}
+    if (hide) {
+        wv.alphaValue = 0.0;
+    }
+    if (scheduleSafety) {
+        __weak CKBezelController *wself = self;
+        __weak WKWebView *wwv = wv;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(420 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            CKBezelController *st = wself;
+            WKWebView *cur = wwv;
+            if (!st || !cur) return;
+            [st revealWebView:cur expectedGen:gen force:NO];
+        });
+    }
+}
+
+- (void)revealWebView:(WKWebView *)wv expectedGen:(NSUInteger)gen force:(BOOL)force {
+    if (!wv) return;
+    CKBezelTab *tab = [self tabForWebView:wv];
+    if (tab && !force && tab.navGen != gen) return;
+    if (tab) {
+        tab.pageReady = YES;
+        tab.darkVeiled = NO;
+    }
+    BOOL dark = [self isDarkActiveForHost:wv.URL.host];
     NSColor *darkBg = [NSColor colorWithSRGBRed:0.071 green:0.075 blue:0.090 alpha:1.0];
     if (@available(macOS 12.0, *)) {
         wv.underPageBackgroundColor = dark ? darkBg : NSColor.whiteColor;
     }
-    // Keep WebKit opaque once a page has committed so scrolling uses the opaque layer fast path
-    // instead of alpha-compositing over the translucent vibrancy view every frame.
-    BOOL hasCommitted = (wv.URL != nil && ![wv.URL.absoluteString isEqualToString:@"about:blank"]);
     @try {
-        [wv setValue:@(hasCommitted || !dark) forKey:@"drawsBackground"];
+        [wv setValue:@YES forKey:@"drawsBackground"];
     } @catch (NSException *ex) {}
-    CKBezelTab *act = [self activeTab];
-    if (act && act.webView == wv && self.pageContainer) {
-        self.pageContainer.layer.backgroundColor = dark ? darkBg.CGColor : NSColor.whiteColor.CGColor;
+    if (wv.alphaValue < 0.99) {
+        wv.alphaValue = 1.0;
     }
 }
 
+- (void)installUserScriptsOnController:(WKUserContentController *)ucc {
+    if (!ucc) return;
+    [ucc removeAllUserScripts];
+    if (self.shieldEnabled) {
+        [ucc addUserScript:CKShieldUserScript()];
+    }
+    [ucc addUserScript:CKDarkModeUserScriptWithConfig([self effectiveDarkModeGlobal], self.darkDisabledHosts, self.nativeDarkHosts)];
+    [ucc addUserScript:CKWebAppDetectorUserScript()];
+    [ucc addUserScript:CKPasskeyUserScript()];
+    [ucc addUserScript:CKAutofillUserScript()];
+}
+
 - (void)refreshDarkModeAcrossTabs {
+    NSHashTable<WKUserContentController *> *seen = [NSHashTable weakObjectsHashTable];
     for (CKBezelTab *t in self.tabs) {
+        WKUserContentController *ucc = t.webView.configuration.userContentController;
+        if (ucc && ![seen containsObject:ucc]) {
+            [seen addObject:ucc];
+            [self installUserScriptsOnController:ucc];
+        }
         NSURL *u = t.webView.URL ?: [NSURL URLWithString:t.url ?: @""];
         BOOL active = [self isDarkActiveForHost:u.host];
         [self applyDarkBackdropToWebView:t.webView dark:active];
@@ -1237,29 +1422,30 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
 }
 
 - (void)configureUserContentController:(WKUserContentController *)ucc forHost:(NSString * _Nullable)host {
-    if (!ucc || [self.configuredControllers containsObject:ucc]) return;
-    [self.configuredControllers addObject:ucc];
-    [ucc addScriptMessageHandler:self name:@"clackiumShield"];
-    [ucc addScriptMessageHandler:self name:@"clackiumWebApp"];
-    [ucc addScriptMessageHandler:self name:@"clackiumPasskey"];
-    [ucc addScriptMessageHandler:self name:@"clackiumAutofill"];
-    [ucc addScriptMessageHandler:self name:@"clackiumDarkMode"];
-    if (self.shieldEnabled) {
-        if (self.shieldRuleList) [ucc addContentRuleList:self.shieldRuleList];
-        [ucc addUserScript:CKShieldUserScript()];
+    (void)host;
+    if (!ucc) return;
+    if (![self.configuredControllers containsObject:ucc]) {
+        [self.configuredControllers addObject:ucc];
+        [ucc addScriptMessageHandler:self name:@"clackiumShield"];
+        [ucc addScriptMessageHandler:self name:@"clackiumWebApp"];
+        [ucc addScriptMessageHandler:self name:@"clackiumPasskey"];
+        [ucc addScriptMessageHandler:self name:@"clackiumAutofill"];
+        [ucc addScriptMessageHandler:self name:@"clackiumDarkMode"];
+        [ucc addScriptMessageHandler:self name:@"clackiumCtx"];
+        NSString *ctxJS = @"document.addEventListener('contextmenu',function(e){try{var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;var im=e.target&&e.target.closest?e.target.closest('img[src]'):null;window.webkit.messageHandlers.clackiumCtx.postMessage({link:a?a.href:'',img:im?(im.currentSrc||im.src):''});}catch(_){}},true);";
+        [ucc addUserScript:[[WKUserScript alloc] initWithSource:ctxJS injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]];
+        if (self.shieldEnabled && self.shieldRuleList) {
+            [ucc addContentRuleList:self.shieldRuleList];
+        }
     }
-    NSString *normHost = CKShieldNormalizeHost(host ?: @"");
-    BOOL knownNative = (normHost.length && [self.nativeDarkHosts containsObject:normHost]);
-    [ucc addUserScript:CKDarkModeUserScriptWithHint(self.systemIsDark, [self isDarkActiveForHost:host], knownNative)];
-    [ucc addUserScript:CKWebAppDetectorUserScript()];
-    [ucc addUserScript:CKPasskeyUserScript()];
-    [ucc addUserScript:CKAutofillUserScript()];
+    [self installUserScriptsOnController:ucc];
 }
 
 - (WKWebViewConfiguration *)makeTabConfigForHost:(NSString * _Nullable)host {
     WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
     cfg.websiteDataStore = self.store;
     cfg.allowsAirPlayForMediaPlayback = YES;
+    cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
     cfg.preferences.elementFullscreenEnabled = YES;
     [cfg.preferences setValue:@YES forKey:@"developerExtrasEnabled"];
 
@@ -1278,10 +1464,9 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     WKWebViewConfiguration *cfg = existingCfg ?: [self makeTabConfigForHost:u.host];
     if (existingCfg) {
         if (!cfg.userContentController) {
-            WKUserContentController *ucc = [WKUserContentController new];
-            [self configureUserContentController:ucc forHost:u.host];
-            cfg.userContentController = ucc;
+            cfg.userContentController = [WKUserContentController new];
         }
+        [self configureUserContentController:cfg.userContentController forHost:u.host];
         cfg.allowsAirPlayForMediaPlayback = YES;
         cfg.preferences.elementFullscreenEnabled = YES;
         [cfg.preferences setValue:@YES forKey:@"developerExtrasEnabled"];
@@ -1291,18 +1476,56 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     wv.UIDelegate = self;
     wv.allowsBackForwardNavigationGestures = YES;
     wv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    wv.customUserAgent = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+    wv.customUserAgent = CKSafariUserAgent();
     if (@available(macOS 13.3, *)) wv.inspectable = YES;
-    [self applyDarkBackdropToWebView:wv dark:[self isDarkActiveForHost:u.host]];
-
+    __weak CKBezelController *wCtx = self;
+    wv.onCtxOpenNewTab = ^(NSString *linkUrl) {
+        CKBezelController *st = wCtx;
+        if (!st) return;
+        if (st.selfWebApp) {
+            [st openURLInMainClackium:linkUrl];
+        } else {
+            [st createTabWithURL:linkUrl select:YES];
+            [st emitPartialState:@{@"tabs": [st tabsSnapshot], @"activeTabId": st.activeTabId ?: @""}];
+        }
+    };
+    wv.onCtxOpenPrivate = ^(NSString *linkUrl) {
+        NSString *exe = NSProcessInfo.processInfo.arguments.firstObject;
+        if (exe.length) {
+            NSTask *t = [NSTask new];
+            t.executableURL = [NSURL fileURLWithPath:exe];
+            t.arguments = @[@"--private", linkUrl];
+            [t launchAndReturnError:nil];
+        }
+    };
+    wv.onCtxSaveImage = ^(NSString *imgUrl) {
+        CKBezelController *st = wCtx;
+        NSURL *iu = [NSURL URLWithString:imgUrl];
+        if (!st || !iu) return;
+        CKBezelTab *at = [st activeTab];
+        if (at && at.webView) {
+            [at.webView startDownloadUsingRequest:[NSURLRequest requestWithURL:iu] completionHandler:^(WKDownload *dl) {
+                dl.delegate = st;
+            }];
+        }
+    };
     CKBezelTab *tab = [CKBezelTab new];
     tab.tabId = [NSString stringWithFormat:@"t%ld", (long)self.nextTabSeq++];
     tab.webView = wv;
     tab.url = urlStr;
     tab.title = self.selfWebApp ? (self.selfWebApp[@"name"] ?: @"Web App") : ([urlStr isEqualToString:@"about:blank"] ? @"New Tab" : (u.host ?: urlStr));
-    tab.favicon = @"";
+    tab.favicon = (u.host.length ? CKFaviconCachedForHost(u.host) : nil) ?: @"";
     tab.loading = (!loadImmediately || ![urlStr isEqualToString:@"about:blank"]);
     tab.progress = tab.loading ? 0.12 : 1.0;
+    tab.pageReady = !tab.loading;
+    tab.darkVeiled = tab.loading;
+    if (@available(macOS 12.0, *)) {
+        wv.underPageBackgroundColor = NSColor.clearColor;
+    }
+    @try { [wv setValue:@NO forKey:@"drawsBackground"]; } @catch (NSException *ex) {}
+    if (tab.loading) {
+        wv.alphaValue = 0.0;
+    }
 
     [wv addObserver:self forKeyPath:@"title" options:NSKeyValueObservingOptionNew context:(__bridge void *)tab];
     [wv addObserver:self forKeyPath:@"URL" options:NSKeyValueObservingOptionNew context:(__bridge void *)tab];
@@ -1443,6 +1666,15 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
 
 - (void)userContentController:(WKUserContentController *)ucc didReceiveScriptMessage:(WKScriptMessage *)message {
     // Handle Passkeys and Autofill BEFORE tab lookup so OAuth popup windows work too!
+    if ([message.name isEqualToString:@"clackiumCtx"]) {
+        if ([message.body isKindOfClass:NSDictionary.class] && [message.webView isKindOfClass:CKWebView.class]) {
+            CKWebView *cw = (CKWebView *)message.webView;
+            NSDictionary *d = (NSDictionary *)message.body;
+            cw.ctxLinkURL = [d[@"link"] isKindOfClass:NSString.class] ? d[@"link"] : @"";
+            cw.ctxImageURL = [d[@"img"] isKindOfClass:NSString.class] ? d[@"img"] : @"";
+        }
+        return;
+    }
     if ([message.name isEqualToString:@"clackiumPasskey"]) {
         if ([message.body isKindOfClass:NSDictionary.class]) {
             CKHandlePasskeyMessage((NSDictionary *)message.body, message.webView, message.frameInfo, message.webView.window ?: self.bezelWindow);
@@ -1455,11 +1687,28 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         }
         return;
     }
-
-    CKBezelTab *tab = nil;
-    for (CKBezelTab *t in self.tabs) {
-        if (t.webView == message.webView) { tab = t; break; }
+    if ([message.name isEqualToString:@"clackiumDarkMode"]) {
+        if ([message.body isKindOfClass:NSDictionary.class]) {
+            NSString *st = message.body[@"state"];
+            NSString *h = CKShieldNormalizeHost(message.webView.URL.host ?: @"");
+            if (!self.privateMode && h.length && [st isKindOfClass:NSString.class]) {
+                if ([st isEqualToString:@"native-dark"] && ![self.nativeDarkHosts containsObject:h]) {
+                    [self.nativeDarkHosts addObject:h];
+                    [self scheduleSettingsSave];
+                } else if ([st isEqualToString:@"themed"] && [self.nativeDarkHosts containsObject:h]) {
+                    [self.nativeDarkHosts removeObject:h];
+                    [self scheduleSettingsSave];
+                }
+            }
+            if ([st isKindOfClass:NSString.class] && ![st isEqualToString:@"pending"]) {
+                CKBezelTab *dt = [self tabForWebView:message.webView];
+                [self revealWebView:message.webView expectedGen:dt ? dt.navGen : 0 force:YES];
+            }
+        }
+        return;
     }
+
+    CKBezelTab *tab = [self tabForWebView:message.webView];
     if (!tab) return;
 
     if ([message.name isEqualToString:@"clackiumShield"]) {
@@ -1472,20 +1721,6 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
             tab.blockedCount = MAX(tab.blockedCount, [(NSNumber *)message.body integerValue]);
         }
         [self emitPartialState:@{@"tabs": [self tabsSnapshot]}];
-    } else if ([message.name isEqualToString:@"clackiumDarkMode"]) {
-        if (!self.privateMode && [message.body isKindOfClass:NSDictionary.class]) {
-            NSString *st = message.body[@"state"];
-            NSString *h = CKShieldNormalizeHost(message.webView.URL.host ?: @"");
-            if (h.length && [st isKindOfClass:NSString.class]) {
-                if ([st isEqualToString:@"native-dark"] && ![self.nativeDarkHosts containsObject:h]) {
-                    [self.nativeDarkHosts addObject:h];
-                    [self scheduleSettingsSave];
-                } else if ([st isEqualToString:@"themed"] && [self.nativeDarkHosts containsObject:h]) {
-                    [self.nativeDarkHosts removeObject:h];
-                    [self scheduleSettingsSave];
-                }
-            }
-        }
     } else if ([message.name isEqualToString:@"clackiumWebApp"]) {
         if ([message.body isKindOfClass:NSDictionary.class]) {
             NSMutableDictionary *app = [(NSDictionary *)message.body mutableCopy];
@@ -1495,8 +1730,18 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
                 if ([[w[@"host"] lowercaseString] isEqualToString:host]) { alreadyInstalled = YES; break; }
             }
             app[@"installed"] = @(alreadyInstalled);
-            if ([app[@"iconUrl"] isKindOfClass:NSString.class] && [app[@"iconUrl"] length]) {
-                tab.favicon = app[@"iconUrl"];
+            NSString *iconCandidate = [app[@"iconUrl"] isKindOfClass:NSString.class] ? app[@"iconUrl"] : @"";
+            NSString *cachedFav = CKFaviconCachedForHost(host);
+            if (cachedFav.length) tab.favicon = cachedFav;
+            if (iconCandidate.length) {
+                __weak CKBezelController *wFav = self;
+                NSURL *curU = tab.webView.URL;
+                NSString *orig = curU.host.length ? [NSString stringWithFormat:@"%@://%@%@", curU.scheme ?: @"https", curU.host, curU.port ? [NSString stringWithFormat:@":%@", curU.port] : @""] : nil;
+                CKFaviconResolveForHost(host, orig, @[iconCandidate], !cachedFav.length, ^(NSString * _Nullable dataUrl) {
+                    CKBezelController *st = wFav;
+                    if (!st || !dataUrl.length) return;
+                    [st applyFavicon:dataUrl forHost:host];
+                });
             }
             tab.installableApp = app;
             [self emitPartialState:@{@"tabs": [self tabsSnapshot]}];
@@ -1629,33 +1874,55 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     decisionHandler(WKNavigationResponsePolicyAllow);
 }
 
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(null_unspecified WKNavigation *)navigation {
+    // Drop opaque white backing immediately before WebKit swaps documents/processes so only the native gray glass shows.
+    CKBezelTab *tab = [self tabForWebView:webView];
+    BOOL fromBlank = (!tab || !tab.pageReady || !webView.URL || [webView.URL.absoluteString isEqualToString:@"about:blank"]);
+    [self beginNavigationVeilForWebView:webView hideContent:fromBlank scheduleSafety:NO];
+}
+
 - (void)webView:(WKWebView *)webView didCommitNavigation:(null_unspecified WKNavigation *)navigation {
     if (!self.bootCommitLogged) { self.bootCommitLogged = YES; [self logBoot:@"first_commit"]; }
     [self updateZOrder];
     if (webView.window && [self.popupWindows containsObject:webView.window] && webView.URL.host.length) {
         webView.window.title = webView.URL.host;
     }
+    CKBezelTab *commitTab = [self tabForWebView:webView];
+    if (commitTab && webView.URL.host.length) {
+        NSString *cachedFav = CKFaviconCachedForHost(webView.URL.host);
+        commitTab.favicon = cachedFav ?: @"";
+    }
     BOOL active = [self isDarkActiveForHost:webView.URL.host];
-    [self applyDarkBackdropToWebView:webView dark:active];
+    // Veil the committing WebView over the native gray glass backdrop until Smart Dark Mode (or first paint) settles — zero white flash!
+    [self beginNavigationVeilForWebView:webView hideContent:(active || webView.alphaValue < 0.99) scheduleSafety:YES];
     [webView evaluateJavaScript:CKDarkModeToggleJS(active) completionHandler:nil];
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(null_unspecified WKNavigation *)navigation {
-    CKBezelTab *tab = nil;
-    for (CKBezelTab *t in self.tabs) {
-        if (t.webView == webView) { tab = t; break; }
-    }
-    if (!tab) return;
+    CKBezelTab *tab = [self tabForWebView:webView];
     NSURL *u = webView.URL;
+    BOOL darkActive = [self isDarkActiveForHost:u.host];
+    [webView evaluateJavaScript:CKDarkModeToggleJS(darkActive) completionHandler:nil];
+    if (!tab) {
+        // Popup window finished loading
+        [self revealWebView:webView expectedGen:0 force:YES];
+        return;
+    }
     if (u.absoluteString.length) tab.url = u.absoluteString;
     if (webView.title.length) tab.title = webView.title;
     if (!self.bootFinishLogged) { self.bootFinishLogged = YES; [self logBoot:@"first_finish"]; }
     tab.loading = NO;
     tab.progress = 1.0;
-
-    // Apply Smart Dark Mode right on finish too
-    BOOL darkActive = [self isDarkActiveForHost:u.host];
-    [webView evaluateJavaScript:CKDarkModeToggleJS(darkActive) completionHandler:nil];
+    if (!tab.pageReady) {
+        NSUInteger finishGen = tab.navGen;
+        __weak CKBezelController *wself = self;
+        __weak WKWebView *wwv = webView;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            CKBezelController *st = wself;
+            WKWebView *cur = wwv;
+            if (st && cur) [st revealWebView:cur expectedGen:finishGen force:NO];
+        });
+    }
 
     // Record history
     if (u.scheme && ([u.scheme isEqualToString:@"http"] || [u.scheme isEqualToString:@"https"])) {
@@ -1669,6 +1936,23 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         [self saveHistory];
     }
 
+    if (u.host.length && ([u.scheme.lowercaseString isEqualToString:@"https"] || [u.scheme.lowercaseString isEqualToString:@"http"])) {
+        NSString *hostNow = u.host;
+        NSString *origNow = [NSString stringWithFormat:@"%@://%@%@", u.scheme, u.host, u.port ? [NSString stringWithFormat:@":%@", u.port] : @""];
+        NSString *cachedNow = CKFaviconCachedForHost(hostNow);
+        if (cachedNow.length) tab.favicon = cachedNow;
+        __weak CKBezelController *wFav = self;
+        NSString *extractJS = @"(()=>{try{const links=[...document.querySelectorAll('link[rel*=\"icon\" i]')].map(l=>{const sz=parseInt((l.getAttribute('sizes')||'').split('x')[0],10)||0;const rel=(l.rel||'').toLowerCase();const med=(l.media||'').trim();const medBonus=med?(matchMedia(med).matches?80:-120):0;const sc=(rel.includes('apple-touch')?20:0)+(rel.includes('icon')?50:0)+(/svg/i.test(l.type||l.href)?40:0)+Math.min(sz,128)+medBonus;return{href:l.href,sc};}).filter(x=>x.href&&/^https?:|^data:image\\//i.test(x.href));links.sort((a,b)=>b.sc-a.sc);return links.slice(0,5).map(x=>x.href);}catch(_){return [];}})()";
+        [webView evaluateJavaScript:extractJS completionHandler:^(id res, NSError *err) {
+            (void)err;
+            NSArray *cands = [res isKindOfClass:NSArray.class] ? (NSArray *)res : @[];
+            CKFaviconResolveForHost(hostNow, origNow, cands, !cachedNow.length, ^(NSString * _Nullable dataUrl) {
+                CKBezelController *st = wFav;
+                if (!st || !dataUrl.length) return;
+                [st applyFavicon:dataUrl forHost:hostNow];
+            });
+        }];
+    }
     [self emitPartialState:@{@"tabs": [self tabsSnapshot], @"history": [self historySnapshot]}];
 }
 
@@ -1712,18 +1996,26 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
                                                            defer:NO];
         popWin.title = u.host.length ? u.host : @"Sign In";
         popWin.releasedWhenClosed = NO;
+        NSVisualEffectView *popGlass = [[NSVisualEffectView alloc] initWithFrame:popWin.contentView.bounds];
+        popGlass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        popGlass.material = NSVisualEffectMaterialSidebar;
+        popGlass.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        popGlass.state = NSVisualEffectStateActive;
+        [popWin.contentView addSubview:popGlass];
 
         if (!configuration.userContentController) {
-            WKUserContentController *ucc = [WKUserContentController new];
-            [self configureUserContentController:ucc forHost:u.host];
-            configuration.userContentController = ucc;
+            configuration.userContentController = [WKUserContentController new];
         }
+        [self configureUserContentController:configuration.userContentController forHost:u.host];
 
         CKWebView *popWV = [[CKWebView alloc] initWithFrame:popWin.contentView.bounds configuration:configuration];
         popWV.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         popWV.UIDelegate = self;
         popWV.navigationDelegate = self;
-        popWV.customUserAgent = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+        popWV.customUserAgent = CKSafariUserAgent();
+        if (@available(macOS 12.0, *)) popWV.underPageBackgroundColor = NSColor.clearColor;
+        @try { [popWV setValue:@NO forKey:@"drawsBackground"]; } @catch (NSException *ex) {}
+        popWV.alphaValue = 0.0;
         [popWin.contentView addSubview:popWV];
         [self.popupWindows addObject:popWin];
         __weak CKBezelController *wself = self;
@@ -1795,7 +2087,13 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
 }
 
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(null_unspecified WKNavigation *)navigation withError:(NSError *)error {
-    if (error.code == NSURLErrorCancelled || error.code == 102) return;
+    if (error.code == NSURLErrorCancelled || error.code == 102) {
+        if (!webView.isLoading && webView.URL && ![webView.URL.absoluteString isEqualToString:@"about:blank"]) {
+            [self revealWebView:webView expectedGen:0 force:YES];
+        }
+        return;
+    }
+    [self revealWebView:webView expectedGen:0 force:YES];
     for (CKBezelTab *t in self.tabs) {
         if (t.webView == webView) {
             t.loading = NO; t.progress = 1.0;
@@ -1807,7 +2105,13 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
 }
 
 - (void)webView:(WKWebView *)webView didFailNavigation:(null_unspecified WKNavigation *)navigation withError:(NSError *)error {
-    if (error.code == NSURLErrorCancelled) return;
+    if (error.code == NSURLErrorCancelled) {
+        if (!webView.isLoading && webView.URL && ![webView.URL.absoluteString isEqualToString:@"about:blank"]) {
+            [self revealWebView:webView expectedGen:0 force:YES];
+        }
+        return;
+    }
+    [self revealWebView:webView expectedGen:0 force:YES];
     for (CKBezelTab *t in self.tabs) {
         if (t.webView == webView) {
             t.loading = NO; t.progress = 1.0;
@@ -1819,6 +2123,31 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     [webView reload];
+}
+
+- (void)webView:(WKWebView *)webView
+requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin
+initiatedByFrame:(WKFrameInfo *)frame
+type:(WKMediaCaptureType)type
+decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(macos(12.0)) {
+    (void)frame;
+    NSString *kind = @"camera and microphone";
+    if (type == WKMediaCaptureTypeCamera) kind = @"camera";
+    else if (type == WKMediaCaptureTypeMicrophone) kind = @"microphone";
+    NSString *host = origin.host.length ? origin.host : @"This website";
+    NSAlert *al = [NSAlert new];
+    al.messageText = [NSString stringWithFormat:@"Allow \"%@\" to use your %@?", host, kind];
+    al.informativeText = @"You can revoke permission at any time by closing or reloading the tab.";
+    [al addButtonWithTitle:@"Allow"];
+    [al addButtonWithTitle:@"Deny"];
+    NSWindow *w = webView.window ?: self.bezelWindow;
+    if (w) {
+        [al beginSheetModalForWindow:w completionHandler:^(NSModalResponse r) {
+            decisionHandler(r == NSAlertFirstButtonReturn ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
+        }];
+    } else {
+        decisionHandler([al runModal] == NSAlertFirstButtonReturn ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
+    }
 }
 
 - (void)webView:(WKWebView *)webView runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSArray<NSURL *> * _Nullable))completionHandler {
@@ -2009,9 +2338,63 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     };
 }
 
+- (void)applyFavicon:(NSString *)dataUrl forHost:(NSString *)rawHost {
+    NSString *norm = CKFaviconNormalizeHost(rawHost);
+    if (!norm.length || !dataUrl.length) return;
+    BOOL tabChanged = NO;
+    for (CKBezelTab *t in self.tabs) {
+        NSURL *tu = [NSURL URLWithString:t.url ?: @""];
+        if ([CKFaviconNormalizeHost(tu.host) isEqualToString:norm] && ![t.favicon isEqualToString:dataUrl]) {
+            t.favicon = dataUrl;
+            tabChanged = YES;
+        }
+    }
+    NSMutableDictionary *patch = [NSMutableDictionary dictionary];
+    if (tabChanged) patch[@"tabs"] = [self tabsSnapshot];
+    patch[@"bookmarks"] = [self bookmarksSnapshot];
+    patch[@"history"] = [self historySnapshot];
+    [self emitPartialState:patch];
+}
+
+- (void)prefetchBookmarkFavicons {
+    if (self.privateMode || self.selfWebApp) return;
+    NSArray *bms = [self.bookmarks copy];
+    NSUInteger limit = MIN((NSUInteger)16, bms.count);
+    __weak CKBezelController *wself = self;
+    for (NSUInteger i = 0; i < limit; i++) {
+        NSString *u = [bms[i][@"url"] isKindOfClass:NSString.class] ? bms[i][@"url"] : @"";
+        if (!u.length || CKFaviconCachedForURL(u).length) continue;
+        NSURL *parsed = [NSURL URLWithString:u];
+        NSString *host = parsed.host;
+        if (!host.length) continue;
+        CKFaviconPrefetchForURL(u, ^(NSString * _Nullable dataUrl) {
+            CKBezelController *st = wself;
+            if (st && dataUrl.length) [st applyFavicon:dataUrl forHost:host];
+        });
+    }
+}
+
+- (NSArray<NSDictionary *> *)bookmarksSnapshot {
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:self.bookmarks.count];
+    for (NSDictionary *b in self.bookmarks) {
+        NSMutableDictionary *d = [b mutableCopy];
+        NSString *fav = CKFaviconCachedForURL(b[@"url"]);
+        if (fav.length) d[@"favicon"] = fav;
+        [out addObject:d];
+    }
+    return out;
+}
+
 - (NSArray<NSDictionary *> *)historySnapshot {
     NSUInteger n = MIN((NSUInteger)80, self.history.count);
-    return [self.history subarrayWithRange:NSMakeRange(0, n)];
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:n];
+    for (NSUInteger i = 0; i < n; i++) {
+        NSMutableDictionary *d = [self.history[i] mutableCopy];
+        NSString *fav = CKFaviconCachedForURL(d[@"url"]);
+        if (fav.length) d[@"favicon"] = fav;
+        [out addObject:d];
+    }
+    return out;
 }
 
 - (NSDictionary *)fullSnapshot {
@@ -2027,7 +2410,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         @"bridge": [self.bridgeState copy],
         @"tabs": [self tabsSnapshot],
         @"activeTabId": self.activeTabId ?: @"",
-        @"bookmarks": [self.bookmarks copy],
+        @"bookmarks": [self bookmarksSnapshot],
         @"history": [self historySnapshot],
         @"downloads": [self.downloads copy],
         @"webapps": CKWebAppList(),
@@ -2267,6 +2650,14 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
             }
         }
         [st startBridgeWatcher];
+        if (!st.selfWebApp && !st.privateMode) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                [wself prefetchBookmarkFavicons];
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                [wself runUpdateCheckForce:NO ticket:0];
+            });
+        }
     };
     void (^afterCookies)(void) = ^{
         CKBezelController *st = wself;
@@ -2311,6 +2702,28 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     }
 }
 
+- (void)runUpdateCheckForce:(BOOL)force ticket:(uint64_t)ticket {
+    self.updateState[@"checking"] = @YES;
+    if (force) {
+        self.updateState[@"error"] = @"";
+        [self emitPartialState:@{@"update": [self.updateState copy]}];
+    }
+    __weak CKBezelController *wself = self;
+    CKUpdaterCheckLatest(CKDefaultRepo, CKVersion, force, ^(NSDictionary *res) {
+        CKBezelController *st = wself;
+        if (!st) return;
+        st.updateState[@"checking"] = @NO;
+        st.updateState[@"available"] = res[@"available"] ?: @NO;
+        st.updateState[@"latest"] = res[@"latest"] ?: CKVersion;
+        st.updateState[@"notes"] = res[@"notes"] ?: @"";
+        st.updateState[@"status"] = res[@"status"] ?: @"Up to date";
+        [st emitPartialState:@{@"update": [st.updateState copy]}];
+        if (ticket) {
+            bezel_ipc_resolve(ticket, CKToJSONString(@{@"ok": @YES, @"update": [st.updateState copy]}).UTF8String);
+        }
+    });
+}
+
 - (char * _Nullable)handleIPC:(NSString *)cmd payload:(NSDictionary *)p {
     if ([cmd isEqualToString:@"native.init"]) {
         [self logBoot:@"native_init"];
@@ -2336,6 +2749,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         if (!self.overlayOpen) {
             self.edgePeekSent = NO;
             self.edgeBarSent = NO;
+            [self syncTrafficLightVisibility];
         }
         [self updateZOrder];
         return CKDupJSON(@{@"ok": @YES});
@@ -2374,6 +2788,26 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
                 fc.wraps = YES;
                 [t.webView findString:q withConfiguration:fc completionHandler:^(WKFindResult *r) {}];
             }
+        } else if ([op isEqualToString:@"zoom"]) {
+            CKBezelTab *t = [self activeTab];
+            NSString *dir = [p[@"dir"] isKindOfClass:NSString.class] ? p[@"dir"] : @"reset";
+            if (t && t.webView) {
+                CGFloat z = t.webView.pageZoom;
+                if ([dir isEqualToString:@"in"]) z = MIN(3.0, z + 0.1);
+                else if ([dir isEqualToString:@"out"]) z = MAX(0.5, z - 0.1);
+                else z = 1.0;
+                t.webView.pageZoom = z;
+                [self emitToast:[NSString stringWithFormat:@"Zoom %d%%", (int)llround(z * 100.0)] kind:@"info"];
+            }
+        } else if ([op isEqualToString:@"print"]) {
+            CKBezelTab *t = [self activeTab];
+            if (t && t.webView && self.bezelWindow) {
+                NSPrintInfo *pi = [NSPrintInfo.sharedPrintInfo copy];
+                pi.horizontalPagination = NSPrintingPaginationModeFit;
+                pi.verticalPagination = NSPrintingPaginationModeAutomatic;
+                NSPrintOperation *op = [t.webView printOperationWithPrintInfo:pi];
+                [op runOperationModalForWindow:self.bezelWindow delegate:nil didRunSelector:NULL contextInfo:NULL];
+            }
         }
         return CKDupJSON(@{@"tabs": [self tabsSnapshot], @"activeTabId": self.activeTabId ?: @""});
     }
@@ -2389,11 +2823,15 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         if (!t) return CKDupJSON(@{@"ok": @NO});
         if ([op isEqualToString:@"go"]) {
             NSString *resolved = CKResolveInputURL(p[@"url"] ?: @"");
+            BOOL fromBlank = (!t.url.length || [t.url isEqualToString:@"about:blank"] || !t.pageReady);
             t.url = resolved;
             t.installableApp = nil;
             t.blockedCount = 0;
             NSURL *u = [NSURL URLWithString:resolved];
             if (u && ![resolved isEqualToString:@"about:blank"]) {
+                t.loading = YES;
+                t.progress = 0.08;
+                [self beginNavigationVeilForWebView:t.webView hideContent:fromBlank scheduleSafety:NO];
                 NSURL *clean = self.shieldEnabled ? CKShieldStripURL(u) : u;
                 [t.webView loadRequest:[NSURLRequest requestWithURL:clean]];
             }
@@ -2752,38 +3190,67 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         if ([op isEqualToString:@"setAuto"]) {
             self.updateState[@"autoUpdate"] = @([p[@"auto"] boolValue]);
             [self saveSettings];
+            [self emitPartialState:@{@"update": [self.updateState copy]}];
             return CKDupJSON(@{@"ok": @YES, @"update": [self.updateState copy]});
         }
-        if ([op isEqualToString:@"later"] || [op isEqualToString:@"skip"]) {
+        if ([op isEqualToString:@"later"]) {
             self.updateState[@"available"] = @NO;
+            self.updateState[@"error"] = @"";
+            [self emitPartialState:@{@"update": [self.updateState copy]}];
+            return CKDupJSON(@{@"ok": @YES, @"update": [self.updateState copy]});
+        }
+        if ([op isEqualToString:@"skip"]) {
+            NSString *ver = [p[@"version"] isKindOfClass:NSString.class] ? p[@"version"] : (self.updateState[@"latest"] ?: @"");
+            CKUpdaterSkipVersion(ver);
+            self.updateState[@"available"] = @NO;
+            self.updateState[@"error"] = @"";
+            [self emitPartialState:@{@"update": [self.updateState copy]}];
             return CKDupJSON(@{@"ok": @YES, @"update": [self.updateState copy]});
         }
         if ([op isEqualToString:@"check"]) {
             uint64_t ticket = bezel_ipc_defer();
-            self.updateState[@"checking"] = @YES;
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                NSTask *t = [NSTask new];
-                t.executableURL = [NSURL fileURLWithPath:CKFindClackiumCLI()];
-                t.arguments = @[@"update", @"--check"];
-                NSPipe *outP = [NSPipe pipe];
-                t.standardOutput = outP; t.standardError = [NSPipe pipe];
-                [t launchAndReturnError:nil];
-                NSData *od = [outP.fileHandleForReading readDataToEndOfFile];
-                [t waitUntilExit];
-                NSString *txt = od.length ? [[[NSString alloc] initWithData:od encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : @"current";
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    self.updateState[@"checking"] = @NO;
-                    self.updateState[@"status"] = txt;
-                    BOOL avail = [txt containsString:@"available"];
-                    self.updateState[@"available"] = @(avail);
-                    bezel_ipc_resolve(ticket, CKToJSONString(@{@"ok": @YES, @"update": [self.updateState copy]}).UTF8String);
-                });
-            });
+            [self runUpdateCheckForce:YES ticket:ticket];
             return NULL;
         }
         if ([op isEqualToString:@"install"]) {
-            [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:[NSString stringWithFormat:@"https://github.com/%@/releases/latest", CKDefaultRepo]]];
-            return CKDupJSON(@{@"ok": @YES});
+            if ([self.updateState[@"installing"] boolValue]) {
+                return CKDupJSON(@{@"ok": @YES, @"update": [self.updateState copy]});
+            }
+            NSString *ver = [p[@"version"] isKindOfClass:NSString.class] && [p[@"version"] length] ? p[@"version"] : (self.updateState[@"latest"] ?: @"");
+            self.updateState[@"installing"] = @YES;
+            self.updateState[@"error"] = @"";
+            self.updateState[@"stage"] = @"downloading";
+            self.updateState[@"progress"] = @(0.04);
+            self.updateState[@"status"] = [NSString stringWithFormat:@"Preparing Clackium v%@…", ver];
+            [self emitPartialState:@{@"update": [self.updateState copy]}];
+            __weak CKBezelController *wself = self;
+            CKUpdaterInstallAndRelaunch(CKDefaultRepo, ver, ^(NSString *stage, double progress, NSString *status) {
+                CKBezelController *st = wself;
+                if (!st) return;
+                st.updateState[@"installing"] = @YES;
+                st.updateState[@"stage"] = stage;
+                st.updateState[@"progress"] = @(progress);
+                st.updateState[@"status"] = status;
+                [st emitPartialState:@{@"update": [st.updateState copy]}];
+            }, ^{
+                CKBezelController *st = wself;
+                if (!st) return;
+                [st recordWindowFrame];
+                [st saveBookmarks];
+                [st saveHistory];
+                [st saveSettingsSync];
+            }, ^(NSString *errMsg) {
+                CKBezelController *st = wself;
+                if (!st) return;
+                st.updateState[@"installing"] = @NO;
+                st.updateState[@"stage"] = @"";
+                st.updateState[@"progress"] = @0;
+                st.updateState[@"error"] = errMsg ?: @"Update failed";
+                st.updateState[@"status"] = errMsg ?: @"Update failed";
+                [st emitPartialState:@{@"update": [st.updateState copy]}];
+                [st emitToast:(errMsg ?: @"Update failed") kind:@"error"];
+            });
+            return CKDupJSON(@{@"ok": @YES, @"update": [self.updateState copy]});
         }
     }
 
@@ -2891,8 +3358,13 @@ int bezel_app_start(void) {
     bezel_menu_add("View", "forward", "Forward", "Cmd+]");
     bezel_menu_add("View", "toggle-dark", "Toggle Smart Dark Mode", "Cmd+Shift+D");
     bezel_menu_add("View", "toggle-shield", "Toggle Ad & Tracker Shield", "Cmd+Shift+S");
+    bezel_menu_add("View", "zoom-in", "Zoom In", "Cmd+=");
+    bezel_menu_add("View", "zoom-out", "Zoom Out", "Cmd+-");
+    bezel_menu_add("View", "zoom-reset", "Actual Size", "Cmd+0");
     bezel_menu_add("View", "devtools", "Web Inspector", "Cmd+Alt+I");
-    bezel_menu_add("File", "sync-bridge", "Sync Chrome Logins", "Cmd+Shift+B");
+    bezel_menu_add("File", "print", "Print...", "Cmd+P");
+    bezel_menu_add("File", "sync-bridge", "Chrome Login Bridge...", "Cmd+Shift+B");
+    bezel_menu_add("File", "check-updates", "Check for Updates...", "");
 
     NSMutableDictionary *opts = [@{
         @"titleBar": @"overlay",

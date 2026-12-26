@@ -117,9 +117,15 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
     ]);
     hideOn(@"cnn.com", @[
         @".ad-slot-header", @".ad-slot-header__wrapper", @".ad-slot-header__container",
-        @"[class*=\"ad-slot-header\"]", @"[class*=\"ad-slot-rail\"]", @".ad-slot-rail",
+        @".ad-slot_redesign", @"[class*=\"ad-slot\"]", @"[data-ad-label-text]",
+        @".header__ad", @".layout__ad-wrapper", @"[class*=\"ad-slot-rail\"]", @".ad-slot-rail",
         @"[data-ad-name]", @".ad-feedback", @".ad-label",
         @".cn-consent-banner", @"#privacy-banner", @".userconsent-modal", @"[class*=\"user-consent\"]"
+    ]);
+    hideOn(@"npr.org", @[
+        @".ad-wrap", @".ad-config", @"[id^=\"ad-standard\"]", @"[id^=\"ad-backstage\"]",
+        @".sponsor-message", @"[class*=\"sponsor-message\"]", @"[aria-label*=\"Sponsor\"]",
+        @"[class*=\"ad-wrap\"]", @"[class*=\"sponsorship-\"]"
     ]);
     hideOn(@"techcrunch.com", @[
         @".ad-unit", @".ad-unit__ad", @".ad-slot-container",
@@ -214,10 +220,10 @@ WKUserScript *CKShieldUserScript(void) {
         "var S='ins.adsbygoogle,[id^=\"google_ads_iframe\"],[id^=\"div-gpt-ad\"],[data-ad-slot],.OUTBRAIN,[id^=\"taboola-\"],"
         "[data-component=\"ad-slot\"],[class*=\"AdSlot\"],.ad-slot,.ad-unit,.ad-slot-container,.ad-slot-header,.duet--ad,.m-ad,.dotcom-ad,.advertisement';"
         // Ad wrappers reserve height; collapse up to 3 enclosing wrappers when nothing but the slot and its label is in them.
-        "var W='[data-testid=\"ad-unit\"],[class*=\"AdSlot\"],.ad-container,.ad-wrapper,.ad-banner,.ad-unit,.ad-slot-container,.ad-slot-header,.ad-slot-header__wrapper,.ad-leaderboard,.duet--ad,[class*=\"duet--ad\"],.m-ad,.dotcom-ad,[data-ad-container],[data-ad-slot]';"
+        "var W='[data-testid=\"ad-unit\"],[class*=\"AdSlot\"],.ad-container,.ad-wrapper,.ad-banner,.ad-unit,.ad-slot-container,.ad-slot-header,.ad-slot-header__wrapper,.adSlotHeaderContainer,.ad-slot_redesign,.ad-leaderboard,.duet--ad,[class*=\"duet--ad\"],.m-ad,.dotcom-ad,[data-ad-container],[data-ad-slot]';"
         "var M='img,picture,iframe,video,audio,canvas,svg,input,select,textarea,button,form';"
         "var gone=function(e){return getComputedStyle(e).display==='none'};"
-        "var adTxt=/^(advertisement|sponsored|ad)?[:\\s]*$/i;"
+        "var adTxt=/^(advertisement|ad feedback|sponsored|sponsor message|become an npr sponsor|promoted|ad)?[:\\s]*$/i;"
         "var bare=function(e){return adTxt.test(e.textContent.trim())&&!e.matches(M)&&!e.querySelector(M)};"
         "var collapse=function(el){var cur=el;"
         "for(var d=0;d<4;d++){var w=cur.parentElement;"

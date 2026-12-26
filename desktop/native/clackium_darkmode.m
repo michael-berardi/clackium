@@ -21,23 +21,39 @@ BOOL CKIsSystemDark(NSAppearance * _Nullable appearance) {
 
 // JavaScript that switches dark mode on a live page without reloading it.
 NSString *CKDarkModeToggleJS(BOOL enabled) {
-    return enabled ? @"window.__clackiumDark?.setEnabled(true);" : @"window.__clackiumDark?.setEnabled(false);";
+    return enabled ? @"window.__clackiumDark?.setEnabled(true);window.__clackiumDark?.ping?.();" : @"window.__clackiumDark?.setEnabled(false);window.__clackiumDark?.ping?.();";
+}
+
+static NSString *CKJSONHostArray(NSSet<NSString *> * _Nullable hosts) {
+    NSMutableArray<NSString *> *arr = [NSMutableArray array];
+    for (NSString *raw in hosts) {
+        NSString *s = [[raw lowercaseString] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (s.length) [arr addObject:s];
+    }
+    NSData *d = [NSJSONSerialization dataWithJSONObject:arr options:0 error:nil];
+    if (!d) return @"[]";
+    return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: @"[]";
 }
 
 // Always installed, even when initially off, so CKDarkModeToggleJS can turn it on.
-WKUserScript *CKDarkModeUserScriptWithHint(BOOL systemDark, BOOL enabledForHost, BOOL knownNativeDark) {
+WKUserScript *CKDarkModeUserScriptWithConfig(BOOL globalEnabled, NSSet<NSString *> * _Nullable disabledHosts, NSSet<NSString *> * _Nullable knownNativeHosts) {
     static NSString * const source =
         @"(() => {\n"
         @"'use strict';\n"
         @"if (window.__clackiumDark) return;\n"
-        @"const INIT = __CK_ENABLED__, KNOWN_NATIVE = __CK_KNOWN_NATIVE__;\n"
+        @"const CUR_HOST = String(location.hostname || '').toLowerCase().replace(/^www\\./, '');\n"
+        @"const DISABLED_HOSTS = __CK_DISABLED_HOSTS__;\n"
+        @"const KNOWN_NATIVE_SET = new Set(__CK_KNOWN_NATIVE_HOSTS__);\n"
+        @"const hostIsDisabled = !!CUR_HOST && DISABLED_HOSTS.some(p => { if (!p) return false; if (p.startsWith('*.')) { const b = p.slice(2); return CUR_HOST === b || CUR_HOST.endsWith('.' + b); } return CUR_HOST === p || CUR_HOST.endsWith('.' + p); });\n"
+        @"const INIT = __CK_GLOBAL_ENABLED__ && !hostIsDisabled;\n"
+        @"const KNOWN_NATIVE = !!CUR_HOST && KNOWN_NATIVE_SET.has(CUR_HOST);\n"
         @"const doc = document;\n"
         @"const PRE = '__clackium-dm-pre', BASE = '__clackium-dm-base', FREEZE = '__clackium-dm-freeze';\n"
         @"const VARS = '__clackium-dm-vars', PSEUDO = '__clackium-dm-pseudo';\n"
         @"const NATIVE = 'data-clackium-native-dark';\n"
         @"const INK = '#eceef4', HAIR = 'rgba(255, 255, 255, 0.12)';\n"
-        @"const PRE_CSS = ':root{color-scheme:dark!important}html:not([' + NATIVE + ']){background-color:#121317!important}html:not([' + NATIVE + ']) body{opacity:0!important;background-color:#121317!important}';\n"
-        @"const BASE_CSS = [\n"
+        @"const PRE_CSS = '@media screen{:root{color-scheme:dark!important}html:not([' + NATIVE + ']){background-color:transparent!important}html:not([' + NATIVE + ']) body{opacity:0!important;background-color:transparent!important}}';\n"
+        @"const BASE_CSS = '@media screen{' + [\n"
         @"  ':root{color-scheme:dark!important}',\n"
         @"  ':where(html){background-color:#121317;color:#eceef4}',\n"
         @"  ':where(body){color:#eceef4}',\n"
@@ -49,7 +65,7 @@ WKUserScript *CKDarkModeUserScriptWithHint(BOOL systemDark, BOOL enabledForHost,
         @"  ':where(code,pre,kbd){background-color:#181a20;color:#eceef4}',\n"
         @"  ':where(table,th,td,hr,blockquote){border-color:rgba(255,255,255,.12)}',\n"
         @"  ':where(html){scrollbar-color:#3a3f4b #121317}'\n"
-        @"].join('');\n"
+        @"].join('') + '}';\n"
         @"const SKIP = new Set(['img','video','canvas','iframe','embed','object','source','track','script','style','link','meta','head','title','template','noscript','br','wbr']);\n"
         @"const SIDES = ['top','right','bottom','left'];\n"
         @"const mapped = new Set(['rgb(236, 238, 244)', 'rgb(122, 179, 255)', 'rgb(180, 155, 255)', 'rgb(210, 214, 224)']);\n"
@@ -70,11 +86,29 @@ WKUserScript *CKDarkModeUserScriptWithHint(BOOL systemDark, BOOL enabledForHost,
         @"  return !r || tag(r) !== 'html' || location.href === 'about:blank' || r.hasAttribute('data-clackium-home') ||\n"
         @"    type === 'application/pdf' || type.startsWith('image/') || type.startsWith('video/') || type === 'text/xml';\n"
         @"};\n"
+        @"const sendReport = s => { try { window.webkit?.messageHandlers?.clackiumDarkMode?.postMessage({ state: s }); } catch (e) {} };\n"
         @"const report = s => {\n"
         @"  state = s;\n"
         @"  if (s === lastReport) return;\n"
         @"  lastReport = s;\n"
-        @"  try { window.webkit?.messageHandlers?.clackiumDarkMode?.postMessage({ state: s }); } catch (e) {}\n"
+        @"  if (s === 'themed' || s === 'native-dark') {\n"
+        @"    let sent = false;\n"
+        @"    const fire = () => { if (sent) return; sent = true; sendReport(s); };\n"
+        @"    requestAnimationFrame(() => requestAnimationFrame(fire));\n"
+        @"    setTimeout(fire, 45);\n"
+        @"  } else {\n"
+        @"    sendReport(s);\n"
+        @"  }\n"
+        @"};\n"
+        @"const pendingStylesheets = () => {\n"
+        @"  const links = doc.querySelectorAll('link[rel~=\"stylesheet\" i]:not([disabled])');\n"
+        @"  for (let i = 0; i < links.length; i++) {\n"
+        @"    const l = links[i];\n"
+        @"    if (l.sheet) continue;\n"
+        @"    const m = (l.media || '').trim();\n"
+        @"    if (!m || m === 'all' || m === 'screen' || (typeof matchMedia === 'function' && matchMedia(m).matches)) return true;\n"
+        @"  }\n"
+        @"  return false;\n"
         @"};\n"
         @"const parse = str => {\n"
         @"  if (!str) return null;\n"
@@ -417,26 +451,26 @@ WKUserScript *CKDarkModeUserScriptWithHint(BOOL systemDark, BOOL enabledForHost,
         @"        const cx = Math.min(innerWidth - 1, Math.max(0, rr.left + rr.width * 0.5));\n"
         @"        const cy = Math.min(innerHeight - 1, Math.max(0, rr.top + rr.height * 0.5));\n"
         @"        const hit = doc.elementsFromPoint(cx, cy);\n"
-        @"        let passed = false;\n"
+        @"        let passed = !hit.includes(el);\n"
         @"        for (const h of hit) {\n"
         @"          if (h === el) { passed = true; continue; }\n"
         @"          if (!passed || el.contains(h)) continue;\n"
         @"          const ht = tag(h);\n"
         @"          if (ht === 'img' || ht === 'picture' || ht === 'figure' || ht === 'video' || ht === 'canvas') {\n"
         @"            const hr = h.getBoundingClientRect();\n"
-        @"            if (hr.width >= 260 && hr.height >= 160) { overPhoto = true; break; }\n"
+        @"            if (hr.width >= 160 && hr.height >= 80) { overPhoto = true; break; }\n"
         @"          }\n"
         @"          const hs = styleOf(h);\n"
         @"          if (hs && hasUrl(hs.backgroundImage) && h !== root() && h !== doc.body) { overPhoto = true; break; }\n"
         @"          const hc = parse(hs?.backgroundColor);\n"
-        @"          if (hc && hc[3] >= 0.85) break;\n"
+        @"          if (hc && hc[3] >= 0.92 && lum(hc) < 0.22 && !h.querySelector('img,picture,figure,canvas')) break;\n"
         @"        }\n"
         @"      }\n"
         @"    }\n"
         @"    if (!overPhoto && bl <= 0.2) {\n"
         @"      const next = mapText(color, bg.c);\n"
         @"      if (next) { mapped.add(css(next)); writes.push([el, 'color', css(next)]); }\n"
-        @"    } else if ((overPhoto || bl > 0.25) && hasOwnText(el)) {\n"
+        @"    } else if ((overPhoto || bl > 0.22) && hasOwnText(el)) {\n"
         @"      if (lum(color) < 0.25) {\n"
         @"        writes.push([el, 'color', s.color]);\n"
         @"      } else if (overPhoto && sheets[VARS]) {\n"
@@ -446,7 +480,7 @@ WKUserScript *CKDarkModeUserScriptWithHint(BOOL systemDark, BOOL enabledForHost,
         @"        const rawCol = parse(rawColStr);\n"
         @"        if (rawCol && lum(rawCol) < 0.25) writes.push([el, 'color', rawColStr]);\n"
         @"      }\n"
-        @"      else if (bl > 0.3 && !bg.image && (mapped.has(css(color)) || contrast(color, bg.c) < 4.5)) writes.push([el, 'color', '#1a1c22']);\n"
+        @"      else if (bl > 0.22 && !bg.image && (mapped.has(css(color)) || contrast(color, bg.c) < 4.5)) { const dk = [26,28,34,1], lt = [245,247,251,1]; writes.push([el, 'color', contrast(dk, bg.c) >= contrast(lt, bg.c) ? '#1a1c22' : '#f5f7fb']); }\n"
         @"    }\n"
         @"  }\n"
         @"  for (const side of SIDES) {\n"
@@ -797,6 +831,8 @@ WKUserScript *CKDarkModeUserScriptWithHint(BOOL systemDark, BOOL enabledForHost,
         @"  try {\n"
         @"    const r = root(), body = doc.body;\n"
         @"    const scheme = String(getComputedStyle(r).colorScheme || '') + ' ' + String(doc.querySelector('meta[name=\"color-scheme\" i]')?.content || '');\n"
+        @"    const darkOnly = /\\bdark\\b/.test(scheme) && !/\\blight\\b/.test(scheme);\n"
+        @"    if (darkOnly) { const probeEl = doc.querySelector('h1,h2,main,p') || body || r; const tc = parse(getComputedStyle(probeEl).color); if (tc && lum(tc) > 0.45) return true; }\n"
         @"    const supportsDark = /\\bdark\\b/.test(scheme) && (!/\\blight\\b/.test(scheme) || matchMedia('(prefers-color-scheme: dark)').matches);\n"
         @"    const canvas = supportsDark ? [30, 30, 30, 1] : [255, 255, 255, 1];\n"
         @"    const page = nativeBg(body || r, canvas);\n"
@@ -900,29 +936,34 @@ WKUserScript *CKDarkModeUserScriptWithHint(BOOL systemDark, BOOL enabledForHost,
         @"const start = safe(() => {\n"
         @"  if (skipDocument()) { report('skipped'); return; }\n"
         @"  state = 'pending';\n"
-        @"  if (KNOWN_NATIVE || earlyNativeDark()) {\n"
+        @"  const nativeHint = KNOWN_NATIVE || earlyNativeDark();\n"
+        @"  if (nativeHint) {\n"
         @"    if (root()) root().setAttribute(NATIVE, '1');\n"
         @"  } else {\n"
         @"    addSheet(PRE, PRE_CSS);\n"
-        @"    let earlyQueued = false;\n"
-        @"    const bmo = new MutationObserver(() => {\n"
-        @"      if (!enabled || state !== 'pending') { bmo.disconnect(); return; }\n"
-        @"      if (root() && !sheets[PRE]) addSheet(PRE, PRE_CSS);\n"
-        @"      if (earlyNativeDark()) {\n"
-        @"        root().setAttribute(NATIVE, '1');\n"
-        @"        removeSheet(PRE);\n"
-        @"        bmo.disconnect();\n"
-        @"        return;\n"
-        @"      }\n"
-        @"      if (!earlyQueued && doc.body && doc.body.firstElementChild) {\n"
-        @"        earlyQueued = true;\n"
-        @"        requestAnimationFrame(() => { if (enabled && state === 'pending') { bmo.disconnect(); classify(false); } });\n"
-        @"      }\n"
-        @"    });\n"
-        @"    bmo.observe(doc, { childList: true, subtree: true, attributes: true, attributeFilter: ['dark', 'data-theme', 'data-color-mode', 'style'] });\n"
-        @"    later(240, () => { bmo.disconnect(); if (enabled && state === 'pending') { classify(false); removeSheet(PRE); } });\n"
         @"  }\n"
-        @"  if (doc.readyState !== 'loading') classify(false);\n"
+        @"  let earlyQueued = false;\n"
+        @"  const tryEarlyClassify = () => {\n"
+        @"    if (!enabled || state !== 'pending' || !doc.body) return false;\n"
+        @"    if (pendingStylesheets()) return false;\n"
+        @"    if (!earlyQueued) {\n"
+        @"      earlyQueued = true;\n"
+        @"      requestAnimationFrame(() => { if (enabled && state === 'pending') { bmo.disconnect(); classify(false); } });\n"
+        @"    }\n"
+        @"    return true;\n"
+        @"  };\n"
+        @"  const bmo = new MutationObserver(() => {\n"
+        @"    if (!enabled || state !== 'pending') { bmo.disconnect(); return; }\n"
+        @"    if (!nativeHint && root() && !sheets[PRE]) addSheet(PRE, PRE_CSS);\n"
+        @"    if (!nativeHint && earlyNativeDark()) {\n"
+        @"      root().setAttribute(NATIVE, '1');\n"
+        @"      removeSheet(PRE);\n"
+        @"    }\n"
+        @"    if (doc.body && (doc.body.firstElementChild || nativeHint)) tryEarlyClassify();\n"
+        @"  });\n"
+        @"  bmo.observe(doc, { childList: true, subtree: true, attributes: true, attributeFilter: ['dark', 'data-theme', 'data-color-mode', 'style'] });\n"
+        @"  later(nativeHint ? 200 : 300, () => { bmo.disconnect(); if (enabled && state === 'pending') { classify(false); removeSheet(PRE); } });\n"
+        @"  if (doc.readyState !== 'loading') { bmo.disconnect(); classify(false); }\n"
         @"  if (doc.readyState === 'complete') later(250, () => classify(false));\n"
         @"});\n"
         @"doc.addEventListener('DOMContentLoaded', safe(() => { classify(false); later(250, () => classify(false)); }));\n"
@@ -931,6 +972,9 @@ WKUserScript *CKDarkModeUserScriptWithHint(BOOL systemDark, BOOL enabledForHost,
         @"  later(250, () => classify(false));\n"
         @"  later(1500, () => classify(false));\n"
         @"}));\n"
+        @"let printPaused = false;\n"
+        @"window.addEventListener('beforeprint', safe(() => { if (enabled && state === 'themed') { printPaused = true; teardown(); } }));\n"
+        @"window.addEventListener('afterprint', safe(() => { if (printPaused && enabled) { printPaused = false; start(); } }));\n"
         @"doc.addEventListener('focusin', onFocus, true);\n"
         @"doc.addEventListener('focusout', onFocus, true);\n"
         @"doc.addEventListener('load', safe(e => {\n"
@@ -941,9 +985,13 @@ WKUserScript *CKDarkModeUserScriptWithHint(BOOL systemDark, BOOL enabledForHost,
         @"    queue.add(e.target);\n"
         @"    schedule();\n"
         @"  }\n"
-        @"  if (enabled && state !== 'pending' && tag(e.target) === 'link' && /stylesheet/i.test(e.target.rel || '')) {\n"
-        @"    clearTimeout(reclassifyTimer);\n"
-        @"    reclassifyTimer = setTimeout(() => classify(true), 100);\n"
+        @"  if (enabled && tag(e.target) === 'link' && /stylesheet/i.test(e.target.rel || '')) {\n"
+        @"    if (state === 'pending' && doc.body && !pendingStylesheets()) {\n"
+        @"      classify(false);\n"
+        @"    } else if (state !== 'pending') {\n"
+        @"      clearTimeout(reclassifyTimer);\n"
+        @"      queueMicrotask(() => { if (enabled && state !== 'pending') classify(true); });\n"
+        @"    }\n"
         @"  }\n"
         @"}), true);\n"
         @"Object.defineProperty(window, '__clackiumDark', {\n"
@@ -961,24 +1009,41 @@ WKUserScript *CKDarkModeUserScriptWithHint(BOOL systemDark, BOOL enabledForHost,
         @"        report('off');\n"
         @"      }\n"
         @"    }),\n"
+        @"    ping: safe(() => {\n"
+        @"      if (state && state !== 'pending') sendReport(state);\n"
+        @"    }),\n"
         @"    get state() { return state; },\n"
         @"    get enabled() { return enabled; }\n"
         @"  })\n"
         @"});\n"
         @"if (enabled) start();\n"
-        @"else state = 'off';\n"
+        @"else {\n"
+        @"  state = 'off';\n"
+        @"  if (doc.readyState !== 'loading') report('off');\n"
+        @"  else doc.addEventListener('DOMContentLoaded', safe(() => { if (!enabled) report('off'); }), { once: true });\n"
+        @"}\n"
         @"})();\n";
-    NSString *configured = [[source stringByReplacingOccurrencesOfString:@"__CK_ENABLED__"
-                                                              withString:enabledForHost ? @"true" : @"false"]
-                            stringByReplacingOccurrencesOfString:@"__CK_KNOWN_NATIVE__"
-                                                      withString:knownNativeDark ? @"true" : @"false"];
+    NSString *disabledJSON = CKJSONHostArray(disabledHosts);
+    NSString *nativeJSON = CKJSONHostArray(knownNativeHosts);
+    NSString *configured = [[[source stringByReplacingOccurrencesOfString:@"__CK_GLOBAL_ENABLED__"
+                                                               withString:globalEnabled ? @"true" : @"false"]
+                             stringByReplacingOccurrencesOfString:@"__CK_DISABLED_HOSTS__"
+                                                       withString:disabledJSON]
+                            stringByReplacingOccurrencesOfString:@"__CK_KNOWN_NATIVE_HOSTS__"
+                                                      withString:nativeJSON];
     return [[WKUserScript alloc] initWithSource:configured
                                   injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                forMainFrameOnly:YES];
 }
 
+WKUserScript *CKDarkModeUserScriptWithHint(BOOL systemDark, BOOL enabledForHost, BOOL knownNativeDark) {
+    (void)systemDark;
+    (void)knownNativeDark;
+    return CKDarkModeUserScriptWithConfig(enabledForHost, nil, nil);
+}
+
 WKUserScript *CKDarkModeUserScript(BOOL systemDark, BOOL enabledForHost) {
-    return CKDarkModeUserScriptWithHint(systemDark, enabledForHost, NO);
+    return CKDarkModeUserScriptWithConfig(enabledForHost, nil, nil);
 }
 
 NS_ASSUME_NONNULL_END

@@ -50,8 +50,8 @@
     const label = (bare(name) || '?').trim().charAt(0).toUpperCase() || '?';
     let n = 0;
     for (const c of String(name)) n = (n * 31 + c.charCodeAt(0)) % 360;
-    const box = h('span', { class: 'fav' + (size ? ' ' + size : ''), 'aria-hidden': 'true' });
-    const fallback = () => { box.textContent = label; box.style.background = `linear-gradient(145deg, hsl(${n} 55% 48%), hsl(${(n + 40) % 360} 60% 34%))`; };
+    const box = h('span', { class: 'fav' + (size ? ' ' + size : '') + (src ? ' has-img' : ''), 'aria-hidden': 'true' });
+    const fallback = () => { box.classList.remove('has-img'); box.textContent = label; box.style.background = `linear-gradient(145deg, hsl(${n} 55% 48%), hsl(${(n + 40) % 360} 60% 34%))`; };
     if (src) box.append(h('img', { src, alt: '', on: { error: fallback } }));
     else fallback();
     return box;
@@ -184,8 +184,17 @@
       main.title = title;
       close.setAttribute('aria-label', 'Close ' + title);
       if (main.lastElementChild.textContent !== title) main.lastElementChild.textContent = title;
-      const favKey = JSON.stringify([t.host || title, t.favicon || '']);
-      if (el.favKey !== favKey) { el.favKey = favKey; main.firstElementChild.replaceWith(mono(t.host || title, t.favicon)); }
+      const favKey = JSON.stringify([isBlank(t.url) ? '__start__' : (t.host || title), t.favicon || '']);
+      if (el.favKey !== favKey) {
+        el.favKey = favKey;
+        if (isBlank(t.url)) {
+          const mark = h('span', { class: 'fav has-img', 'aria-hidden': 'true' });
+          mark.innerHTML = '<svg viewBox="0 0 64 64" style="width:18px;height:18px;border-radius:5px;display:block;stroke:none"><rect width="64" height="64" rx="16" fill="#0c0d10"/><path d="M46.5 46.5A20.5 20.5 0 1 1 46.5 17.5" fill="none" stroke="#ff3b30" stroke-width="8" stroke-linecap="round"/><circle cx="32" cy="32" r="4" fill="#ff5b4d"/><path d="M32 32l13.5-8.5" stroke="#ff756b" stroke-width="3.2" stroke-linecap="round"/></svg>';
+          main.firstElementChild.replaceWith(mark);
+        } else {
+          main.firstElementChild.replaceWith(mono(t.host || title, t.favicon));
+        }
+      }
       if (list.children[index] !== el) list.insertBefore(el, list.children[index] || null);
     });
     nodes.forEach((el) => el.remove());
@@ -249,21 +258,16 @@
       });
     };
     const darkOn = state.darkMode.effectiveOn && !hostMatches(host, state.darkMode.disabledHosts);
-    setDot('d-bridge', state.bridge.connected || (state.bridge.cookieCount || 0) > 0);
-    $('d-bridge').classList.toggle('spin', !!state.bridge.syncing);
     setDot('d-shield', shieldOn);
     $('d-shield').querySelector('.count').textContent = shieldOn && t && t.blockedCount ? (t.blockedCount > 99 ? '99+' : String(t.blockedCount)) : '';
     setDot('d-dark', darkOn);
-    setDot('d-apps', !!inst);
     document.body.classList.toggle('private', !!state.privateMode);
     const pp = $('priv-pill'); if (pp) pp.hidden = !state.privateMode;
     renderDownloads();
     setDot('d-settings', state.update.available);
-    $('d-qa').classList.toggle('on', ui.qa);
-    $('d-qa').setAttribute('aria-pressed', String(ui.qa));
-    for (const p of ['bridge', 'shield', 'darkmode', 'webapps']) {
-      const id = { bridge: 'd-bridge', shield: 'd-shield', darkmode: 'd-dark', webapps: 'd-apps' }[p];
-      $(id).classList.toggle('on', ui.popover === p);
+    for (const p of ['bookmarks', 'shield', 'darkmode']) {
+      const el = $({ bookmarks: 'd-bookmarks', shield: 'd-shield', darkmode: 'd-dark' }[p]);
+      if (el) el.classList.toggle('on', ui.popover === p);
     }
     $('ab-shield').classList.toggle('on', shieldOn);
     $('ab-dark').classList.toggle('on', darkOn);
@@ -386,7 +390,44 @@
     dt.textContent = now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' });
   }
   setInterval(updateStartClock, 30000);
-  function tile(name, src, onClick) {
+  function renderStartUpdate() {
+const el = $('nt-update');
+if (!el) return;
+const u = state.update || {};
+const showPill = !state.privateMode && (u.available || u.installing || !!u.error);
+el.hidden = !showPill;
+if (!showPill) return;
+const busy = !!u.installing;
+const isErr = !busy && !!u.error;
+el.classList.toggle('busy', busy);
+el.classList.toggle('err', isErr);
+const pct = Math.max(0, Math.min(100, Math.round((u.progress || 0) * 100)));
+const ver = u.latest ? ('v' + String(u.latest).replace(/^v/, '')) : '';
+const fillBar = h('div', { class: 'nt-upd-fill', style: busy ? `width:${Math.max(8, pct)}%` : 'width:0%' });
+const dot = h('span', { class: 'nt-upd-dot', 'aria-hidden': 'true' });
+if (busy) {
+      const rawLabel = u.status || (u.stage === 'relaunching' ? 'Relaunching Clackium…' : u.stage === 'installing' ? 'Installing update…' : u.stage === 'verifying' ? 'Verifying signature…' : `Downloading ${ver || 'update'}`);
+      const label = rawLabel.replace(/\s*·\s*\d+%\s*$/, '');
+      el.replaceChildren(fillBar, dot, h('div', { class: 'nt-upd-copy' }, h('span', null, label), pct > 0 ? h('span', { class: 'nt-upd-ver' }, pct + '%') : null));
+      return;
+    }
+if (isErr) {
+el.replaceChildren(
+fillBar, dot,
+h('div', { class: 'nt-upd-copy', title: u.error }, h('span', null, u.error)),
+h('button', { type: 'button', class: 'nt-upd-cta', on: { click: () => setUpdate({ op: 'install', version: u.latest }) } }, 'Retry'),
+h('button', { type: 'button', class: 'nt-upd-x', title: 'Dismiss', 'aria-label': 'Dismiss', on: { click: () => setUpdate({ op: 'later' }) } }, icon('x'))
+);
+return;
+}
+el.replaceChildren(
+fillBar, dot,
+h('div', { class: 'nt-upd-copy' }, h('span', null, 'Update Available'), ver ? h('span', { class: 'nt-upd-ver' }, ver) : null),
+h('button', { type: 'button', class: 'nt-upd-cta', on: { click: () => setUpdate({ op: 'install', version: u.latest }) } }, icon('upcircle'), 'Update & Relaunch'),
+h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-label': 'Remind later', on: { click: () => setUpdate({ op: 'later', version: u.latest }) } }, icon('x'))
+);
+}
+function tile(name, src, onClick) {
     return h('button', { class: 'tile', on: { click: onClick } }, mono(name, src, 'mid'), h('span', null, name));
   }
   // Rebuild only when the serialized items change.
@@ -402,6 +443,7 @@
     $('newtab').hidden = !blank;
     if (blank) {
       updateStartClock();
+      renderStartUpdate();
       const pb = $('nt-private-banner'); if (pb) pb.hidden = !state.privateMode;
       const pbtn = $('nt-priv-btn'); if (pbtn) pbtn.hidden = !!state.privateMode;
       const st = $('nt-status');
@@ -416,7 +458,7 @@
       keyed($('nt-apps'), state.webapps.map((a) => [a.id, a.name, a.iconDataUrl]), () => state.webapps.map((a) => tile(a.name, a.iconDataUrl, () => act('native.webapp', { op: 'open', id: a.id }))));
       const marks = state.bookmarks.slice(0, 12);
       $('nt-marks-wrap').hidden = !state.bookmarks.length;
-      keyed($('nt-marks'), marks.map((m) => [m.url, m.title]), () => marks.map((m) => tile(m.title || bare(hostOf(m.url)), '', () => go(m.url))));
+      keyed($('nt-marks'), marks.map((m) => [m.url, m.title, m.favicon || '']), () => marks.map((m) => tile(m.title || bare(hostOf(m.url)), m.favicon || '', () => go(m.url))));
     }
     const mock = $('mock');
     mock.hidden = !mirror || blank;
@@ -542,8 +584,8 @@
     };
     for (const a of state.webapps) add(a.name, a.url, 'Web App', () => { closeOverlays(); act('native.webapp', { op: 'open', id: a.id }); }, a.iconDataUrl);
     for (const t of state.tabs) if (!isBlank(t.url)) add(t.title, t.url, 'Tab', () => { closeOverlays(); selectTab(t.id); }, t.favicon);
-    for (const m of state.bookmarks) add(m.title, m.url, 'Bookmark', () => navigateFromSpot(m.url));
-    for (const m of state.history) add(m.title, m.url, 'History', () => navigateFromSpot(m.url));
+    for (const m of state.bookmarks) add(m.title, m.url, 'Bookmark', () => navigateFromSpot(m.url), m.favicon || '');
+    for (const m of state.history) add(m.title, m.url, 'History', () => navigateFromSpot(m.url), m.favicon || '');
     items.splice(8);
     if (q) {
       const text = query.trim();
@@ -618,30 +660,15 @@
   }
 
   const POPOVERS = {
-    bridge() {
-      const b = state.bridge;
-      const owned = (b.cookieCount || 0) > 0;
-      const statusTxt = b.syncing ? 'Importing…' : (b.connected ? 'Live sync (Chrome open)' : (owned ? 'Owned locally (offline)' : 'Ready to import'));
-      const out = [
-        line('Status', h('span', { class: 'status' + ((b.connected || owned) ? ' ok' : '') }, statusTxt)),
-        line('Owned logins / cookies', Number(b.cookieCount || 0).toLocaleString('en-US'))
-      ];
-      if (b.lastError) out.push(h('div', { class: 'err', role: 'alert' }, b.lastError));
-      if (!b.connected && !owned) {
-        out.push(h('ol', null,
-          h('li', null, 'Click Import from Chrome below (works with Chrome closed).'),
-          h('li', null, 'Or load chrome-bridge in chrome://extensions for live sync.')),
-          h('div', { class: 'actions start' },
-            button('secondary', 'Reveal Extension Folder', () => act('native.bridge', { op: 'revealExtension' })),
-            button('secondary', 'Copy chrome://extensions', async () => { if (await call('native.bridge', { op: 'copyExtensionsUrl' })) toast('Copied', 'success'); })));
-        if (!b.hostInstalled) out.push(button('secondary', 'Install Native Host', () => act('native.bridge', { op: 'installHost' })));
-      }
-      out.push(button('primary', b.syncing ? 'Importing…' : (b.connected ? 'Sync Now' : 'Import from Chrome'), async () => {
-        state.bridge.syncing = true; render();
-        await act('native.bridge', { op: 'sync' });
-        state.bridge.syncing = false; render();
-      }, b.syncing || mirror));
-      return ['Chrome Logins', out];
+    bookmarks() {
+      const url = pageUrl();
+      const isMarked = !!url && state.bookmarks.some((b) => b.url === url);
+      const items = state.bookmarks.length
+        ? state.bookmarks.slice(0, 14).map((m) => row(m.title || bare(hostOf(m.url)), bare(hostOf(m.url)), () => go(m.url),
+            h('button', { class: 'btn mini', title: 'Remove', 'aria-label': 'Remove bookmark ' + (m.title || m.url), 'data-key': 'pbm' + m.url, on: { click: () => act('native.data', { op: 'toggleBookmark', url: m.url, title: m.title }) } }, icon('x')), m.favicon || ''))
+        : [h('div', { class: 'empty' }, 'No bookmarks yet')];
+      if (url && !isMarked) items.unshift(button('primary', 'Bookmark This Page', () => ACTIONS.bookmark()));
+      return ['Bookmarks', items];
     },
     shield() {
       const s = state.shield, host = pageHost(), t = tab();
@@ -685,12 +712,11 @@
     if (ui.popover === name) { closeOverlays(); return; }
     closeOverlays();
     ui.popover = name;
-    ui.anchor = anchor || $({ bridge: 'd-bridge', shield: state.mode === 'webapp' ? 'ab-shield' : 'd-shield', darkmode: 'd-dark', webapps: 'd-apps' }[name]);
+    ui.anchor = anchor || $({ bookmarks: 'd-bookmarks', shield: state.mode === 'webapp' ? 'ab-shield' : 'd-shield', darkmode: 'd-dark', webapps: 'd-settings' }[name]);
     show($('popover'));
     scrim();
     syncOverlay();
     render();
-    if (name === 'bridge') act('native.bridge', { op: 'status' });
     if (name === 'webapps') act('native.webapp', { op: 'list' });
   }
 
@@ -744,14 +770,15 @@
   function setUpdate(payload) {
     if (mirror) {
       if (payload.op === 'setAuto') state.update.autoUpdate = payload.auto;
-      if (payload.op === 'skip' || payload.op === 'later') state.update.available = false;
+      if (payload.op === 'skip' || payload.op === 'later') { state.update.available = false; state.update.error = ''; }
+      if (payload.op === 'install') { state.update.installing = true; state.update.stage = 'downloading'; state.update.progress = 0.64; state.update.status = 'Downloading v' + (state.update.latest || '0.2.9') + ' · 64%'; }
       render(); return;
     }
     act('native.update', payload);
   }
 
-  function row(title, sub, fn, extra) {
-    return h('div', { class: 'item' }, mono(title, ''),
+  function row(title, sub, fn, extra, fav) {
+    return h('div', { class: 'item' }, mono(title, fav || ''),
       h('button', { class: 'txt', 'data-key': 'r' + title + sub, on: { click: fn } }, h('div', null, title), h('div', null, sub)), extra || null);
   }
   const SETTINGS = {
@@ -764,9 +791,6 @@
           h('button', { type: 'button', 'aria-pressed': String(d.mode === mode), 'data-key': 'g' + mode, on: { click: () => setDark({ op: 'setMode', mode }) } }, label)))),
         line('Touch ID Passkeys', ((state.passwords && state.passwords.passkeys) || 0) + ' saved (WebAuthn active)'),
         line('Saved Passwords (Zero-PIN)', ((state.passwords && state.passwords.count) || 0) + ' logins'),
-        h('div', { class: 'actions start' },
-          button('secondary', 'Import Chrome Passwords', () => act('native.passwords', { op: 'importChrome' })),
-          button('secondary', 'Import Apple Passwords CSV…', () => act('native.passwords', { op: 'importAppleCSV' }))),
         h('label', { class: 'field' }, 'Startup Homepage (blank = Start Page)',
           h('input', { id: 'set-homepage', type: 'text', value: state.homepage || '', placeholder: 'Start Page (default) or https://…', 'data-key': 'homepage', on: { keydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); act('native.data', { op: 'setHomepage', homepage: e.target.value }); toast('Homepage saved', 'success'); } } } })),
         h('div', { class: 'actions start' },
@@ -775,16 +799,45 @@
         line('Version', state.version || '—')
       ];
     },
-    bookmarks() {
+    bridge() {
+const b = state.bridge;
+const owned = (b.cookieCount || 0) > 0;
+const statusTxt = b.syncing ? 'Importing…' : (b.connected ? 'Live sync (Chrome open)' : (owned ? 'Owned locally (works offline)' : 'Ready to import'));
+const out = [
+line('Chrome Login Bridge', h('span', { class: 'status' + ((b.connected || owned) ? ' ok' : '') }, statusTxt)),
+line('Owned logins & cookies', Number(b.cookieCount || 0).toLocaleString('en-US')),
+line('Saved Passwords (Zero-PIN)', ((state.passwords && state.passwords.count) || 0) + ' logins')
+];
+if (b.lastError) out.push(h('div', { class: 'err', role: 'alert' }, b.lastError));
+out.push(
+h('div', { class: 'actions start' },
+button('primary', b.syncing ? 'Importing…' : (owned ? 'Re-import from Chrome' : 'Import from Chrome Now'), async () => {
+state.bridge.syncing = true; render();
+await act('native.bridge', { op: 'sync' });
+state.bridge.syncing = false; render();
+}, b.syncing),
+button('secondary', 'Import Chrome Passwords', () => act('native.passwords', { op: 'importChrome' })),
+button('secondary', 'Import Apple Passwords CSV…', () => act('native.passwords', { op: 'importAppleCSV' }))),
+h('ol', null,
+h('li', null, 'Import from Chrome works directly from disk even while Chrome is closed.'),
+h('li', null, 'For live two-way sync while Chrome is open, load chrome-bridge in chrome://extensions.')),
+h('div', { class: 'actions start' },
+button('secondary', 'Reveal Extension Folder', () => act('native.bridge', { op: 'revealExtension' })),
+button('secondary', 'Copy chrome://extensions', async () => { if (await call('native.bridge', { op: 'copyExtensionsUrl' })) toast('Copied', 'success'); }),
+!b.hostInstalled ? button('secondary', 'Install Native Host', () => act('native.bridge', { op: 'installHost' })) : null)
+);
+return out;
+},
+bookmarks() {
       if (!state.bookmarks.length) return [h('div', { class: 'empty' }, 'No bookmarks')];
       return state.bookmarks.map((m) => row(m.title || m.url, m.url, () => go(m.url),
-        h('button', { class: 'btn', title: 'Remove', 'aria-label': 'Remove bookmark ' + (m.title || m.url), 'data-key': 'bm' + m.url, on: { click: () => act('native.data', { op: 'toggleBookmark', url: m.url, title: m.title }) } }, icon('x'))));
+        h('button', { class: 'btn', title: 'Remove', 'aria-label': 'Remove bookmark ' + (m.title || m.url), 'data-key': 'bm' + m.url, on: { click: () => act('native.data', { op: 'toggleBookmark', url: m.url, title: m.title }) } }, icon('x')), m.favicon || ''));
     },
     history() {
       if (!state.history.length) return [h('div', { class: 'empty' }, 'No history')];
       return [h('div', { class: 'actions' }, button('danger', 'Clear History', async () => { if (await act('native.data', { op: 'clearHistory' })) { state.history = []; render(); } })),
         ...state.history.slice(0, 100).map((m) => row(m.title || m.url, m.url, () => go(m.url),
-          m.ts ? h('span', { class: 'hostpill' }, new Date(m.ts < 1e12 ? m.ts * 1000 : m.ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })) : null))];
+          m.ts ? h('span', { class: 'hostpill' }, new Date(m.ts < 1e12 ? m.ts * 1000 : m.ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })) : null, m.favicon || ''))];
     },
     downloads() {
       if (!state.downloads.length) return [h('div', { class: 'empty' }, 'No downloads')];
@@ -803,7 +856,7 @@
         u.available && u.status ? line('Status', u.status) : null,
         u.available && u.notes ? h('div', { class: 'issue' }, u.notes) : null,
         h('div', { class: 'actions start' }, u.available ? [
-          button('primary', u.installing ? 'Installing…' : 'Install Update', () => setUpdate({ op: 'install', version: u.latest }), u.installing),
+          button('primary', u.installing ? (u.status || 'Updating…') : 'Update & Relaunch', () => setUpdate({ op: 'install', version: u.latest }), u.installing),
           button('secondary', 'Remind Later', () => setUpdate({ op: 'later', version: u.latest }), u.installing),
           button('secondary', 'Skip Version', () => setUpdate({ op: 'skip', version: u.latest }), u.installing)
         ] : button('secondary', 'Check for Updates', () => setUpdate({ op: 'check' }), u.checking)),
@@ -837,8 +890,8 @@
       return;
     }
     box.setAttribute('aria-label', 'Settings');
-    const tabs = h('div', { class: 'seg', role: 'tablist' }, [['general', 'Settings'], ['bookmarks', 'Bookmarks'], ['history', 'History'], ['downloads', 'Downloads'], ['updates', 'Updates']].map(([id, label]) =>
-      h('button', { type: 'button', role: 'tab', 'aria-selected': String(ui.settingsTab === id), 'data-key': 'st' + id, on: { click: () => { ui.settingsTab = id; renderModal(); } } }, label)));
+    const tabs = h('div', { class: 'seg', role: 'tablist' }, [['general', 'General'], ['bridge', 'Chrome'], ['bookmarks', 'Bookmarks'], ['history', 'History'], ['downloads', 'Downloads'], ['updates', 'Updates']].map(([id, label]) =>
+      h('button', { type: 'button', role: 'tab', 'aria-selected': String(ui.settingsTab === id), 'data-key': 'st' + id, on: { click: () => { ui.settingsTab = id; if (id === 'bridge' && !mirror) act('native.bridge', { op: 'status' }); renderModal(); } } }, label)));
     fill(box, header('Clackium'), h('div', { class: 'body' }, tabs, SETTINGS[ui.settingsTab]()));
   }
 
@@ -1035,11 +1088,16 @@
     'install-webapp': openInstall,
     'toggle-qa': toggleQa,
     devtools: () => act('native.tab', { op: 'devtools', id: state.activeTabId }),
-    'sync-bridge': () => act('native.bridge', { op: 'sync' }),
+    'sync-bridge': () => { ui.settingsTab = 'bridge'; openModal('settings'); if (!mirror) act('native.bridge', { op: 'status' }); },
+    'check-updates': () => { ui.settingsTab = 'updates'; openModal('settings'); setUpdate({ op: 'check' }); },
+    'zoom-in': () => act('native.tab', { op: 'zoom', dir: 'in' }),
+    'zoom-out': () => act('native.tab', { op: 'zoom', dir: 'out' }),
+    'zoom-reset': () => act('native.tab', { op: 'zoom', dir: 'reset' }),
+    print: () => act('native.tab', { op: 'print' }),
     find: openFind,
     settings: () => ACTIONS.settings()
   };
-  const SHORTCUTS = { t: 'new-tab', w: 'close-tab', k: 'focus-url', r: 'reload', '[': 'back', ']': 'forward', '\\': 'toggle-sidebar', f: 'find', ',': 'settings' };
+  const SHORTCUTS = { t: 'new-tab', w: 'close-tab', k: 'focus-url', r: 'reload', '[': 'back', ']': 'forward', '\\': 'toggle-sidebar', f: 'find', ',': 'settings', '=': 'zoom-in', '+': 'zoom-in', '-': 'zoom-out', '0': 'zoom-reset', p: 'print' };
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if (ui.spot || ui.modal || ui.popover || ui.find) { e.preventDefault(); closeOverlays(); }
@@ -1073,7 +1131,7 @@
       { id: 't3', title: 'Google', url: 'https://www.google.com/', host: 'www.google.com', loading: false, progress: 1, canGoBack: false, canGoForward: false, favicon: '', blockedCount: 3, installableApp: null }
     ];
     return {
-      version: '0.2.7', mode: 'browser', appearance: 'dark', compact: false, tabs, activeTabId: 't1',
+      version: '0.2.8', mode: 'browser', appearance: 'dark', compact: false, tabs, activeTabId: 't1',
       webapp: null,
       shield: { enabled: true, ruleCount: 148, disabledHosts: [] },
       darkMode: { mode: 'auto', systemDark: true, effectiveOn: true, disabledHosts: [] },

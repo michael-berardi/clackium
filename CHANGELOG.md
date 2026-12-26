@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.8 — 2026-12-26
+
+- **Liquid Glass Start Page Update Indicator & Smooth One-Click Self-Updater:** Added an Antigravity-style Liquid Glass "Update Available" capsule on the Clackium Start Page with one-click **Update & Relaunch**, live streaming download progress (`NSURLSessionDownloadDelegate`), strict SHA-256 checksum + `codesign --verify --deep --strict` verification, atomic `.app` swap with durable rollback, automatic standalone Web App refresh, and instant `NSWorkspace` relaunch.
+- **Zero-White-Flash Link Navigation:** Kept the WebKit page container transparent over Bezel's native gray Liquid Glass backdrop while navigations commit/load, restored opaque `drawsBackground` only after Smart Dark Mode and initial stylesheets settle, and injected host-aware dynamic dark mode scripts so opening links never flashes white.
+- **Cleaner, Balanced Liquid Glass Sidebar & Settings Chrome Tab:** Added a Bookmarks popover icon on the bottom-left (4 evenly balanced dock icons: Bookmarks, Shield, Smart Dark Mode, Settings), moved `+ New Tab` directly below active tabs, moved Downloads directly to the left of Toggle Sidebar in the top nav row, upgraded the docked and floating peek sidebars to layered Liquid Glass with gray-until-hovered macOS stoplights that never bump page content down, and moved Chrome Bridge + Password Import into a dedicated **Chrome** tab in Settings (`Cmd+Shift+B`).
+- **First-Party Native Favicon Engine & Cache:** Added a native origin favicon resolver (`clackium_favicons.m`) that extracts declared `<link rel="icon">`/`apple-touch-icon` and `/favicon.ico`, normalizes raster icons to crisp 64×64 Retina PNG data URIs (preserving SVGs natively), caches per host, and wires real favicons into sidebar tabs, Start Page Favorites, Bookmarks, History, and Spotlight instead of monogram letter boxes.
+- **Safari & Chrome Web Platform Parity (Helium Multi-Site QA):** Added Zoom (`Cmd+=`/`Cmd+-`/`Cmd+0`), Print (`Cmd+P`) with `@media screen` dark-mode print isolation, custom right-click context menu (*Open Link in New Tab*, *Open Link in Private Window*, *Save Image to Downloads*), WebRTC camera/microphone permission prompts + `Info.plist` usage descriptions, dynamic Safari User-Agent detection, muted autoplay parity, stricter `PublicKeyCredential` AbortSignal/timeout compliance, dark-only `color-scheme: dark` detection (Linear.app), mid-luma accent text contrast (Hacker News), and expanded CNN/NPR ad cosmetic collapse.
+
 ## 0.2.7 — 2026-12-26
 
 ### Fixed
