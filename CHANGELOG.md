@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0 (2026-12-26)
+
+- **Bezel-Powered Liquid Glass Desktop Browser:** Rebuilt `Clackium.app` on [Bezel](https://github.com/michael-berardi/bezel) (`bezel/bezel.toml`, `bezel/web/`, `bezel/native/`), producing a 699 KB macOS desktop shell with real `NSVisualEffectView` vibrancy, crisp Liquid Glass panels, silky left-fade-scale compact sidebar peek microanimations, centered Spotlight Command Palette, native Bezel `--mirror` visual QA, and bundled headless CLI engine (`Contents/MacOS/clackium`).
+- **Smart Standalone Web Apps (Zero Chromium):**
+  - Automatic Web App manifest, `apple-touch-icon`, and high-res favicon detection on every page, surfacing a one-click **Install Web App** button right inside the omnibar.
+  - Installs native macOS `.app` bundles under `~/Applications/Clackium Apps/` with crisp 1024px macOS squircle `.icns` icons, APFS copy-on-write cloning of the Bezel engine (zero extra disk blocks), optional Dock pinning, and clean **Standalone Web App Mode** (zero sidebar, sleek 38px Liquid Glass top bar, shared Chrome Bridge cookies, native Ad & Tracker Shield, and Smart Dark Mode).
+  - Added full CLI management: `clackium webapp install|list|open|remove|refresh`.
+- **Native Ad & Tracker Shield + Smart Contextual Dark Mode + Chrome Bridge:** All carried cleanly into the Bezel host with live appearance KVO, live Chrome Bridge cookie-jar sync, and embedded Headless QA Runner.
+- **Fresh Benchmarks:** Re-ran stock benchmarks against Headless Chrome on Clackium 0.2.0 (`288 ms` cold screenshot vs `565 ms` stock Chrome; `559 ms` JS HTML vs `962 ms` stock Chrome).
+
 ## 0.1.3 (2026-12-26)
 
 - **Chrome Bridge Reliability Fixes:**

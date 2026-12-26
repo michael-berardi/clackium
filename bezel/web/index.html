@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clackium</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" class="sprite" aria-hidden="true">
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></symbol>
+  <symbol id="i-fwd" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></symbol>
+  <symbol id="i-reload" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7M20 4v5h-5"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
+  <symbol id="i-install" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M12 8v7m-3-3l3 3 3-3"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.8l2.5 5.1 5.6.8-4 4 .9 5.6-5-2.7-5 2.7.9-5.6-4-4 5.6-.8z"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-sync" viewBox="0 0 24 24"><path d="M4 9a8 8 0 0 1 14-3l2 2M20 4v4h-4M20 15a8 8 0 0 1-14 3l-2-2M4 20v-4h4"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l7 3v5.5c0 4.5-3 7.8-7 9.5-4-1.7-7-5-7-9.5V6z"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></symbol>
+  <symbol id="i-apps" viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><path d="M16.5 13v7M13 16.5h7"/></symbol>
+  <symbol id="i-qa" viewBox="0 0 24 24"><path d="M9 3h6M10 3v6L5 18a2 2 0 0 0 1.8 3h10.4A2 2 0 0 0 19 18l-5-9V3M7.5 14h9"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 6 .5l3-3a4 4 0 0 0-5.700-5.700l-1.500 1.5M14 10a4 4 0 0 0-6-.5l-3 3a4 4 0 0 0 5.700 5.700l1.500-1.5"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M19 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></symbol>
+</svg>
+
+<div id="app">
+  <div id="side-slot"></div>
+  <div id="edge" aria-hidden="true"></div>
+
+  <aside id="sidebar" class="glass" aria-label="Sidebar" data-bezel-drag-region>
+    <nav class="navrow" data-bezel-drag-region>
+      <button class="btn" data-act="back" title="Back (⌘[)" aria-label="Back"><svg><use href="#i-back"/></svg></button>
+      <button class="btn" data-act="forward" title="Forward (⌘])" aria-label="Forward"><svg><use href="#i-fwd"/></svg></button>
+      <button class="btn" data-act="reload" title="Reload (⌘R)" aria-label="Reload"><svg><use href="#i-reload"/></svg></button>
+      <span class="grow" data-bezel-drag-region></span>
+      <button class="btn" data-act="sidebar" title="Toggle Sidebar (⌘\)" aria-label="Toggle sidebar"><svg><use href="#i-sidebar"/></svg></button>
+    </nav>
+
+    <form id="omni" class="omni" autocomplete="off">
+      <svg id="omni-lock" class="omni-lead"><use href="#i-search"/></svg>
+      <input id="url" type="text" spellcheck="false" autocapitalize="off" aria-label="Address" placeholder="Search or enter address">
+      <button type="button" id="install-btn" class="btn mini install" data-act="install" title="Install Web App" aria-label="Install Web App"><svg><use href="#i-install"/></svg></button>
+      <button type="button" id="star-btn" class="btn mini" data-act="bookmark" title="Bookmark (⌘D)" aria-label="Bookmark"><svg><use href="#i-star"/></svg></button>
+    </form>
+
+    <div id="tabs" class="tabs" role="tablist" aria-label="Tabs" data-bezel-drag-region>
+      <div id="pill" aria-hidden="true"></div>
+      <div id="tablist"></div>
+    </div>
+    <button class="newtab-btn" data-act="newtab"><svg><use href="#i-plus"/></svg><span>New Tab</span></button>
+
+    <div id="toasts-side" class="toasts" aria-live="polite"></div>
+
+    <div class="dock" role="toolbar" aria-label="Tools">
+      <button class="dbtn" id="d-bridge" data-act="pop:bridge" title="Chrome Bridge" aria-label="Chrome Bridge"><svg><use href="#i-sync"/></svg><i class="dot"></i></button>
+      <button class="dbtn" id="d-shield" data-act="pop:shield" title="Ad &amp; Tracker Shield" aria-label="Ad and Tracker Shield"><svg><use href="#i-shield"/></svg><i class="dot"></i><b class="count"></b></button>
+      <button class="dbtn" id="d-dark" data-act="pop:darkmode" title="Smart Dark Mode" aria-label="Smart Dark Mode"><svg><use href="#i-moon"/></svg><i class="dot"></i></button>
+      <button class="dbtn" id="d-apps" data-act="pop:webapps" title="Web Apps" aria-label="Web Apps"><svg><use href="#i-apps"/></svg><i class="dot"></i></button>
+      <button class="dbtn" id="d-qa" data-act="qa" title="Headless QA" aria-label="Headless QA" aria-pressed="false"><svg><use href="#i-qa"/></svg></button>
+      <button class="dbtn" id="d-settings" data-act="settings" title="Settings (⌘,)" aria-label="Settings"><svg><use href="#i-gear"/></svg><i class="dot"></i></button>
+    </div>
+  </aside>
+
+  <main id="main">
+    <header id="appbar" class="glass" data-bezel-drag-region>
+      <div class="ab-left" data-bezel-drag-region>
+        <button class="btn" data-act="back" title="Back" aria-label="Back"><svg><use href="#i-back"/></svg></button>
+        <button class="btn" data-act="forward" title="Forward" aria-label="Forward"><svg><use href="#i-fwd"/></svg></button>
+        <button class="btn" data-act="reload" title="Reload" aria-label="Reload"><svg><use href="#i-reload"/></svg></button>
+      </div>
+      <div class="ab-title" data-bezel-drag-region><span id="ab-icon"></span><strong id="ab-name"></strong><span id="ab-host" class="hostpill"></span></div>
+      <div class="ab-right" data-bezel-drag-region>
+        <button class="btn" id="ab-shield" data-act="pop:shield" title="Ad &amp; Tracker Shield" aria-label="Ad and Tracker Shield"><svg><use href="#i-shield"/></svg></button>
+        <button class="btn" id="ab-dark" data-act="darktoggle" title="Smart Dark Mode" aria-label="Smart Dark Mode"><svg><use href="#i-moon"/></svg></button>
+        <button class="btn" data-act="copylink" title="Copy Link" aria-label="Copy link"><svg><use href="#i-link"/></svg></button>
+        <button class="btn text" data-act="openext"><svg><use href="#i-external"/></svg><span>Open in Clackium</span></button>
+      </div>
+      <div id="toasts-bar" class="toasts" aria-live="polite"></div>
+    </header>
+
+    <div id="strip" data-bezel-drag-region><div id="toasts-strip" class="toasts" aria-live="polite"></div></div>
+
+    <div id="row">
+      <section id="canvas" aria-label="Page">
+        <div id="progress"></div>
+        <div id="newtab" hidden>
+          <div class="nt-inner">
+            <h1>Clackium</h1>
+            <button class="nt-search" data-act="spotlight"><svg><use href="#i-search"/></svg><span>Search or enter address</span></button>
+            <div id="nt-apps-wrap"><h2>Web Apps</h2><div id="nt-apps" class="grid"></div></div>
+            <div id="nt-marks-wrap"><h2>Bookmarks</h2><div id="nt-marks" class="grid"></div></div>
+          </div>
+        </div>
+        <div id="mock" hidden aria-hidden="true"></div>
+      </section>
+
+      <aside id="qa" class="glass" aria-label="Headless QA" hidden>
+        <header><strong>Headless QA</strong><button class="btn" data-act="qa" title="Close" aria-label="Close QA"><svg><use href="#i-x"/></svg></button></header>
+        <div class="qa-actions">
+          <button class="primary" data-qa="audit">Run WCAG Audit</button>
+          <div class="pair">
+            <button class="secondary" data-qa="desktop">Desktop 1920px</button>
+            <button class="secondary" data-qa="mobile">Mobile 375px</button>
+          </div>
+        </div>
+        <div id="qa-out"></div>
+      </aside>
+    </div>
+  </main>
+</div>
+
+<div id="find" class="glass" role="search" hidden>
+  <svg><use href="#i-search"/></svg>
+  <input id="find-input" type="text" spellcheck="false" aria-label="Find in page" placeholder="Find">
+  <button class="btn" data-act="findprev" title="Previous" aria-label="Previous match"><svg><use href="#i-up"/></svg></button>
+  <button class="btn" data-act="findnext" title="Next" aria-label="Next match"><svg><use href="#i-down"/></svg></button>
+  <button class="btn" data-act="findclose" title="Close" aria-label="Close find"><svg><use href="#i-x"/></svg></button>
+</div>
+
+<div id="scrim" hidden></div>
+<div id="spot" class="sheet glass" role="dialog" aria-modal="true" aria-label="Command palette" hidden>
+  <div class="spot-head"><svg><use href="#i-search"/></svg><input id="spot-input" type="text" spellcheck="false" autocapitalize="off" aria-label="Search" role="combobox" aria-expanded="true" aria-controls="spot-list" placeholder="Search or enter address"></div>
+  <div id="spot-list" role="listbox"></div>
+</div>
+<div id="modal" class="sheet glass" role="dialog" aria-modal="true" hidden></div>
+<div id="popover" class="glass" role="dialog" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>

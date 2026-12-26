@@ -17,10 +17,11 @@ mod mcp;
 mod server;
 mod update;
 mod gui;
+mod webapp;
 
 use serde_json::{json, Value};
 
-const VERSION: &str = "0.1.3";
+const VERSION: &str = "0.2.0";
 
 fn print_help() {
     println!("Clackium {} — fast native browser in Clack (desktop + headless QA/agent engine)", VERSION);
@@ -31,7 +32,8 @@ fn print_help() {
     println!("DESKTOP BROWSER:");
     println!("  app [URL]                  Launch the minimalist desktop browser (Clackium.app)");
     println!("  gui [URL]                  Alias for `app`");
-    println!("  gui-mirror <URL> -o <PNG>  Capture offscreen desktop chrome UI screenshot for visual QA");
+    println!("  gui-mirror <URL> -o <PNG>  Capture offscreen Bezel desktop UI screenshot for visual QA");
+    println!("  webapp install|list|open|remove|refresh  Manage standalone Bezel Web Apps (.app, zero Chromium)");
     println!("");
     println!("EXTRACTION & CRAWLING (fast native engine by default; --js for full WebKit):");
     println!("  html <URL>                 Get HTML (add --js for post-JS DOM)");
@@ -961,6 +963,7 @@ fn main() {
         "crawl" => cmd_crawl(rest),
         "cookies" => cmd_cookies(rest),
         "bridge" => cmd_bridge(rest),
+        "webapp" | "webapps" => webapp::run_webapp_cli(rest),
         "session" => cmd_session(rest),
         "serve" => cmd_serve(rest),
         "mcp" => cmd_mcp(rest),

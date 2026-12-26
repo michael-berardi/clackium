@@ -1,0 +1,52 @@
+[app]
+name = "Clackium"
+version = "0.2.0"
+web = "web"
+
+[window]
+title = "Clackium"
+width = 1440
+height = 920
+min_width = 640
+min_height = 460
+resizable = true
+transparent = true
+vibrancy = "sidebar"
+vibrancy_state = "active"
+title_bar = "overlay"
+traffic_light_position = [16, 16]
+
+[security]
+capabilities = [
+    "window:control",
+    "events",
+    "clipboard:write",
+    "opener",
+    "app:info",
+    "native:init",
+    "native:layout",
+    "native:overlay",
+    "native:tab",
+    "native:nav",
+    "native:shield",
+    "native:darkmode",
+    "native:bridge",
+    "native:webapp",
+    "native:qa",
+    "native:data",
+    "native:update",
+    "native:capture"
+]
+csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; font-src 'self' data:; object-src 'none'"
+
+[native]
+c_sources = [
+    "native/clackium_shield.m",
+    "native/clackium_darkmode.m",
+    "native/clackium_webapps.m",
+    "native/clackium_bezel.m"
+]
+macos_frameworks = ["Cocoa", "WebKit", "JavaScriptCore", "QuartzCore", "Security", "CoreFoundation"]
+
+[updates]
+repo = "michael-berardi/clackium"

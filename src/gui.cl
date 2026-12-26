@@ -1,11 +1,5 @@
-//! Desktop browser entry points. Native code lives in platform/*/clackium_gui*.
-
-extern "C" {
-    #[axiom]
-    fn ck_guiffi_run(initial_url: String, cookie_jar_path: String, data_dir: String) -> i64;
-    #[axiom]
-    fn ck_guiffi_mirror(url: String, out_png: String, width: i64, height: i64) -> String;
-}
+//! Desktop browser launcher & Bezel mirror entry points.
+//! The desktop browser UI runs on Bezel (bezel/bezel.toml -> Clackium.app/Contents/MacOS/clackium-desktop).
 
 fn data_dir_from(explicit: &str, home: &str) -> String {
     if !explicit.is_empty() {
@@ -18,10 +12,7 @@ fn data_dir_from(explicit: &str, home: &str) -> String {
 }
 
 fn env_or_empty(name: &str) -> String {
-    match std::env::var(name) {
-        Some(v) => v,
-        None => String::new(),
-    }
+    std::env::var(name).unwrap_or_default()
 }
 
 fn check_mirror_args(out_png: &str, width: i64, height: i64) -> Result<(), String> {
@@ -34,21 +25,65 @@ fn check_mirror_args(out_png: &str, width: i64, height: i64) -> Result<(), Strin
     Ok(())
 }
 
-/// Opens the desktop browser and blocks until it quits. Call from the main thread.
-pub fn run_desktop_browser(initial_url: &str, cookie_jar_path: &str) -> i32 {
-    let dir = data_dir_from(&env_or_empty("CLACKIUM_DATA_DIR"), &env_or_empty("HOME"));
-    let rc = unsafe { ck_guiffi_run(initial_url.to_string(), cookie_jar_path.to_string(), dir) };
-    rc as i32
+pub fn find_bezel_desktop_binary() -> Option<String> {
+    if let Some(exe) = std::env::args().next() {
+        if let Some(idx) = exe.rfind('/') {
+            let sib = format!("{}/clackium-desktop", &exe[..idx]);
+            if std::fs::metadata(&sib).is_ok() {
+                return Some(sib);
+            }
+        }
+    }
+    let installed = "/Applications/Clackium.app/Contents/MacOS/clackium-desktop".to_string();
+    if std::fs::metadata(&installed).is_ok() {
+        return Some(installed);
+    }
+    let local_out = ".clack-out/clackium-desktop".to_string();
+    if std::fs::metadata(&local_out).is_ok() {
+        return Some(local_out);
+    }
+    None
 }
 
-/// Captures the whole browser window offscreen as a 2x PNG.
-pub fn mirror_screenshot(url: &str, out_png: &str, width: i64, height: i64) -> Result<(), String> {
+/// Launches the Bezel-powered desktop browser (Clackium.app).
+pub fn run_desktop_browser(initial_url: &str, _cookie_jar_path: &str) -> i32 {
+    let dir = data_dir_from(&env_or_empty("CLACKIUM_DATA_DIR"), &env_or_empty("HOME"));
+    if let Some(bin) = find_bezel_desktop_binary() {
+        let mut cmd = std::process::Command::new(&bin);
+        if !dir.is_empty() {
+            cmd.env("CLACKIUM_DATA_DIR", &dir);
+        }
+        if !initial_url.is_empty() {
+            cmd.arg(initial_url);
+        }
+        match cmd.status() {
+            Ok(st) => st.code().unwrap_or(0),
+            Err(e) => {
+                eprintln!("error: failed to launch Bezel desktop browser ({}): {}", bin, e);
+                1
+            }
+        }
+    } else {
+        eprintln!("error: Clackium Bezel desktop binary not found. Install Clackium.app or run ./scripts/bundle_macos_app.sh.");
+        1
+    }
+}
+
+/// Captures the Bezel desktop UI offscreen via Bezel's built-in disposable `--mirror` mode.
+pub fn mirror_screenshot(_url: &str, out_png: &str, width: i64, height: i64) -> Result<(), String> {
     check_mirror_args(out_png, width, height)?;
-    let err = unsafe { ck_guiffi_mirror(url.to_string(), out_png.to_string(), width, height) };
-    if err.is_empty() {
+    let bin = find_bezel_desktop_binary()
+        .ok_or_else(|| "mirror screenshot: Bezel desktop binary not found".to_string())?;
+    let w_str = format!("{}", width);
+    let h_str = format!("{}", height);
+    let status = std::process::Command::new(&bin)
+        .args(["--mirror", "--width", &w_str, "--height", &h_str, "--screenshot", out_png])
+        .status()
+        .map_err(|e| format!("mirror screenshot: {}", e))?;
+    if status.success() {
         Ok(())
     } else {
-        Err(format!("mirror screenshot: {}", err))
+        Err("mirror screenshot: bezel mirror exited non-zero".to_string())
     }
 }
 

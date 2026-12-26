@@ -10,7 +10,7 @@ mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 cd "$root"
 [ "$(uname -s)" = Darwin ] || { echo "bundle_macos_app: macOS only" >&2; exit 1; }
-for tool in clack python3 sips iconutil codesign plutil; do
+for tool in clack bezel python3 sips iconutil codesign plutil; do
   command -v "$tool" >/dev/null || { echo "bundle_macos_app: missing tool: $tool" >&2; exit 1; }
 done
 
@@ -22,6 +22,10 @@ repository="$(sed -n 's/^repository = "\(.*\)"/\1/p' clack.toml | head -1)"
 clack build --release .
 bin="$root/.clack-out/clackium"
 [ -x "$bin" ] || { echo "bundle_macos_app: build produced no $bin" >&2; exit 1; }
+
+desktop_bin="$root/.clack-out/clackium-desktop"
+bezel build --release -o "$desktop_bin" "$root/bezel"
+[ -x "$desktop_bin" ] || { echo "bundle_macos_app: bezel build produced no $desktop_bin" >&2; exit 1; }
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -123,6 +127,7 @@ done
 app="$work/Clackium.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/Clackium.icns"
+install -m 755 "$desktop_bin" "$app/Contents/MacOS/clackium-desktop"
 install -m 755 "$bin" "$app/Contents/MacOS/clackium"
 if [ -d "$root/chrome-bridge" ]; then
   cp -R "$root/chrome-bridge" "$app/Contents/Resources/chrome-bridge"
@@ -135,7 +140,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>dev.clackium.browser</string>
   <key>CFBundleName</key><string>Clackium</string>
   <key>CFBundleDisplayName</key><string>Clackium</string>
-  <key>CFBundleExecutable</key><string>clackium</string>
+  <key>CFBundleExecutable</key><string>clackium-desktop</string>
   <key>CFBundleIconFile</key><string>Clackium</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
@@ -163,8 +168,10 @@ plutil -lint "$app/Contents/Info.plist" >/dev/null
 
 SIGN_ID="${CODESIGN_IDENTITY:--}"
 if [ "$SIGN_ID" = "-" ]; then
+    codesign --force --sign - "$app/Contents/MacOS/clackium"
     codesign --force --deep --sign - "$app"
 else
+    codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$app/Contents/MacOS/clackium"
     codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$app"
     codesign --verify --strict --verbose=2 "$app"
 fi
