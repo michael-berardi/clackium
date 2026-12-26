@@ -25,6 +25,12 @@ extern "C" {
     fn ck_chrome_decrypt_v10_hex(password: String, hex: String) -> String;
 }
 
+/// ID of the bundled extension, fixed by the `key` in `chrome-bridge/manifest.json`.
+pub const DEFAULT_EXTENSION_ID: &str = "olmfodaelmnacdidmenfknoojoifchbl";
+
+/// The browsers `--browser all` installs for.
+const ALL_BROWSERS: [&str; 5] = ["chrome", "chrome-canary", "chromium", "brave", "edge"];
+
 const HOST_NAME: &str = "com.clackium.bridge";
 const DEFAULT_CDP: &str = "http://127.0.0.1:9222";
 const MAX_FROM_EXTENSION: usize = 67108864;
@@ -280,6 +286,7 @@ fn bridge_request(mut req: Value) -> Result<Value, String> {
 /// State of the bridge as JSON.
 pub fn status_json() -> String {
     let mut out = json!({ "ok": true, "socket": default_socket_path(), "host_name": HOST_NAME, "running": false, "extension_connected": false });
+    out["host_installed"] = json!(any_host_installed());
     match bridge_request(json!({ "op": "status" })) {
         Ok(res) => {
             out["running"] = json!(true);
@@ -314,7 +321,9 @@ fn host_manifest_dir(browser: &str) -> Result<String, String> {
         "chrome-canary" => if mac { "Google/Chrome Canary" } else { "google-chrome-unstable" },
         "chrome-for-testing" => if mac { "Google/Chrome for Testing" } else { "google-chrome-for-testing" },
         "chromium" => if mac { "Chromium" } else { "chromium" },
-        _ => return Err(format!("unknown browser '{}': use chrome, chrome-beta, chrome-canary, chrome-for-testing or chromium", browser)),
+        "brave" => "BraveSoftware/Brave-Browser",
+        "edge" => if mac { "Microsoft Edge" } else { "microsoft-edge" },
+        _ => return Err(format!("unknown browser '{}': use chrome, chrome-beta, chrome-canary, chrome-for-testing, chromium, brave, edge or all", browser)),
     };
     let base = if mac { format!("{}/Library/Application Support", home()) } else { format!("{}/.config", home()) };
     Ok(env_or("CLACKIUM_NM_DIR", format!("{}/{}/NativeMessagingHosts", base, sub)))
@@ -339,6 +348,56 @@ fn private_dir(dir: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// True when the native messaging manifest exists for `browser` (`all`: for any of the browsers).
+pub fn host_installed(browser: &str) -> bool {
+    if browser == "all" {
+        return any_host_installed();
+    }
+    match host_manifest_dir(browser) {
+        Ok(dir) => std::path::Path::new(&format!("{}/{}.json", dir, HOST_NAME)).exists(),
+        Err(_) => false,
+    }
+}
+
+fn any_host_installed() -> bool {
+    for b in ["chrome", "chrome-beta", "chrome-canary", "chrome-for-testing", "chromium", "brave", "edge"] {
+        if host_installed(b) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Folder of the unpacked extension that ships with this binary.
+pub fn extension_path() -> Result<String, String> {
+    let mut places: Vec<String> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = exe.display().to_string();
+        // An installed binary is often a symlink into the folder that holds the extension.
+        let real = match std::fs::canonicalize(&exe) {
+            Ok(p) => p.display().to_string(),
+            Err(_) => exe,
+        };
+        let cut = real.rfind("/");
+        if cut > 0 {
+            let dir = &real[..(cut as usize)];
+            places.push(format!("{}/../Resources/chrome-bridge", dir));
+            places.push(format!("{}/chrome-bridge", dir));
+            places.push(format!("{}/../chrome-bridge", dir));
+        }
+    }
+    places.push(format!("{}/.local/share/clackium/chrome-bridge", home()));
+    for place in &places {
+        if std::path::Path::new(&format!("{}/manifest.json", place)).exists() {
+            return Ok(match std::fs::canonicalize(place) {
+                Ok(p) => p.display().to_string(),
+                Err(_) => place.clone(),
+            });
+        }
+    }
+    Err(format!("the chrome-bridge extension folder was not found; looked in {}", places.join(", ")))
+}
+
 /// Registers the native messaging host for exactly one extension. The browser starts a host without a subcommand,
 /// so the manifest points at a small launcher that runs `<bin_path> bridge host`.
 pub fn install_host(extension_id: &str, browser: &str, bin_path: &str) -> Result<String, String> {
@@ -348,12 +407,18 @@ pub fn install_host(extension_id: &str, browser: &str, bin_path: &str) -> Result
     if !bin_path.starts_with("/") {
         return Err(format!("the binary path must be absolute: {}", bin_path));
     }
-    let dir = host_manifest_dir(browser)?;
+    let mut dirs: Vec<String> = Vec::new();
+    if browser == "all" {
+        for b in ALL_BROWSERS {
+            dirs.push(host_manifest_dir(b)?);
+        }
+    } else {
+        dirs.push(host_manifest_dir(browser)?);
+    }
     let own = bridge_dir();
     private_dir(&own)?;
     let launcher = format!("{}/native-host.sh", own);
     write_file(&launcher, &format!("#!/bin/sh\nexec {} bridge host \"$@\"\n", shell_quote(bin_path)), 448)?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir, e))?;
     let manifest = json!({
         "name": HOST_NAME,
         "description": "Clackium cookie bridge",
@@ -361,9 +426,14 @@ pub fn install_host(extension_id: &str, browser: &str, bin_path: &str) -> Result
         "type": "stdio",
         "allowed_origins": vec![format!("chrome-extension://{}/", extension_id)]
     });
-    let path = format!("{}/{}.json", dir, HOST_NAME);
-    write_file(&path, &manifest.to_string(), 384)?;
-    Ok(json!({ "ok": true, "manifest": path, "launcher": launcher, "extension_id": extension_id }).to_string())
+    let mut paths: Vec<String> = Vec::new();
+    for dir in &dirs {
+        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {}", dir, e))?;
+        let path = format!("{}/{}.json", dir, HOST_NAME);
+        write_file(&path, &manifest.to_string(), 384)?;
+        paths.push(path);
+    }
+    Ok(json!({ "ok": true, "manifest": paths[0].clone(), "manifests": paths.clone(), "launcher": launcher, "extension_id": extension_id }).to_string())
 }
 
 // ---- native host ----
@@ -820,6 +890,11 @@ fn candidates(via: &str, cdp_url: &str, can_profile: bool) -> Vec<String> {
 
 /// Reads cookies from Chrome into `jar`.
 pub fn pull_cookies(via: &str, cdp_url: &str, profile: &str, domain: &str, exclude: &str, jar: &mut CookieJar) -> Result<String, String> {
+    Ok(pull_with_remote(via, cdp_url, profile, domain, exclude, jar)?.0)
+}
+
+/// Like `pull_cookies`, also returning what the browser holds.
+fn pull_with_remote(via: &str, cdp_url: &str, profile: &str, domain: &str, exclude: &str, jar: &mut CookieJar) -> Result<(String, Vec<Cookie>), String> {
     let mut errors: Vec<String> = Vec::new();
     for way in candidates(via, cdp_url, true) {
         match fetch_cookies(&way, cdp_url, profile, domain) {
@@ -827,7 +902,8 @@ pub fn pull_cookies(via: &str, cdp_url: &str, profile: &str, domain: &str, exclu
                 let (list, skipped) = got;
                 let wanted = select_cookies(&list, domain, exclude);
                 let merged = jar.merge(&wanted, "", "");
-                return Ok(json!({ "ok": true, "via": way, "fetched": wanted.len(), "merged": merged, "skipped": skipped }).to_string());
+                let summary = json!({ "ok": true, "via": way, "fetched": wanted.len(), "merged": merged, "skipped": skipped }).to_string();
+                return Ok((summary, list));
             }
             Err(e) => {
                 if via != "auto" && !via.is_empty() {
@@ -880,9 +956,37 @@ pub fn push_cookies(via: &str, cdp_url: &str, domain: &str, jar: &CookieJar) -> 
     Err(errors.join("; "))
 }
 
-/// Pulls (the browser wins where both hold a cookie), then pushes the result back. A profile read cannot push.
+/// Everything about a cookie that a push would change in the browser.
+fn cookie_state(c: &Cookie) -> String {
+    format!("{}\t{}\t{}\t{}\t{}", c.value, c.expires, c.secure, c.http_only, c.same_site)
+}
+
+/// The cookies of `wanted` that the browser (`remote`) does not already hold identically.
+fn delta(remote: &[Cookie], wanted: &[Cookie]) -> Vec<Cookie> {
+    let mut remote_map: Map<String, String> = Map::new();
+    for c in remote {
+        // Normalised as the jar stores it.
+        let mut n = c.clone();
+        n.domain = n.domain.to_ascii_lowercase();
+        remote_map.insert(cookie_key(&n), cookie_state(&n));
+    }
+    let mut out: Vec<Cookie> = Vec::new();
+    for c in wanted {
+        let same = match remote_map.get(&cookie_key(c)) {
+            Some(v) => *v == cookie_state(c),
+            None => false,
+        };
+        if !same {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
+/// Pulls (the browser wins where both hold a cookie), then pushes back only what the browser lacks. A profile read cannot push.
 pub fn sync_cookies(via: &str, cdp_url: &str, profile: &str, domain: &str, exclude: &str, jar: &mut CookieJar) -> Result<String, String> {
-    let pulled: Value = serde_json::from_str(&pull_cookies(via, cdp_url, profile, domain, exclude, jar)?)
+    let (summary, remote) = pull_with_remote(via, cdp_url, profile, domain, exclude, jar)?;
+    let pulled: Value = serde_json::from_str(&summary)
         .map_err(|e| format!("sync: {}", e))?;
     let way = text(&pulled, "via");
     let mut out = json!({ "ok": true, "via": way.clone(), "pulled": pulled.clone() });
@@ -890,7 +994,14 @@ pub fn sync_cookies(via: &str, cdp_url: &str, profile: &str, domain: &str, exclu
         out["push_skipped"] = json!("a browser profile can only be read");
     } else {
         let wanted = select_cookies(&jar.cookies, domain, exclude);
-        let (count, failed) = send_cookies(&way, cdp_url, &wanted)?;
+        let to_push = delta(&remote, &wanted);
+        let mut count: i64 = 0;
+        let mut failed: i64 = 0;
+        if !to_push.is_empty() {
+            let sent = send_cookies(&way, cdp_url, &to_push)?;
+            count = sent.0;
+            failed = sent.1;
+        }
         out["pushed"] = json!(count);
         out["failed"] = json!(failed);
     }
@@ -1061,5 +1172,28 @@ mod tests {
             let bad = unsafe { ck_chrome_decrypt_v10_hex("test-password".to_string(), "7631".to_string()) };
             assert_eq!(bad, "");
         }
+    }
+
+    #[test]
+    fn default_extension_id_is_valid() {
+        assert!(valid_extension_id(DEFAULT_EXTENSION_ID));
+    }
+
+    #[test]
+    fn sync_pushes_only_the_delta() {
+        let remote = vec![cookie("same", "1", ".Example.com"), cookie("changed", "old", "a.test")];
+        let mut jar = CookieJar::new();
+        jar.merge(&remote, "", "");
+        assert!(delta(&remote, &jar.cookies).is_empty());
+        jar.set(cookie("changed", "new", "a.test"));
+        jar.set(cookie("local", "3", "a.test"));
+        let out = delta(&remote, &jar.cookies);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].name, "changed");
+        assert_eq!(out[1].name, "local");
+        let mut flagged = cookie("same", "1", "example.test");
+        let held = vec![flagged.clone()];
+        flagged.http_only = true;
+        assert_eq!(delta(&held, &[flagged]).len(), 1);
     }
 }

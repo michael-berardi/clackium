@@ -20,7 +20,7 @@ mod gui;
 
 use serde_json::{json, Value};
 
-const VERSION: &str = "0.1.1";
+const VERSION: &str = "0.1.2";
 
 fn print_help() {
     println!("Clackium {} — fast native browser in Clack (desktop + headless QA/agent engine)", VERSION);
@@ -58,7 +58,7 @@ fn print_help() {
     println!("");
     println!("COOKIES & CHROME LOGIN BRIDGE:");
     println!("  cookies list|get|set|clear|import|export");
-    println!("  bridge status|install-host|host|pull|push|sync   Bi-directional Chrome login/cookie bridge");
+    println!("  bridge status|install-host|extension-path|host|pull|push|sync   Bi-directional Chrome login/cookie bridge");
     println!("");
     println!("MAINTENANCE:");
     println!("  doctor                     Check engines, TLS, Chrome bridge, and paths");
@@ -631,14 +631,32 @@ fn cmd_bridge(args: &[String]) -> i32 {
             0
         }
         "host" => chrome_bridge::run_native_host(),
+        "extension-path" => match chrome_bridge::extension_path() {
+            Ok(path) => {
+                println!("{}", path);
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+                1
+            }
+        },
         "install-host" => {
-            let ext_id = match get_flag_val(rest, "--extension-id", "-e").or_else(|| first_positional(rest)) {
-                Some(id) => id,
-                None => {
-                    eprintln!("error: `bridge install-host` requires --extension-id <chrome-extension-id>");
-                    return 2;
+            // `-b <browser>` must not be taken for a positional extension ID.
+            let mut plain: Vec<String> = Vec::new();
+            let mut skip = false;
+            for a in rest {
+                if skip {
+                    skip = false;
+                } else if a == "-b" {
+                    skip = true;
+                } else {
+                    plain.push(a.clone());
                 }
-            };
+            }
+            let ext_id = get_flag_val(rest, "--extension-id", "-e")
+                .or_else(|| first_positional(&plain))
+                .unwrap_or_else(|| chrome_bridge::DEFAULT_EXTENSION_ID.to_string());
             let browser = get_flag_val(rest, "--browser", "-b").unwrap_or_else(|| "chrome".to_string());
             let bin = std::env::current_exe()
                 .map(|p| p.display().to_string())
@@ -717,7 +735,7 @@ fn cmd_bridge(args: &[String]) -> i32 {
             }
         }
         _ => {
-            eprintln!("error: unknown bridge subcommand `{}` (expected status|install-host|host|pull|push|sync)", sub);
+            eprintln!("error: unknown bridge subcommand `{}` (expected status|install-host|extension-path|host|pull|push|sync)", sub);
             2
         }
     }

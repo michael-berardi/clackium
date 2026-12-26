@@ -49,6 +49,7 @@ fi
 cp "$DIST/clackium-headless" "$STAGE_HL/clackium-headless"
 cp "$DIST/clackium-headless" "$STAGE_HL/clackium"
 cp LICENSE PRIVACY.md README.md "$STAGE_HL/"
+cp -R chrome-bridge "$STAGE_HL/chrome-bridge"
 HL_ARCHIVE="$DIST/clackium-headless-${VERSION}-${OS}-${ARCH}.tar.gz"
 COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname wheel -czf "$HL_ARCHIVE" -C "$STAGE_HL" .
 rm -rf "$STAGE_HL"

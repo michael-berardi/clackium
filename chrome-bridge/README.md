@@ -4,11 +4,11 @@ A browser extension that lets Clackium use the logins of your running Chrome, an
 
 ## Install
 
-1. Open `chrome://extensions`, turn on Developer mode, choose **Load unpacked** and pick this folder.
-2. Open the extension popup and copy the Extension ID.
-3. Register the native host for that ID with `clackium bridge` (see `clackium --help`), then reload the extension.
+1. Run `clackium bridge install-host`.
+2. Open `chrome://extensions`, turn on Developer mode, choose **Load unpacked** and pick this folder
+   (`clackium bridge extension-path` prints it; `Clackium.app` bundles it).
 
-The host accepts that one extension ID only.
+The extension ID is fixed, and the host accepts that one ID only.
 
 ## Use
 

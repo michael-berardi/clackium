@@ -8,6 +8,20 @@ let connected = false;
 let lastError = "";
 let pending = [];
 let flushTimer = null;
+let pongWaiters = [];
+const SET_BATCH = 25;
+const PONG_WAIT_MS = 400;
+
+function settlePong() {
+  for (const done of pongWaiters.splice(0)) done();
+}
+
+// Resolves on the host's pong, on disconnect, or after PONG_WAIT_MS.
+const waitForPong = () =>
+  new Promise((resolve) => {
+    pongWaiters.push(resolve);
+    setTimeout(resolve, PONG_WAIT_MS);
+  });
 
 // Off until the user turns it on in the popup.
 const settings = () => chrome.storage.local.get({ live: false, domain: "", synced: 0 });
@@ -59,12 +73,18 @@ async function run(msg) {
     case "cookies.set": {
       let count = 0;
       let failed = 0;
-      for (const c of msg.cookies || []) {
+      const list = msg.cookies || [];
+      const setOne = async (c) => {
         try {
-          if (await chrome.cookies.set(toChrome(c))) count++;
-          else failed++;
+          return !!(await chrome.cookies.set(toChrome(c)));
         } catch {
-          failed++;
+          return false;
+        }
+      };
+      for (let i = 0; i < list.length; i += SET_BATCH) {
+        for (const ok of await Promise.all(list.slice(i, i + SET_BATCH).map(setOne))) {
+          if (ok) count++;
+          else failed++;
         }
       }
       await addSynced(count);
@@ -86,6 +106,7 @@ async function onMessage(msg) {
   if (msg.event === "pong") {
     connected = true;
     lastError = "";
+    settlePong();
   } else if (msg.event === "changesSaved" || msg.event === "snapshotSaved") {
     await addSynced(msg.count || 0);
   } else if (typeof msg.op === "string") {
@@ -107,19 +128,27 @@ async function hello() {
 
 function connect() {
   if (port) return;
+  let opened;
   try {
-    port = chrome.runtime.connectNative(HOST);
+    opened = chrome.runtime.connectNative(HOST);
+    opened.onMessage.addListener(onMessage);
+    opened.onDisconnect.addListener(() => {
+      const reason = chrome.runtime.lastError?.message || "native host disconnected";
+      // A late event of an earlier port must not drop the current one.
+      if (port !== opened) return;
+      lastError = reason;
+      connected = false;
+      port = null;
+      settlePong();
+    });
+    port = opened;
+    opened.postMessage({ op: "ping" });
   } catch (e) {
     lastError = String(e.message || e);
-    return;
-  }
-  port.onMessage.addListener(onMessage);
-  port.onDisconnect.addListener(() => {
-    lastError = chrome.runtime.lastError?.message || "native host disconnected";
     connected = false;
     port = null;
-  });
-  port.postMessage({ op: "ping" });
+    return;
+  }
   hello();
 }
 
@@ -169,13 +198,17 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
       respond({ ok: true });
     } else {
       connect();
+      if (port && !connected) await waitForPong();
       respond({ ok: true, connected, error: lastError });
     }
   })().catch((e) => respond({ ok: false, error: String(e.message || e) }));
   return true;
 });
 
-chrome.alarms.create("reconnect", { periodInMinutes: 1 });
+// Creating it again on every worker start would keep pushing the next retry back.
+chrome.alarms.get("reconnect").then((alarm) => {
+  if (!alarm) chrome.alarms.create("reconnect", { periodInMinutes: 1 });
+});
 chrome.alarms.onAlarm.addListener(connect);
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);

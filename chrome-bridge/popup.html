@@ -10,6 +10,10 @@
   dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 0 0 10px; }
   dd { margin: 0; text-align: right; }
   label { display: block; margin: 8px 0; }
+  #state { justify-self: end; padding: 1px 8px; border: 1px solid currentColor; border-radius: 10px; font-weight: 600; }
+  #state[data-on=true] { color: light-dark(#14662f, #7ddb97); }
+  #state[data-on=false] { color: light-dark(#9a3412, #ffb38a); }
+  #hint:empty { display: none; }
   input[type=text] { box-sizing: border-box; width: 100%; margin-top: 4px; padding: 5px; }
   button { width: 100%; padding: 7px; }
   code { display: block; overflow-wrap: anywhere; user-select: all; }
@@ -23,6 +27,7 @@
     <dt>Connection</dt><dd id="state" role="status">Checking</dd>
     <dt>Cookies synced</dt><dd id="count">0</dd>
   </dl>
+  <p id="hint" role="status"></p>
   <label><input type="checkbox" id="live"> Live sync</label>
   <label>Domains (comma separated, empty for all)
     <input type="text" id="domain" placeholder="example.com" spellcheck="false">

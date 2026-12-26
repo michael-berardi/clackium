@@ -124,6 +124,9 @@ app="$work/Clackium.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/Clackium.icns"
 install -m 755 "$bin" "$app/Contents/MacOS/clackium"
+if [ -d "$ROOT/chrome-bridge" ]; then
+  cp -R "$ROOT/chrome-bridge" "$app/Contents/Resources/chrome-bridge"
+fi
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

@@ -10,10 +10,12 @@
 #include <unistd.h>
 #include "clack_rt.h"
 #include "clackium_platform.h"
+#import "clackium_shield.h"
+#import "clackium_darkmode.h"
 
-#define CK_SIDE_W 240.0
-#define CK_PAD 8.0
-#define CK_DRAWER_W 320.0
+#define CK_SIDE_W 248.0
+#define CK_PAD 10.0
+#define CK_DRAWER_W 328.0
 #define CK_HISTORY_MAX 5000
 
 static NSString *CKEscape(NSString *s) {
@@ -48,7 +50,7 @@ static NSString *CKHomePage(NSArray<NSDictionary *> *bookmarks, NSArray<NSDictio
         return x == y ? [a compare:b] : x > y ? NSOrderedAscending : NSOrderedDescending;
     }]) add(site, @"");
     return [NSString stringWithFormat:
-        @"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>New Tab</title>"
+        @"<!doctype html><html lang=\"en\" data-clackium-home=\"1\"><head><meta charset=\"utf-8\"><title>New Tab</title>"
          "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'\"><style>"
          ":root{color-scheme:light dark;--bg:#fbfbfd;--fg:#1d1d24;--dim:#62626e;--field:#fff;--line:#0000001a;--tile:#0000000b;--hover:#00000015;--accent:#5b54e8}"
          "@media(prefers-color-scheme:dark){:root{--bg:#18181d;--fg:#f0f0f5;--dim:#a2a2b0;--field:#23232a;--line:#ffffff1c;--tile:#ffffff10;--hover:#ffffff1f;--accent:#9d97ff}}"
@@ -156,8 +158,9 @@ static NSColor *CKDyn(NSColor *light, NSColor *dark) {
 }
 static NSColor *CKGray(CGFloat w, CGFloat a) { return [NSColor colorWithSRGBRed:w green:w blue:w alpha:a]; }
 static NSColor *CKTint(CGFloat a) { return CKDyn(CKGray(0, a), CKGray(1, a * 1.25)); }
-static NSColor *CKHairline(void) { return CKTint(.1); }
-static NSColor *CKSurface(void) { return CKDyn(CKGray(1, 1), [NSColor colorWithSRGBRed:.135 green:.135 blue:.155 alpha:1]); }
+static NSColor *CKHairline(void) { return CKDyn(CKGray(0, .09), CKGray(1, .11)); }
+static NSColor *CKSpecularRim(void) { return CKDyn(CKGray(1, .75), CKGray(1, .20)); }
+static NSColor *CKSurface(void) { return CKDyn(CKGray(1, 1), [NSColor colorWithSRGBRed:.095 green:.098 blue:.112 alpha:1]); }
 
 static NSImage *CKSymbol(NSString *name, CGFloat size, NSColor *color) {
     NSImageSymbolConfiguration *c = [NSImageSymbolConfiguration configurationWithPointSize:size weight:NSFontWeightMedium];
@@ -177,6 +180,112 @@ static void CKDrawText(NSString *s, NSRect r, NSFont *font, NSColor *color, NSTe
     [s drawInRect:r withAttributes:@{NSFontAttributeName: font, NSForegroundColorAttributeName: color, NSParagraphStyleAttributeName: ps}];
 }
 static BOOL CKReduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
+static CAMediaTimingFunction *CKSpringCurve(void) {
+    return [CAMediaTimingFunction functionWithControlPoints:.22f :1.0f :.36f :1.0f];
+}
+
+// Draws a refined multi-layer Liquid Glass card with luminous specular top highlight and crisp edge.
+static void CKDrawLiquidGlass(NSRect bounds, CGFloat radius, BOOL elevated, BOOL clearLook) {
+    NSRect inset = NSInsetRect(bounds, .5, .5);
+    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:inset xRadius:radius yRadius:radius];
+    NSColor *top, *bot;
+    if (clearLook) {
+        top = CKDyn([NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:.56], [NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:.085]);
+        bot = CKDyn([NSColor colorWithSRGBRed:.93 green:.94 blue:.97 alpha:.46], [NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:.045]);
+    } else if (elevated) {
+        top = CKDyn([NSColor colorWithSRGBRed:.99 green:.992 blue:1 alpha:.90], [NSColor colorWithSRGBRed:.165 green:.17 blue:.21 alpha:.88]);
+        bot = CKDyn([NSColor colorWithSRGBRed:.94 green:.95 blue:.975 alpha:.84], [NSColor colorWithSRGBRed:.11 green:.115 blue:.145 alpha:.84]);
+    } else {
+        top = CKDyn([NSColor colorWithSRGBRed:.98 green:.985 blue:1 alpha:.86], [NSColor colorWithSRGBRed:.15 green:.155 blue:.19 alpha:.82]);
+        bot = CKDyn([NSColor colorWithSRGBRed:.93 green:.94 blue:.97 alpha:.80], [NSColor colorWithSRGBRed:.105 green:.11 blue:.14 alpha:.78]);
+    }
+    [NSGraphicsContext saveGraphicsState];
+    [p addClip];
+    [[[NSGradient alloc] initWithStartingColor:top endingColor:bot] drawInRect:inset angle:90];
+    NSRect sheen = NSMakeRect(inset.origin.x, inset.origin.y, inset.size.width, MIN(inset.size.height * .45, 22));
+    NSColor *sTop = CKDyn(CKGray(1, clearLook ? .45 : .60), CKGray(1, clearLook ? .09 : .12));
+    NSColor *sBot = CKDyn(CKGray(1, 0), CKGray(1, 0));
+    [[[NSGradient alloc] initWithStartingColor:sTop endingColor:sBot] drawInRect:sheen angle:90];
+    [NSGraphicsContext restoreGraphicsState];
+    [CKDyn(CKGray(0, .09), CKGray(1, .14)) setStroke];
+    p.lineWidth = .75;
+    [p stroke];
+    NSBezierPath *inner = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(inset, .75, .75) xRadius:MAX(1, radius - .75) yRadius:MAX(1, radius - .75)];
+    [CKSpecularRim() setStroke];
+    inner.lineWidth = .5;
+    [inner stroke];
+}
+
+// Smooth layer scale spring microanimation on tactile button/tab press.
+static void CKAnimatePress(NSView *v, BOOL down) {
+    if (CKReduceMotion() || !v.layer) return;
+    CALayer *L = v.layer;
+    CGFloat w = v.bounds.size.width, h = v.bounds.size.height;
+    if (w <= 0 || h <= 0) return;
+    CATransform3D target = CATransform3DIdentity;
+    if (down) {
+        CATransform3D t = CATransform3DMakeTranslation(w / 2.0, h / 2.0, 0);
+        t = CATransform3DScale(t, .93, .93, 1);
+        target = CATransform3DTranslate(t, -w / 2.0, -h / 2.0, 0);
+    }
+    if (down) {
+        CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"transform"];
+        a.fromValue = [NSValue valueWithCATransform3D:L.presentationLayer ? L.presentationLayer.transform : L.transform];
+        a.toValue = [NSValue valueWithCATransform3D:target];
+        a.duration = .08;
+        a.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+        L.transform = target;
+        [L addAnimation:a forKey:@"ckPress"];
+    } else {
+        CASpringAnimation *s = [CASpringAnimation animationWithKeyPath:@"transform"];
+        s.fromValue = [NSValue valueWithCATransform3D:L.presentationLayer ? L.presentationLayer.transform : L.transform];
+        s.toValue = [NSValue valueWithCATransform3D:target];
+        s.stiffness = 520; s.damping = 26; s.mass = 1;
+        s.duration = s.settlingDuration;
+        L.transform = target;
+        [L addAnimation:s forKey:@"ckPress"];
+    }
+}
+
+#if defined(__MAC_26_0)
+API_AVAILABLE(macos(26.0))
+@interface CKGlassBackdrop : NSGlassEffectView
+@end
+@implementation CKGlassBackdrop
+- (NSView *)hitTest:(NSPoint)p { return nil; }
+@end
+#endif
+
+static NSView *CKMakeGlassBackdrop(NSRect frame, CGFloat radius, BOOL clearStyle, BOOL interactive) {
+#if defined(__MAC_26_0)
+    if (@available(macOS 26.0, *)) {
+        if (NSClassFromString(@"NSGlassEffectView")) {
+            CKGlassBackdrop *g = [[CKGlassBackdrop alloc] initWithFrame:frame];
+            g.cornerRadius = radius;
+            g.style = clearStyle ? NSGlassEffectViewStyleClear : NSGlassEffectViewStyleRegular;
+            g.contentView = [NSView new];
+            g.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+#if defined(__MAC_27_0)
+            if (@available(macOS 27.0, *)) {
+                if ([g respondsToSelector:@selector(setEffectIsInteractive:)]) g.effectIsInteractive = interactive;
+            }
+#endif
+            return g;
+        }
+    }
+#endif
+    return nil;
+}
+
+static void CKUpdateGlassRadius(NSView *g, CGFloat radius) {
+#if defined(__MAC_26_0)
+    if (@available(macOS 26.0, *)) {
+        if ([g isKindOfClass:NSClassFromString(@"NSGlassEffectView")]) {
+            ((NSGlassEffectView *)g).cornerRadius = radius;
+        }
+    }
+#endif
+}
 
 @interface CKWindow : NSWindow
 @property(nonatomic) BOOL mirror;
@@ -211,30 +320,77 @@ static BOOL CKReduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibil
 - (void)mouseExited:(NSEvent *)e { self.hover = NO; }
 @end
 
-// Empty window chrome: drags the window, double-click zooms.
+// Empty window chrome: drags the window, double-click zooms. Supports live Liquid Glass in floating peek mode.
 @interface CKChrome : CKHover
-@property(nonatomic) BOOL paint, floating;
+@property(nonatomic) BOOL paint, floating, mirror;
+@property(nonatomic, strong) NSView *glass;
 @end
 @implementation CKChrome
 - (void)drawRect:(NSRect)r {
     if (self.paint) {
-        // Offscreen captures have no desktop behind them, so the vibrancy is drawn as a plain gradient.
-        NSColor *a = CKDyn([NSColor colorWithSRGBRed:.93 green:.93 blue:.955 alpha:1], [NSColor colorWithSRGBRed:.135 green:.13 blue:.18 alpha:1]);
-        NSColor *b = CKDyn([NSColor colorWithSRGBRed:.89 green:.9 blue:.94 alpha:1], [NSColor colorWithSRGBRed:.09 green:.09 blue:.12 alpha:1]);
-        [[[NSGradient alloc] initWithStartingColor:a endingColor:b] drawInRect:self.bounds angle:90];
+        // Continuous full-height Liquid Glass backdrop (zero clipped sub-rect seams).
+        NSColor *a = CKDyn([NSColor colorWithSRGBRed:.945 green:.950 blue:.965 alpha:1], [NSColor colorWithSRGBRed:.105 green:.110 blue:.138 alpha:1]);
+        NSColor *b = CKDyn([NSColor colorWithSRGBRed:.915 green:.922 blue:.942 alpha:1], [NSColor colorWithSRGBRed:.078 green:.082 blue:.104 alpha:1]);
+        [[[NSGradient alloc] initWithStartingColor:a endingColor:b] drawInRect:self.bounds angle:105];
     }
     if (self.floating) {
-        NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, .5, .5) xRadius:12 yRadius:12];
-        [CKDyn(CKGray(.95, 1), CKGray(.13, 1)) setFill]; [p fill];
-        [CKHairline() setStroke]; [p stroke];
+        if (!self.glass) {
+            // High-frost Liquid Glass drawer hugging the left edge cleanly (zero legible text bleed behind icons).
+            NSRect box = self.bounds;
+            NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(-16, 0, box.size.width + 15.5, box.size.height) xRadius:16 yRadius:16];
+            NSColor *top = CKDyn([NSColor colorWithSRGBRed:.955 green:.960 blue:.978 alpha:.99], [NSColor colorWithSRGBRed:.115 green:.122 blue:.152 alpha:.99]);
+            NSColor *bot = CKDyn([NSColor colorWithSRGBRed:.920 green:.928 blue:.952 alpha:.99], [NSColor colorWithSRGBRed:.084 green:.089 blue:.114 alpha:.99]);
+            [NSGraphicsContext saveGraphicsState];
+            [p addClip];
+            [[[NSGradient alloc] initWithStartingColor:top endingColor:bot] drawInRect:box angle:90];
+            NSRect sheen = NSMakeRect(0, 0, box.size.width, 32);
+            [[[NSGradient alloc] initWithStartingColor:CKDyn(CKGray(1, .50), CKGray(1, .09)) endingColor:CKGray(1, 0)] drawInRect:sheen angle:90];
+            [NSGraphicsContext restoreGraphicsState];
+            // Right-edge luminous glass hairline
+            NSBezierPath *edge = [NSBezierPath bezierPath];
+            [edge moveToPoint:NSMakePoint(box.size.width - .5, 16)];
+            [edge lineToPoint:NSMakePoint(box.size.width - .5, box.size.height - 16)];
+            [CKDyn(CKGray(0, .12), CKGray(1, .18)) setStroke];
+            edge.lineWidth = .75;
+            [edge stroke];
+        } else {
+            NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, .5, .5) xRadius:14 yRadius:14];
+            [CKSpecularRim() setStroke];
+            p.lineWidth = .6;
+            [p stroke];
+        }
     }
 }
 - (void)setFloating:(BOOL)on {
     if (_floating == on) return;
     _floating = on;
+    self.wantsLayer = YES;
+    if (on && !self.mirror && !self.glass) {
+        // Real within-window blur + macOS 26/27 Liquid Glass layered for creamy frost over any webpage
+        NSVisualEffectView *blur = [[NSVisualEffectView alloc] initWithFrame:self.bounds];
+        blur.material = NSVisualEffectMaterialHUDWindow;
+        blur.blendingMode = NSVisualEffectBlendingModeWithinWindow;
+        blur.state = NSVisualEffectStateActive;
+        blur.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        NSView *g = CKMakeGlassBackdrop(self.bounds, 14, NO, YES);
+        if (g) {
+            blur.wantsLayer = YES; blur.layer.cornerRadius = 14; blur.layer.masksToBounds = YES;
+            [g addSubview:blur positioned:NSWindowBelow relativeTo:nil];
+            self.glass = g;
+        } else {
+            self.glass = blur;
+        }
+        [self addSubview:self.glass positioned:NSWindowBelow relativeTo:nil];
+    }
+    if (self.glass) self.glass.hidden = !on;
     NSShadow *s = on ? [NSShadow new] : nil;
-    s.shadowColor = CKGray(0, .4); s.shadowBlurRadius = 24; s.shadowOffset = NSMakeSize(0, -6);
+    s.shadowColor = CKGray(0, .42); s.shadowBlurRadius = 28; s.shadowOffset = NSMakeSize(4, 0);
     self.shadow = s;
+    self.needsDisplay = YES;
+}
+- (void)layout {
+    [super layout];
+    if (self.glass) self.glass.frame = self.bounds;
 }
 - (void)mouseDown:(NSEvent *)e {
     if (e.clickCount == 2) [self.window zoom:nil]; else [self.window performWindowDragWithEvent:e];
@@ -248,43 +404,88 @@ static BOOL CKReduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibil
 - (NSView *)hitTest:(NSPoint)p { return nil; }
 @end
 
+// Floating Liquid Glass panel/card (Find bar, Toast, Suggestions, QA Drawer, Update Banner).
 @interface CKCard : CKFlipped
 @property(nonatomic) CGFloat radius;
-@property(nonatomic) BOOL raised;
+@property(nonatomic) BOOL raised, mirror;
+@property(nonatomic, strong) NSView *glass;
 @end
 @implementation CKCard
+- (void)ensureGlass {
+    if (self.mirror || self.glass) return;
+    CGFloat k = self.radius ?: 12;
+    self.glass = CKMakeGlassBackdrop(self.bounds, k, NO, NO);
+    if (self.glass) {
+        self.wantsLayer = YES;
+        [self addSubview:self.glass positioned:NSWindowBelow relativeTo:nil];
+    }
+}
+- (void)setRadius:(CGFloat)radius {
+    _radius = radius;
+    if (self.glass) CKUpdateGlassRadius(self.glass, radius ?: 12);
+    self.needsDisplay = YES;
+}
+- (void)layout {
+    [super layout];
+    if (self.glass) self.glass.frame = self.bounds;
+}
 - (void)drawRect:(NSRect)r {
-    CGFloat k = self.radius ?: 10;
-    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, .5, .5) xRadius:k yRadius:k];
-    [CKSurface() setFill]; [p fill];
-    [CKHairline() setStroke]; [p stroke];
+    CGFloat k = self.radius ?: 12;
+    if (!self.glass) {
+        CKDrawLiquidGlass(self.bounds, k, self.raised, NO);
+    } else {
+        NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, .5, .5) xRadius:k yRadius:k];
+        [CKSpecularRim() setStroke];
+        p.lineWidth = .5;
+        [p stroke];
+    }
 }
 - (void)setRaised:(BOOL)on {
     _raised = on;
     if (!on) return;
     self.wantsLayer = YES;
     NSShadow *s = [NSShadow new];
-    s.shadowColor = CKGray(0, .28); s.shadowBlurRadius = 18; s.shadowOffset = NSMakeSize(0, -6);
+    s.shadowColor = CKGray(0, .28); s.shadowBlurRadius = 22; s.shadowOffset = NSMakeSize(0, -7);
     self.shadow = s;
 }
 - (void)mouseDown:(NSEvent *)e {}
 @end
 
-// Soft shadow under the page canvas.
+// Hardware-accelerated GPU shadow under the inset webpage canvas (zero software bitmap redraws).
 @interface CKCanvasShadow : CKFlipped
 @end
 @implementation CKCanvasShadow
-- (void)drawRect:(NSRect)r {
-    NSShadow *s = [NSShadow new];
-    s.shadowColor = CKDyn(CKGray(0, .16), CKGray(0, .45)); s.shadowBlurRadius = 7; s.shadowOffset = NSMakeSize(0, -1);
-    [s set];
-    [CKSurface() setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 8, 8) xRadius:10 yRadius:10] fill];
+- (instancetype)initWithFrame:(NSRect)f {
+    if ((self = [super initWithFrame:f])) {
+        self.wantsLayer = YES;
+        self.layer.masksToBounds = NO;
+        [self restyle];
+    }
+    return self;
 }
+- (void)restyle {
+    if (!self.layer) return;
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        BOOL dark = [[self.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]]
+                     isEqualToString:NSAppearanceNameDarkAqua];
+        self.layer.shadowColor = CKGray(0, 1).CGColor;
+        self.layer.shadowOpacity = dark ? .45f : .18f;
+        self.layer.shadowRadius = dark ? 15.0 : 13.0;
+        self.layer.shadowOffset = CGSizeMake(0, -2);
+    }];
+    CGRect box = CGRectInset(self.bounds, 10, 10);
+    if (box.size.width > 0 && box.size.height > 0) {
+        CGPathRef path = CGPathCreateWithRoundedRect(box, 12, 12, NULL);
+        self.layer.shadowPath = path;
+        CGPathRelease(path);
+    }
+}
+- (void)setFrame:(NSRect)frame { [super setFrame:frame]; [self restyle]; }
+- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self restyle]; }
 - (NSView *)hitTest:(NSPoint)p { return nil; }
 @end
 
-// The floating page: rounded, clipped, hairline border.
+// The inset rounded webpage canvas: clipped, glass-rim hairline border.
 @interface CKCanvas : CKFlipped
 @property(nonatomic) BOOL bleed;
 @end
@@ -294,14 +495,14 @@ static BOOL CKReduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibil
     return self;
 }
 - (void)restyle {
-    self.layer.cornerRadius = self.bleed ? 0 : 10;
-    self.layer.borderWidth = self.bleed ? 0 : 1;
+    self.layer.cornerRadius = self.bleed ? 0 : 12;
+    self.layer.borderWidth = self.bleed ? 0 : .75;
     [self.effectiveAppearance performAsCurrentDrawingAppearance:^{ self.layer.borderColor = CKHairline().CGColor; }];
 }
 - (void)setBleed:(BOOL)b { _bleed = b; [self restyle]; }
 - (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self restyle]; }
 - (void)drawRect:(NSRect)r {
-    CGFloat k = self.bleed ? 0 : 10;
+    CGFloat k = self.bleed ? 0 : 12;
     [CKSurface() setFill];
     [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:k yRadius:k] fill];
 }
@@ -320,16 +521,26 @@ static BOOL CKReduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibil
     [p addClip];
     [self.image drawInRect:self.page fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
     [NSGraphicsContext restoreGraphicsState];
-    if (self.radius > 0) { [CKHairline() setStroke]; [p stroke]; }
+    if (self.radius > 0) { [CKHairline() setStroke]; p.lineWidth = .75; [p stroke]; }
 }
 @end
 
+// Pure custom-drawn borderless Liquid Glass icon button: zero AppKit bezel artifacts, spring press feedback, status badge dot.
 @interface CKIconButton : NSButton
-@property(nonatomic) BOOL hover, on;
+@property(nonatomic) BOOL hover, on, pressed, badge;
+@property(nonatomic, strong) NSColor *badgeColor;
 @property(nonatomic, copy) NSString *letter;
 @property(nonatomic, strong) NSImage *shot; // fills the button, top aligned
 @end
 @implementation CKIconButton
+- (instancetype)initWithFrame:(NSRect)f {
+    if ((self = [super initWithFrame:f])) {
+        self.wantsLayer = YES;
+        self.bordered = NO;
+        self.focusRingType = NSFocusRingTypeNone;
+    }
+    return self;
+}
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     for (NSTrackingArea *a in self.trackingAreas) if (a.owner == self) [self removeTrackingArea:a];
@@ -338,6 +549,14 @@ static BOOL CKReduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibil
 }
 - (void)mouseEntered:(NSEvent *)e { self.hover = YES; self.needsDisplay = YES; }
 - (void)mouseExited:(NSEvent *)e { self.hover = NO; self.needsDisplay = YES; }
+- (void)mouseDown:(NSEvent *)e {
+    if (!self.enabled) return;
+    self.pressed = YES; self.needsDisplay = YES;
+    CKAnimatePress(self, YES);
+    [super mouseDown:e];
+    self.pressed = NO; self.needsDisplay = YES;
+    CKAnimatePress(self, NO);
+}
 - (void)drawRect:(NSRect)r {
     if (self.shot) {
         NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, .5, .5) xRadius:8 yRadius:8];
@@ -346,31 +565,96 @@ static BOOL CKReduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibil
         [p addClip];
         [self.shot drawInRect:NSMakeRect(0, 0, self.bounds.size.width, h) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:@{NSImageHintInterpolation: @(NSImageInterpolationHigh)}];
         [NSGraphicsContext restoreGraphicsState];
-        [CKTint(self.hover ? .3 : .14) setStroke]; [p stroke];
+        [CKTint(self.hover ? .32 : .14) setStroke]; [p stroke];
         return;
     }
-    BOOL tile = self.letter != nil, down = self.cell.isHighlighted;
+    BOOL tile = self.letter != nil, down = self.pressed || self.cell.isHighlighted;
     if (self.enabled && (tile || self.hover || self.on || down)) {
-        [CKTint(down ? .14 : self.hover || self.on ? .1 : .055) setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:tile ? 10 : 7 yRadius:tile ? 10 : 7] fill];
+        CGFloat rad = tile ? 10 : 8;
+        NSRect box = NSInsetRect(self.bounds, .5, .5);
+        NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:box xRadius:rad yRadius:rad];
+        if (tile) {
+            [CKDyn(CKGray(1, self.hover ? .72 : .48), CKGray(1, self.hover ? .14 : .075)) setFill];
+            [bg fill];
+            [CKDyn(CKGray(0, .06), CKGray(1, self.hover ? .16 : .09)) setStroke];
+            bg.lineWidth = .5;
+            [bg stroke];
+        } else {
+            NSColor *fill = down
+                ? CKDyn(CKGray(0, .12), CKGray(1, .18))
+                : self.on
+                    ? CKDyn([NSColor.controlAccentColor colorWithAlphaComponent:.14], [NSColor.controlAccentColor colorWithAlphaComponent:.20])
+                    : CKDyn(CKGray(0, .065), CKGray(1, .11));
+            [fill setFill];
+            [bg fill];
+            if (self.on || self.hover) {
+                [CKDyn(CKGray(0, .05), CKGray(1, .13)) setStroke];
+                bg.lineWidth = .5;
+                [bg stroke];
+            }
+        }
     }
-    if (tile && !self.image)
+    if (tile && !self.image) {
         CKDrawText(self.letter, NSMakeRect(0, (self.bounds.size.height - 20) / 2, self.bounds.size.width, 20),
-                   [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold], NSColor.secondaryLabelColor, NSTextAlignmentCenter);
-    else if (tile) CKDrawImage(self.image, NSInsetRect(self.bounds, 8, (self.bounds.size.height - 18) / 2));
-    else [super drawRect:r];
+                   [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold], NSColor.labelColor, NSTextAlignmentCenter);
+    } else if (tile) {
+        CKDrawImage(self.image, NSInsetRect(self.bounds, 8, (self.bounds.size.height - 18) / 2));
+    } else if (self.image) {
+        // Crisp hierarchical vector symbol tinting (consistent disabled/active opacity in both Light & Dark modes).
+        CGFloat alpha = !self.enabled ? .36 : (self.hover || self.on || down) ? 1.0 : .82;
+        NSColor *baseTint = self.contentTintColor ?: NSColor.labelColor;
+        NSColor *finalTint = [baseTint colorWithAlphaComponent:alpha];
+        NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithHierarchicalColor:finalTint];
+        NSImage *rendered = [self.image imageWithSymbolConfiguration:cfg] ?: self.image;
+        NSSize s = rendered.size;
+        if (s.width > 0 && s.height > 0) {
+            NSRect box = NSInsetRect(self.bounds, 5, 5);
+            CGFloat k = MIN(1, MIN(box.size.width / s.width, box.size.height / s.height));
+            NSRect dst = NSMakeRect(NSMidX(box) - s.width * k / 2, NSMidY(box) - s.height * k / 2, s.width * k, s.height * k);
+            [rendered drawInRect:dst fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+        }
+    }
+    if (self.badge) {
+        NSRect dot = NSMakeRect(self.bounds.size.width - 8.5, 4.5, 5.5, 5.5);
+        [self.badgeColor ?: [NSColor colorWithSRGBRed:.20 green:.82 blue:.45 alpha:1] setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:dot] fill];
+    }
 }
 @end
 
-// The one accented action of a panel.
+// The primary accented Liquid Glass action button of a panel.
 @interface CKPrimaryButton : NSButton
 @end
 @implementation CKPrimaryButton
-- (NSSize)intrinsicContentSize { NSSize s = super.intrinsicContentSize; return NSMakeSize(s.width + 12, 28); }
+- (instancetype)initWithFrame:(NSRect)f {
+    if ((self = [super initWithFrame:f])) { self.wantsLayer = YES; self.bordered = NO; }
+    return self;
+}
+- (NSSize)intrinsicContentSize { NSSize s = super.intrinsicContentSize; return NSMakeSize(s.width + 16, 28); }
+- (void)mouseDown:(NSEvent *)e {
+    if (!self.enabled) return;
+    CKAnimatePress(self, YES);
+    [super mouseDown:e];
+    CKAnimatePress(self, NO);
+}
 - (void)drawRect:(NSRect)r {
-    NSColor *fill = CKDyn([NSColor colorWithSRGBRed:.33 green:.30 blue:.88 alpha:1], [NSColor colorWithSRGBRed:.38 green:.35 blue:.92 alpha:1]);
-    [(self.enabled ? [fill blendedColorWithFraction:self.cell.isHighlighted ? .2 : 0 ofColor:NSColor.blackColor] ?: fill : CKTint(.1)) setFill];
-    [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:8 yRadius:8] fill];
+    NSRect box = NSInsetRect(self.bounds, .5, .5);
+    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:box xRadius:8 yRadius:8];
+    NSColor *top = CKDyn([NSColor colorWithSRGBRed:.38 green:.35 blue:.94 alpha:1], [NSColor colorWithSRGBRed:.42 green:.39 blue:.96 alpha:1]);
+    NSColor *bot = CKDyn([NSColor colorWithSRGBRed:.29 green:.26 blue:.84 alpha:1], [NSColor colorWithSRGBRed:.32 green:.29 blue:.86 alpha:1]);
+    if (!self.enabled) {
+        [CKTint(.1) setFill]; [p fill];
+    } else {
+        if (self.cell.isHighlighted) {
+            top = [top blendedColorWithFraction:.18 ofColor:NSColor.blackColor] ?: top;
+            bot = [bot blendedColorWithFraction:.18 ofColor:NSColor.blackColor] ?: bot;
+        }
+        [NSGraphicsContext saveGraphicsState];
+        [p addClip];
+        [[[NSGradient alloc] initWithStartingColor:top endingColor:bot] drawInRect:box angle:90];
+        [NSGraphicsContext restoreGraphicsState];
+        [CKGray(1, .28) setStroke]; p.lineWidth = .5; [p stroke];
+    }
     CKDrawText(self.title, NSMakeRect(8, (self.bounds.size.height - 17) / 2, self.bounds.size.width - 16, 17),
                [NSFont systemFontOfSize:13 weight:NSFontWeightMedium], self.enabled ? NSColor.whiteColor : NSColor.secondaryLabelColor, NSTextAlignmentCenter);
 }
@@ -392,17 +676,18 @@ static BOOL CKReduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibil
 }
 @end
 
+// Liquid Glass Omnibar capsule (stays neatly inside the sidebar, or elevates as centered Spotlight palette in compact mode).
 @interface CKPill : CKFlipped
 @property(nonatomic) double progress;
-@property(nonatomic) BOOL focused, floating;
-@property(nonatomic, strong) NSView *bar;
+@property(nonatomic) BOOL focused, floating, mirror;
+@property(nonatomic, strong) NSView *glass, *bar;
 @property(nonatomic, strong) CAGradientLayer *shimmer;
 @end
 @implementation CKPill
 - (instancetype)initWithFrame:(NSRect)f {
     if ((self = [super initWithFrame:f])) {
-        _bar = [NSView new];
-        _bar.wantsLayer = YES; _bar.layer.masksToBounds = YES; _bar.layer.cornerRadius = 1; _bar.hidden = YES;
+        self.wantsLayer = YES;
+        _bar = [NSView new]; _bar.wantsLayer = YES; _bar.hidden = YES; _bar.layer.cornerRadius = 1; _bar.layer.masksToBounds = YES;
         _shimmer = [CAGradientLayer layer];
         _shimmer.startPoint = CGPointMake(0, .5); _shimmer.endPoint = CGPointMake(1, .5);
         [_bar.layer addSublayer:_shimmer];
@@ -410,75 +695,137 @@ static BOOL CKReduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibil
     }
     return self;
 }
+- (void)ensureGlass {
+    if (self.mirror || self.glass) return;
+    self.glass = CKMakeGlassBackdrop(self.bounds, self.floating ? 14 : 11, !self.floating, YES);
+    if (self.glass) [self addSubview:self.glass positioned:NSWindowBelow relativeTo:nil];
+}
+- (void)layout {
+    [super layout];
+    if (self.glass) self.glass.frame = self.bounds;
+}
 - (void)setProgress:(double)p {
     BOOL was = _progress > 0 && _progress < 1, on = p > 0 && p < 1;
     _progress = p;
     self.bar.hidden = !on;
     if (!on) { [self.shimmer removeAllAnimations]; return; }
-    CGFloat w = self.bounds.size.width - 20;
-    self.bar.frame = NSMakeRect(10, self.bounds.size.height - 3, w * p, 2);
+    CGFloat w = MAX(0, self.bounds.size.width - 22);
+    self.bar.frame = NSMakeRect(11, self.bounds.size.height - 2.5, w * p, 2);
     [CATransaction begin]; [CATransaction setDisableActions:YES];
     self.shimmer.frame = NSMakeRect(0, 0, w, 2);
     [CATransaction commit];
     if (was) return;
     [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
-        CGColorRef base = NSColor.controlAccentColor.CGColor;
-        CGColorRef glow = [NSColor.controlAccentColor blendedColorWithFraction:.6 ofColor:NSColor.whiteColor].CGColor;
+        CGColorRef base = [NSColor.controlAccentColor colorWithAlphaComponent:.85].CGColor;
+        CGColorRef glow = [NSColor.controlAccentColor blendedColorWithFraction:.65 ofColor:NSColor.whiteColor].CGColor;
         self.shimmer.colors = @[(__bridge id)base, (__bridge id)(glow ?: base), (__bridge id)base];
     }];
     self.shimmer.locations = @[@0, @.5, @1];
     if (CKReduceMotion()) return;
     CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"locations"];
-    a.fromValue = @[@-.6, @-.3, @0]; a.toValue = @[@1, @1.3, @1.6]; a.duration = 1.2; a.repeatCount = HUGE_VALF;
+    a.fromValue = @[@-.6, @-.3, @0]; a.toValue = @[@1, @1.3, @1.6]; a.duration = 1.15; a.repeatCount = HUGE_VALF;
     [self.shimmer addAnimation:a forKey:@"shimmer"];
 }
 - (void)setFloating:(BOOL)on {
     if (_floating == on) return;
     _floating = on;
+    if (self.glass) CKUpdateGlassRadius(self.glass, on ? 14 : 11);
     NSShadow *s = on ? [NSShadow new] : nil;
-    s.shadowColor = CKGray(0, .35); s.shadowBlurRadius = 20; s.shadowOffset = NSMakeSize(0, -6);
+    s.shadowColor = CKGray(0, .34); s.shadowBlurRadius = 26; s.shadowOffset = NSMakeSize(0, -8);
     self.shadow = s;
+    self.needsDisplay = YES;
 }
 - (void)drawRect:(NSRect)r {
-    CGFloat inset = self.focused ? 1 : .5;
-    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, inset, inset) xRadius:10 yRadius:10];
-    [(self.focused ? CKSurface() : CKTint(.06)) setFill]; [p fill];
-    [(self.focused ? NSColor.controlAccentColor : CKTint(.05)) setStroke];
-    p.lineWidth = self.focused ? 2 : 1;
-    [p stroke];
+    CGFloat rad = self.floating ? 14 : 11;
+    if (!self.glass) {
+        CKDrawLiquidGlass(self.bounds, rad, self.floating, !self.floating && !self.focused);
+    }
+    if (self.focused) {
+        NSRect inset = NSInsetRect(self.bounds, .75, .75);
+        NSBezierPath *ring = [NSBezierPath bezierPathWithRoundedRect:inset xRadius:rad yRadius:rad];
+        if (!self.glass) {
+            [CKDyn([NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:.92], [NSColor colorWithSRGBRed:.15 green:.155 blue:.195 alpha:.92]) setFill];
+            [ring fill];
+        }
+        [[NSColor.controlAccentColor colorWithAlphaComponent:.58] setStroke];
+        ring.lineWidth = 1.5;
+        [ring stroke];
+    } else if (self.glass) {
+        NSBezierPath *rim = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, .5, .5) xRadius:rad yRadius:rad];
+        [CKDyn(CKGray(0, .06), CKGray(1, .12)) setStroke];
+        rim.lineWidth = .6;
+        [rim stroke];
+    }
 }
 - (void)mouseDown:(NSEvent *)e { for (NSView *v in self.subviews) if ([v isKindOfClass:CKAddressField.class]) [self.window makeFirstResponder:v]; }
 @end
 
+// Liquid Glass vertical tab row with smooth hover highlight, specular active pill, and close-circle hit feedback.
 @interface CKTabItem : CKHover
 @property(nonatomic, copy) NSString *title;
 @property(nonatomic, strong) NSImage *icon;
-@property(nonatomic) BOOL active, loading;
+@property(nonatomic) BOOL active, loading, closeHover;
 @property(nonatomic, copy) void (^onSelect)(void);
 @property(nonatomic, copy) void (^onClose)(void);
 @end
 @implementation CKTabItem
+- (instancetype)initWithFrame:(NSRect)f {
+    if ((self = [super initWithFrame:f])) { self.wantsLayer = YES; }
+    return self;
+}
 - (NSRect)closeBox { return NSMakeRect(self.bounds.size.width - 28, (self.bounds.size.height - 20) / 2, 20, 20); }
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *a in self.trackingAreas) if (a.owner == self) [self removeTrackingArea:a];
+    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil]];
+}
+- (void)mouseMoved:(NSEvent *)e {
+    BOOL ch = NSPointInRect([self convertPoint:e.locationInWindow fromView:nil], self.closeBox);
+    if (ch != self.closeHover) { self.closeHover = ch; self.needsDisplay = YES; }
+}
+- (void)mouseExited:(NSEvent *)e { self.closeHover = NO; [super mouseExited:e]; }
 - (void)drawRect:(NSRect)r {
     CGFloat h = self.bounds.size.height, w = self.bounds.size.width;
-    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 1.5, 2) xRadius:9 yRadius:9];
+    NSRect pillRect = NSInsetRect(self.bounds, 1, 1.5);
+    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:pillRect xRadius:10 yRadius:10];
     if (self.active) {
         [NSGraphicsContext saveGraphicsState];
         NSShadow *s = [NSShadow new];
-        s.shadowColor = CKGray(0, .18); s.shadowBlurRadius = 2; s.shadowOffset = NSMakeSize(0, -.5);
+        s.shadowColor = CKDyn(CKGray(0, .10), CKGray(0, .30)); s.shadowBlurRadius = 6; s.shadowOffset = NSMakeSize(0, -1.5);
         [s set];
-        [CKDyn(CKGray(1, .95), [NSColor colorWithSRGBRed:.25 green:.245 blue:.30 alpha:1]) setFill]; [p fill];
+        [CKDyn([NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:.86], [NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:.145]) setFill];
+        [p fill];
         [NSGraphicsContext restoreGraphicsState];
-    } else if (self.hover) { [CKTint(.06) setFill]; [p fill]; }
-    CKDrawImage(self.icon ?: CKSymbol(self.loading ? @"circle.dotted" : @"globe", 13, NSColor.secondaryLabelColor), NSMakeRect(11, (h - 16) / 2, 16, 16));
+        [CKDyn(CKGray(0, .06), CKGray(1, .17)) setStroke];
+        p.lineWidth = .6;
+        [p stroke];
+        NSBezierPath *top = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(pillRect, .6, .6) xRadius:9.4 yRadius:9.4];
+        [CKSpecularRim() setStroke];
+        top.lineWidth = .45;
+        [top stroke];
+    } else if (self.hover) {
+        [CKDyn(CKGray(0, .055), CKGray(1, .085)) setFill];
+        [p fill];
+    }
+    CKDrawImage(self.icon ?: CKSymbol(self.loading ? @"circle.dotted" : @"globe", 13, NSColor.secondaryLabelColor), NSMakeRect(10, (h - 16) / 2, 16, 16));
     BOOL close = self.active || self.hover;
-    CKDrawText(self.title ?: @"New Tab", NSMakeRect(35, (h - 17) / 2, MAX(0, w - 35 - (close ? 32 : 12)), 17),
+    CKDrawText(self.title ?: @"New Tab", NSMakeRect(34, (h - 17) / 2, MAX(0, w - 34 - (close ? 32 : 12)), 17),
                [NSFont systemFontOfSize:13 weight:self.active ? NSFontWeightMedium : NSFontWeightRegular],
                self.active ? NSColor.labelColor : NSColor.secondaryLabelColor, NSTextAlignmentLeft);
-    if (close) CKDrawImage(CKSymbol(@"xmark", 9.5, NSColor.secondaryLabelColor), self.closeBox);
+    if (close) {
+        NSRect cb = self.closeBox;
+        if (self.closeHover) {
+            [CKDyn(CKGray(0, .09), CKGray(1, .16)) setFill];
+            [[NSBezierPath bezierPathWithOvalInRect:cb] fill];
+        }
+        CKDrawImage(CKSymbol(@"xmark", 9, self.closeHover ? NSColor.labelColor : NSColor.secondaryLabelColor), cb);
+    }
 }
 - (void)mouseDown:(NSEvent *)e {
+    CKAnimatePress(self, YES);
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(.09 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ CKAnimatePress(self, NO); });
     if ((self.active || self.hover) && NSPointInRect(p, self.closeBox)) { if (self.onClose) self.onClose(); }
     else if (self.onSelect) self.onSelect();
 }
@@ -501,27 +848,32 @@ static BOOL CKReduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibil
 @property(nonatomic, copy) void (^onClick)(void);
 @end
 @implementation CKRow
+- (instancetype)initWithFrame:(NSRect)f {
+    if ((self = [super initWithFrame:f])) { self.wantsLayer = YES; }
+    return self;
+}
 - (void)drawRect:(NSRect)r {
     CGFloat h = self.bounds.size.height, w = self.bounds.size.width;
     if (self.selected || self.hover) {
-        [(self.selected ? [NSColor.controlAccentColor colorWithAlphaComponent:.2] : CKTint(.06)) setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 1.5, 1) xRadius:8 yRadius:8] fill];
+        [(self.selected ? [NSColor.controlAccentColor colorWithAlphaComponent:.22] : CKDyn(CKGray(0, .055), CKGray(1, .085))) setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 1, 1) xRadius:9 yRadius:9] fill];
     }
-    CKDrawImage(CKSymbol(self.symbol, 12.5, NSColor.secondaryLabelColor), NSMakeRect(11, (h - 16) / 2, 16, 16));
+    CKDrawImage(CKSymbol(self.symbol, 12.5, self.hover ? NSColor.labelColor : NSColor.secondaryLabelColor), NSMakeRect(10, (h - 16) / 2, 16, 16));
     NSFont *f = [NSFont systemFontOfSize:13];
     if (!self.detail.length) {
-        CKDrawText(self.title, NSMakeRect(35, (h - 17) / 2, w - 45, 17), f, NSColor.secondaryLabelColor, NSTextAlignmentLeft);
+        CKDrawText(self.title, NSMakeRect(34, (h - 17) / 2, w - 44, 17), f, self.hover ? NSColor.labelColor : NSColor.secondaryLabelColor, NSTextAlignmentLeft);
     } else if (h > 36) {
-        CKDrawText(self.title, NSMakeRect(35, 5, w - 45, 17), f, NSColor.labelColor, NSTextAlignmentLeft);
-        CKDrawText(self.detail, NSMakeRect(35, 22, w - 45, 15), [NSFont systemFontOfSize:11], NSColor.secondaryLabelColor, NSTextAlignmentLeft);
+        CKDrawText(self.title, NSMakeRect(34, 5, w - 44, 17), f, NSColor.labelColor, NSTextAlignmentLeft);
+        CKDrawText(self.detail, NSMakeRect(34, 22, w - 44, 15), [NSFont systemFontOfSize:11], NSColor.secondaryLabelColor, NSTextAlignmentLeft);
     } else {
-        CGFloat tw = MIN((w - 55) * .6, ceil([self.title sizeWithAttributes:@{NSFontAttributeName: f}].width) + 2);
-        CKDrawText(self.title, NSMakeRect(35, (h - 17) / 2, tw, 17), f, NSColor.labelColor, NSTextAlignmentLeft);
-        CKDrawText(self.detail, NSMakeRect(43 + tw, (h - 15) / 2, MAX(0, w - tw - 53), 15), [NSFont systemFontOfSize:12], NSColor.secondaryLabelColor, NSTextAlignmentLeft);
+        CGFloat tw = MIN((w - 54) * .6, ceil([self.title sizeWithAttributes:@{NSFontAttributeName: f}].width) + 2);
+        CKDrawText(self.title, NSMakeRect(34, (h - 17) / 2, tw, 17), f, NSColor.labelColor, NSTextAlignmentLeft);
+        CKDrawText(self.detail, NSMakeRect(42 + tw, (h - 15) / 2, MAX(0, w - tw - 52), 15), [NSFont systemFontOfSize:12], NSColor.secondaryLabelColor, NSTextAlignmentLeft);
     }
 }
-- (void)mouseDown:(NSEvent *)e {}
+- (void)mouseDown:(NSEvent *)e { CKAnimatePress(self, YES); }
 - (void)mouseUp:(NSEvent *)e {
+    CKAnimatePress(self, NO);
     if (self.onClick && NSPointInRect([self convertPoint:e.locationInWindow fromView:nil], self.bounds)) self.onClick();
 }
 - (BOOL)isAccessibilityElement { return YES; }
@@ -542,6 +894,8 @@ static BOOL CKReduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibil
 @property(nonatomic, copy) NSString *qaURL;
 @property(nonatomic) BOOL home;
 @property(nonatomic) double zoom;
+@property(nonatomic) NSInteger blockedCount;
+@property(nonatomic, copy) NSString *darkState;
 @end
 @implementation CKTab
 @end
@@ -811,7 +1165,7 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
 @property(nonatomic, strong) CKEdge *edge;
 @property(nonatomic, strong) CKFlipped *pins, *tabList;
 @property(nonatomic, strong) NSScrollView *tabScroll;
-@property(nonatomic, strong) NSBox *divider;
+@property(nonatomic, strong) NSBox *divider, *utilityDivider;
 @property(nonatomic, strong) CKCard *findBar, *toast, *drawer, *suggest, *banner;
 @property(nonatomic, strong) CKPill *omni;
 @property(nonatomic, strong) CKAddressField *address;
@@ -837,7 +1191,15 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
 @property(nonatomic, strong) NSPanel *settings;
 @property(nonatomic, strong) NSTextField *versionLabel;
 @property(nonatomic, strong) NSButton *checkButton;
-@property(nonatomic, strong) NSSwitch *checkSwitch, *autoSwitch;
+@property(nonatomic, strong) NSSwitch *checkSwitch, *autoSwitch, *shieldSwitch, *darkAutoSwitch;
+@property(nonatomic, strong) NSTextField *bridgeStatusLabel;
+@property(nonatomic, strong) WKContentRuleList *shieldRuleList;
+@property(nonatomic, strong) NSMutableSet<NSString *> *shieldDisabledHosts;
+@property(nonatomic, strong) NSMutableSet<NSString *> *darkDisabledHosts;
+@property(nonatomic, strong) NSMutableSet<NSString *> *darkForcedHosts;
+@property(nonatomic) BOOL shieldEnabled, darkAutoEnabled, bridgeConnected, bridgeHostInstalled;
+@property(nonatomic, strong) NSTimer *bridgeWatchTimer;
+@property(nonatomic) time_t lastJarMtime;
 @property(nonatomic, strong) NSMutableArray<CKTab *> *tabs;
 @property(nonatomic, strong) NSMutableArray<CKTabItem *> *tabItems;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSImage *> *icons;
@@ -864,6 +1226,10 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
         _tabs = [NSMutableArray new]; _tabItems = [NSMutableArray new]; _downloads = [NSMutableArray new];
         _closed = [NSMutableArray new]; _pendingURLs = [NSMutableArray new]; _icons = [NSMutableDictionary new];
         _current = -1; _suggestIndex = -1; _showBookmarks = YES; _showSidebar = YES;
+        _shieldEnabled = YES; _darkAutoEnabled = YES;
+        _shieldDisabledHosts = [NSMutableSet new];
+        _darkDisabledHosts = [NSMutableSet new];
+        _darkForcedHosts = [NSMutableSet new];
         _cliPath = NSBundle.mainBundle.executablePath;
     }
     return self;
@@ -882,6 +1248,44 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
     };
     self.bookmarks = [list(@"bookmarks.json") mutableCopy];
     self.history = [list(@"history.json") mutableCopy];
+    NSDictionary *prefs = self.dataDir.length ? CKLoadDict([self file:@"prefs.json"]) : @{};
+    if (prefs[@"shield_enabled"] != nil) self.shieldEnabled = [prefs[@"shield_enabled"] boolValue];
+    if (prefs[@"dark_mode_auto"] != nil) self.darkAutoEnabled = [prefs[@"dark_mode_auto"] boolValue];
+    if ([prefs[@"shield_disabled_hosts"] isKindOfClass:NSArray.class])
+        [self.shieldDisabledHosts addObjectsFromArray:prefs[@"shield_disabled_hosts"]];
+    if ([prefs[@"dark_disabled_hosts"] isKindOfClass:NSArray.class])
+        [self.darkDisabledHosts addObjectsFromArray:prefs[@"dark_disabled_hosts"]];
+    if ([prefs[@"dark_forced_hosts"] isKindOfClass:NSArray.class])
+        [self.darkForcedHosts addObjectsFromArray:prefs[@"dark_forced_hosts"]];
+}
+
+- (void)savePrefs {
+    if (self.mirror || !self.dataDir.length) return;
+    CKWriteJSON(@{
+        @"shield_enabled": @(self.shieldEnabled),
+        @"dark_mode_auto": @(self.darkAutoEnabled),
+        @"shield_disabled_hosts": self.shieldDisabledHosts.allObjects,
+        @"dark_disabled_hosts": self.darkDisabledHosts.allObjects,
+        @"dark_forced_hosts": self.darkForcedHosts.allObjects,
+    }, [self file:@"prefs.json"]);
+}
+
+- (NSString *)hostKeyForURL:(NSURL *)u {
+    if (!u.host.length) return @"";
+    NSString *h = u.host.lowercaseString;
+    return [h hasPrefix:@"www."] ? [h substringFromIndex:4] : h;
+}
+
+- (BOOL)shieldActiveForHost:(NSString *)host {
+    if (!self.shieldEnabled) return NO;
+    return !host.length || ![self.shieldDisabledHosts containsObject:host];
+}
+
+- (BOOL)darkActiveForHost:(NSString *)host {
+    if (host.length && [self.darkDisabledHosts containsObject:host]) return NO;
+    if (host.length && [self.darkForcedHosts containsObject:host]) return YES;
+    NSAppearance *app = self.window.effectiveAppearance ?: NSApp.effectiveAppearance;
+    return self.darkAutoEnabled && CKIsSystemDark(app);
 }
 
 - (void)saveHistory { if (!self.mirror) CKWriteJSON(self.history, [self file:@"history.json"]); }
@@ -943,17 +1347,20 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
     }
     self.canvasShadow = [CKCanvasShadow new];
     self.content = [[CKCanvas alloc] initWithFrame:NSMakeRect(0, 0, 800, 600)];
-    self.banner = [CKCard new]; self.drawer = [CKCard new];
-    self.edge = [CKEdge new]; self.sidebar = [CKChrome new];
-    self.findBar = [CKCard new]; self.findBar.raised = YES;
-    self.toast = [CKCard new]; self.toast.raised = YES; self.toast.radius = 15; self.toast.hidden = YES;
-    self.omni = [CKPill new];
-    self.suggest = [CKCard new]; self.suggest.raised = YES; self.suggest.hidden = YES;
+    self.banner = [CKCard new]; self.banner.mirror = self.mirror; [self.banner ensureGlass];
+    self.drawer = [CKCard new]; self.drawer.mirror = self.mirror; self.drawer.radius = 12; [self.drawer ensureGlass];
+    self.edge = [CKEdge new]; self.sidebar = [CKChrome new]; self.sidebar.mirror = self.mirror; self.sidebar.wantsLayer = YES;
+    self.findBar = [CKCard new]; self.findBar.mirror = self.mirror; self.findBar.raised = YES; self.findBar.radius = 12; [self.findBar ensureGlass];
+    self.toast = [CKCard new]; self.toast.mirror = self.mirror; self.toast.raised = YES; self.toast.radius = 16; self.toast.hidden = YES; self.toast.wantsLayer = YES; [self.toast ensureGlass];
+    self.omni = [CKPill new]; self.omni.mirror = self.mirror; [self.omni ensureGlass];
+    self.suggest = [CKCard new]; self.suggest.mirror = self.mirror; self.suggest.raised = YES; self.suggest.radius = 12; self.suggest.hidden = YES; [self.suggest ensureGlass];
     for (NSView *v in @[self.canvasShadow, self.content, self.banner, self.drawer, self.findBar, self.toast, self.edge, self.sidebar, self.omni, self.suggest])
         [self.root addSubview:v];
 
     self.back = [self button:@"chevron.left" label:@"Back" action:@selector(goBack:) in:self.sidebar];
+    self.back.image = CKSymbol(@"chevron.left", 12, nil);
     self.forward = [self button:@"chevron.right" label:@"Forward" action:@selector(goForward:) in:self.sidebar];
+    self.forward.image = CKSymbol(@"chevron.right", 12, nil);
     self.reload = [self button:@"arrow.clockwise" label:@"Reload" action:@selector(reloadPage:) in:self.sidebar];
     self.sideToggle = [self button:@"sidebar.left" label:@"Toggle Sidebar (⌘S)" action:@selector(toggleSidebar:) in:self.sidebar];
 
@@ -976,10 +1383,15 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
     self.addRow.title = @"New Tab"; self.addRow.symbol = @"plus"; self.addRow.toolTip = @"New Tab (⌘T)";
     self.addRow.onClick = ^{ [weak newTab:nil]; };
     [self.tabList addSubview:self.addRow];
+    self.utilityDivider = [NSBox new];
+    self.utilityDivider.boxType = NSBoxCustom; self.utilityDivider.borderWidth = 0; self.utilityDivider.fillColor = CKHairline();
+    [self.sidebar addSubview:self.utilityDivider];
     self.utility = @[
+        [self button:@"shield.lefthalf.filled" label:@"Ad & Tracker Shield" action:@selector(toggleShieldForSite:) in:self.sidebar],
+        [self button:@"moon.stars" label:@"Smart Dark Mode (⇧⌘D)" action:@selector(toggleDarkForSite:) in:self.sidebar],
         [self button:@"arrow.triangle.2.circlepath" label:@"Sync with Chrome" action:@selector(syncChrome:) in:self.sidebar],
         [self button:@"checkmark.seal" label:@"QA Runner (⇧⌘A)" action:@selector(toggleDrawer:) in:self.sidebar],
-        [self button:@"books.vertical" label:@"Bookmarks, History and Downloads" action:@selector(showLibrary:) in:self.sidebar],
+        [self button:@"book.closed" label:@"Bookmarks, History and Downloads" action:@selector(showLibrary:) in:self.sidebar],
         [self button:@"gearshape" label:@"Settings (⌘,)" action:@selector(showSettings:) in:self.sidebar]];
 
     self.findField = [self field:[NSTextField new] in:self.findBar placeholder:@"Find in page"];
@@ -1056,11 +1468,17 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
 
 - (void)layoutAnimated {
     if (self.mirror || CKReduceMotion()) { [self layout]; return; }
+    BOOL showSide = self.showSidebar || self.peek;
+    if (showSide) self.sidebar.hidden = NO;
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) {
-        c.duration = .22; c.allowsImplicitAnimation = YES;
-        c.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        c.duration = .28; c.allowsImplicitAnimation = YES;
+        c.timingFunction = CKSpringCurve();
         [self layout];
-    } completionHandler:^{ [self layout]; }];
+        self.sidebar.animator.alphaValue = showSide ? 1.0 : 0.0;
+    } completionHandler:^{
+        if (!self.showSidebar && !self.peek) self.sidebar.hidden = YES;
+        [self layout];
+    }];
 }
 
 // The titlebar view is cut down to the traffic lights so it never covers the page or the controls beside it.
@@ -1070,20 +1488,53 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
     NSButton *mini = [self.window standardWindowButton:NSWindowMiniaturizeButton], *zoom = [self.window standardWindowButton:NSWindowZoomButton];
     NSView *bar = close.superview, *holder = bar.superview;
     if (!close || !holder || holder == self.window.contentView.superview) return;
-    if (!self.lightGap) self.lightGap = MAX(18, NSMinX(mini.frame) - NSMinX(close.frame));
+    if (!self.lightGap) self.lightGap = MAX(19, NSMinX(mini.frame) - NSMinX(close.frame));
     BOOL shown = self.showSidebar || self.peek;
     holder.hidden = !shown;
     if (!shown) return;
-    CGFloat inset = self.peek && !self.showSidebar ? CK_PAD : 0, h = 28;
-    NSRect want = NSMakeRect(inset + 10, NSHeight(holder.superview.bounds) - inset - 10 - h, 80, h);
+    CGFloat h = 28;
+    NSRect want = NSMakeRect(12, NSHeight(holder.superview.bounds) - 12 - h, 78, h);
     if (!NSEqualRects(holder.frame, want)) holder.frame = want;
     if (!NSEqualRects(bar.frame, holder.bounds)) bar.frame = holder.bounds;
     NSArray *all = @[close, mini, zoom];
     for (NSUInteger i = 0; i < all.count; i++) {
         NSButton *b = all[i];
-        NSPoint p = NSMakePoint(6 + i * self.lightGap, floor((h - b.frame.size.height) / 2));
+        NSPoint p = NSMakePoint(4 + i * self.lightGap, floor((h - b.frame.size.height) / 2));
         if (!NSEqualPoints(b.frame.origin, p)) [b setFrameOrigin:p];
     }
+}
+
+- (void)refreshUtilityBadges {
+    NSString *host = [self hostKeyForURL:self.tab.web.URL];
+    BOOL shieldOn = [self shieldActiveForHost:host];
+    BOOL darkOn = [self darkActiveForHost:host];
+
+    NSColor *activeGlyph = CKDyn([NSColor colorWithSRGBRed:.16 green:.38 blue:.86 alpha:1], [NSColor colorWithSRGBRed:.62 green:.80 blue:1.0 alpha:1]);
+    CKIconButton *sh = (CKIconButton *)self.utility[0];
+    sh.on = shieldOn;
+    sh.contentTintColor = shieldOn ? activeGlyph : NSColor.secondaryLabelColor;
+    sh.toolTip = shieldOn
+        ? [NSString stringWithFormat:@"Ad & Tracker Shield: On (%ld cosmetic/beacons blocked on this page, %lu native rules)", (long)self.tab.blockedCount, (unsigned long)CKShieldRuleCount()]
+        : @"Ad & Tracker Shield: Off for this site";
+    sh.needsDisplay = YES;
+
+    CKIconButton *dm = (CKIconButton *)self.utility[1];
+    dm.on = darkOn;
+    dm.contentTintColor = darkOn ? activeGlyph : NSColor.secondaryLabelColor;
+    NSString *st = self.tab.darkState.length ? self.tab.darkState : (darkOn ? @"auto" : @"off");
+    dm.toolTip = [NSString stringWithFormat:@"Smart Dark Mode (%@) — ⇧⌘D", st];
+    dm.needsDisplay = YES;
+
+    CKIconButton *br = (CKIconButton *)self.utility[2];
+    br.badge = self.bridgeConnected;
+    br.badgeColor = [NSColor colorWithSRGBRed:.22 green:.84 blue:.48 alpha:1];
+    br.toolTip = self.bridgeConnected ? @"Sync with Chrome (Bridge connected)" : @"Sync with Chrome";
+    br.needsDisplay = YES;
+
+    CKIconButton *qa = (CKIconButton *)self.utility[3];
+    qa.on = self.showDrawer;
+    qa.contentTintColor = self.showDrawer ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
+    qa.needsDisplay = YES;
 }
 
 - (void)layout {
@@ -1094,14 +1545,14 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
 
     self.banner.hidden = !self.showBanner;
     if (self.showBanner) {
-        CGFloat m = MAX(pad, 8), bx = MAX(x, 8), notesH = [(NSTextView *)self.bannerNotes.documentView string].length ? 48 : 0;
+        CGFloat m = MAX(pad, 10), bx = MAX(x, 10), notesH = [(NSTextView *)self.bannerNotes.documentView string].length ? 48 : 0;
         self.banner.frame = NSMakeRect(bx, m, W - m - bx, 76 + notesH);
         [self layoutBanner];
         y = NSMaxY(self.banner.frame) + CK_PAD;
     }
     self.drawer.hidden = !self.showDrawer;
     if (self.showDrawer) {
-        CGFloat m = MAX(pad, 8), top = MAX(y, 8);
+        CGFloat m = MAX(pad, 10), top = MAX(y, 10);
         self.drawer.frame = NSMakeRect(W - m - CK_DRAWER_W, top, CK_DRAWER_W, H - top - m);
         right = NSMinX(self.drawer.frame) - CK_PAD;
         [self layoutDrawer];
@@ -1109,47 +1560,54 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
     self.content.bleed = !docked;
     self.content.frame = NSMakeRect(x, y, MAX(0, right - x), MAX(0, H - y - pad));
     self.canvasShadow.hidden = !docked;
-    self.canvasShadow.frame = NSInsetRect(self.content.frame, -8, -8);
-    self.canvasShadow.needsDisplay = YES;
+    self.canvasShadow.frame = NSInsetRect(self.content.frame, -10, -10);
 
-    // Compact mode parks the sidebar past the left edge; pointing at the edge slides it over the page.
+    // Compact mode parks the sidebar past the left edge; pointing at the edge slides a real Liquid Glass sidebar over the page.
     self.edge.hidden = docked;
-    self.edge.frame = NSMakeRect(0, 0, 5, H);
+    self.edge.frame = NSMakeRect(0, 0, 6, H);
     self.sidebar.floating = floating;
-    self.sidebar.hidden = !docked && !floating && !NSAnimationContext.currentContext.allowsImplicitAnimation;
-    self.sidebar.frame = floating ? NSMakeRect(CK_PAD, CK_PAD, CK_SIDE_W, H - 2 * CK_PAD) : NSMakeRect(docked ? 0 : -CK_SIDE_W - 12, 0, CK_SIDE_W, H);
+    if (!NSAnimationContext.currentContext.allowsImplicitAnimation) {
+        self.sidebar.hidden = !docked && !floating;
+        self.sidebar.alphaValue = (docked || floating) ? 1.0 : 0.0;
+    }
+    self.sidebar.frame = (docked || floating) ? NSMakeRect(0, 0, CK_SIDE_W, H) : NSMakeRect(-CK_SIDE_W - 14, 0, CK_SIDE_W, H);
     self.sidebar.needsDisplay = YES;
-    CGFloat in = CK_SIDE_W - 20, sh = self.sidebar.bounds.size.height;
-    NSArray *nav = @[self.back, self.forward, self.reload, self.sideToggle];
-    for (NSUInteger i = 0; i < nav.count; i++) [nav[i] setFrame:NSMakeRect(CK_SIDE_W - 10 - 30 * (nav.count - i) + 2, 10, 28, 28)];
-    CGFloat sy = 90;
+
+    CGFloat in = CK_SIDE_W - 24, sh = self.sidebar.bounds.size.height;
+    // Paired Back/Forward group + subtle gap before Reload & Sidebar Toggle, all 26x26 aligned with traffic lights.
+    [self.sideToggle setFrame:NSMakeRect(CK_SIDE_W - 12 - 26, 13, 26, 26)];
+    [self.reload     setFrame:NSMakeRect(CK_SIDE_W - 12 - 54, 13, 26, 26)];
+    [self.forward    setFrame:NSMakeRect(CK_SIDE_W - 12 - 86, 13, 26, 26)];
+    [self.back       setFrame:NSMakeRect(CK_SIDE_W - 12 - 112, 13, 26, 26)];
+
+    CGFloat sy = 100;
     NSUInteger rows = (self.pins.subviews.count + 3) / 4;
     self.pins.hidden = !self.showBookmarks || !rows;
     self.divider.hidden = self.pins.hidden;
     if (!self.pins.hidden) {
-        self.pins.frame = NSMakeRect(10, sy, in, rows * 44 - 6);
+        self.pins.frame = NSMakeRect(12, sy, in, rows * 44 - 6);
         CGFloat tw = (in - 18) / 4;
         for (NSUInteger i = 0; i < self.pins.subviews.count; i++) self.pins.subviews[i].frame = NSMakeRect((i % 4) * (tw + 6), (i / 4) * 44, tw, 38);
-        sy += rows * 44 + 4;
-        self.divider.frame = NSMakeRect(14, sy, in - 8, 1);
-        sy += 9;
+        sy += rows * 44 + 6;
+        self.divider.frame = NSMakeRect(14, sy, in - 4, 1);
+        sy += 10;
     }
-    self.tabScroll.frame = NSMakeRect(10, sy, in, MAX(0, sh - sy - 50));
-    CGFloat slot = in / self.utility.count;
-    for (NSUInteger i = 0; i < self.utility.count; i++) self.utility[i].frame = NSMakeRect(10 + slot * i + (slot - 34) / 2, sh - 42, 34, 32);
+    self.tabScroll.frame = NSMakeRect(12, sy, in, MAX(0, sh - sy - 54));
+    self.utilityDivider.fillColor = CKDyn(CKGray(0, .13), CKGray(1, .12));
+    self.utilityDivider.frame = NSMakeRect(12, sh - 48, in, 1);
+    CGFloat uw = 30, ugap = (in - uw * self.utility.count) / MAX(1, (NSInteger)self.utility.count - 1);
+    for (NSUInteger i = 0; i < self.utility.count; i++)
+        self.utility[i].frame = NSMakeRect(round(12 + i * (uw + ugap)), sh - 39, uw, 28);
 
-    CKIconButton *qa = (CKIconButton *)self.utility[1];
-    qa.on = self.showDrawer; qa.needsDisplay = YES;
-    qa.contentTintColor = self.showDrawer ? NSColor.labelColor : NSColor.secondaryLabelColor;
-
+    [self refreshUtilityBadges];
     [self layoutOmni];
     CGFloat cx = NSMinX(self.content.frame), cw = NSWidth(self.content.frame);
     self.findBar.hidden = !self.showFind;
     CGFloat fw = MIN(340, cw - 24);
-    self.findBar.frame = NSMakeRect(cx + cw - fw - 12, y + 12, fw, 40);
-    self.findField.frame = NSMakeRect(14, 11, fw - 190, 18);
-    self.findResult.frame = NSMakeRect(fw - 176, 13, 72, 14);
-    for (NSUInteger i = 0; i < self.findButtons.count; i++) self.findButtons[i].frame = NSMakeRect(fw - 98 + i * 30, 7, 28, 26);
+    self.findBar.frame = NSMakeRect(cx + cw - fw - 12, y + 12, fw, 42);
+    self.findField.frame = NSMakeRect(14, 12, fw - 190, 18);
+    self.findResult.frame = NSMakeRect(fw - 176, 14, 72, 14);
+    for (NSUInteger i = 0; i < self.findButtons.count; i++) self.findButtons[i].frame = NSMakeRect(fw - 98 + i * 30, 8, 26, 26);
     [self layoutToast];
     [self layoutTabs];
     [self layoutWeb];
@@ -1157,19 +1615,24 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
     if (!self.suggest.hidden) [self renderSuggestions];
 }
 
-// The pill rests in the sidebar and grows over the page while an address is being typed.
+// Omnibar stays 100% contained inside the sidebar when visible (never overflows over the webpage!),
+// and opens as a centered Spotlight-style Liquid Glass Command Palette when invoked in compact mode.
 - (void)layoutOmni {
     CGFloat W = self.root.bounds.size.width;
-    BOOL side = self.showSidebar || self.peek, wide = self.editing && (!side || self.typed || !self.tab.home);
-    self.omni.hidden = !side && !self.editing;
-    CGFloat sx = self.showSidebar ? 0 : CK_PAD, sy = self.showSidebar ? 0 : CK_PAD;
-    CGFloat w = wide ? MIN(620, W - 40) : CK_SIDE_W - 20, h = wide ? 40 : 34;
-    self.omni.frame = side ? NSMakeRect(sx + 10, sy + 46, w, h) : NSMakeRect(floor((W - w) / 2), 72, w, h);
+    BOOL side = self.showSidebar || self.peek;
+    BOOL palette = !side && self.editing;
+    self.omni.hidden = !side && !palette;
+    CGFloat w = palette ? MIN(560, W - 64) : CK_SIDE_W - 24;
+    CGFloat h = palette ? 44 : 36;
+    self.omni.frame = side ? NSMakeRect(12, 52, w, h) : NSMakeRect(floor((W - w) / 2), 76, w, h);
     self.omni.focused = self.editing;
-    self.omni.floating = wide;
-    self.lock.frame = NSMakeRect(10, (h - 16) / 2, 16, 16);
-    self.address.frame = NSMakeRect(30, (h - 17) / 2, w - 62, 17);
-    self.star.frame = NSMakeRect(w - 30, (h - 24) / 2, 24, 24);
+    self.omni.floating = palette;
+    BOOL hideLock = self.editing && !palette;
+    self.lock.hidden = hideLock;
+    self.lock.frame = NSMakeRect(10, (h - 15) / 2, 15, 15);
+    CGFloat ax = hideLock ? 11 : 29;
+    self.address.frame = NSMakeRect(ax, (h - 17) / 2, w - ax - 30, 17);
+    self.star.frame = NSMakeRect(w - 28, (h - 24) / 2, 24, 24);
     self.omni.needsDisplay = YES;
 }
 
@@ -1264,7 +1727,94 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
     [cfg.userContentController addUserScript:[[WKUserScript alloc] initWithSource:kConsoleJS
         injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]];
     [cfg.userContentController addScriptMessageHandler:self name:@"ckConsole"];
+    [cfg.userContentController addScriptMessageHandler:self name:@"clackiumShield"];
+    [cfg.userContentController addScriptMessageHandler:self name:@"clackiumDarkMode"];
+    if (self.shieldEnabled) {
+        if (self.shieldRuleList) [cfg.userContentController addContentRuleList:self.shieldRuleList];
+        [cfg.userContentController addUserScript:CKShieldUserScript()];
+    }
+    NSAppearance *app = self.window.effectiveAppearance ?: NSApp.effectiveAppearance;
+    BOOL sysDark = CKIsSystemDark(app);
+    [cfg.userContentController addUserScript:CKDarkModeUserScript(sysDark, self.darkAutoEnabled)];
     return cfg;
+}
+
+- (void)rebuildShieldRules:(void (^)(void))done {
+    NSArray<NSString *> *disabled = self.shieldEnabled ? self.shieldDisabledHosts.allObjects : @[];
+    __weak CKBrowser *weak = self;
+    CKShieldCompileRuleList(disabled, ^(WKContentRuleList *list, NSError *err) {
+        if (!weak) return;
+        weak.shieldRuleList = list;
+        for (CKTab *t in weak.tabs) {
+            WKUserContentController *ucc = t.web.configuration.userContentController;
+            [ucc removeAllContentRuleLists];
+            if (weak.shieldEnabled && list) [ucc addContentRuleList:list];
+        }
+        if (done) done();
+    });
+}
+
+- (void)syncDarkModeToAllTabs {
+    NSAppearance *app = self.window.effectiveAppearance ?: NSApp.effectiveAppearance;
+    BOOL sysDark = CKIsSystemDark(app);
+    for (CKTab *t in self.tabs) {
+        NSString *host = [self hostKeyForURL:t.web.URL];
+        BOOL on = [self darkActiveForHost:host];
+        [t.web evaluateJavaScript:CKDarkModeToggleJS(on) completionHandler:nil];
+        WKUserContentController *ucc = t.web.configuration.userContentController;
+        [ucc removeAllUserScripts];
+        [ucc addUserScript:[[WKUserScript alloc] initWithSource:kConsoleJS
+            injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]];
+        if (self.shieldEnabled) [ucc addUserScript:CKShieldUserScript()];
+        [ucc addUserScript:CKDarkModeUserScript(sysDark, on)];
+    }
+    [self refreshUtilityBadges];
+}
+
+- (void)toggleShieldForSite:(id)sender {
+    NSString *host = [self hostKeyForURL:self.tab.web.URL];
+    if (!host.length) {
+        self.shieldEnabled = !self.shieldEnabled;
+        [self savePrefs];
+        [self rebuildShieldRules:^{ [self refreshUtilityBadges]; }];
+        [self setStatusText:self.shieldEnabled ? @"Ad & Tracker Shield enabled" : @"Ad & Tracker Shield paused"];
+        return;
+    }
+    if ([self.shieldDisabledHosts containsObject:host]) {
+        [self.shieldDisabledHosts removeObject:host];
+        [self setStatusText:[NSString stringWithFormat:@"Shield enabled for %@", host]];
+    } else {
+        [self.shieldDisabledHosts addObject:host];
+        [self setStatusText:[NSString stringWithFormat:@"Shield paused for %@", host]];
+    }
+    [self savePrefs];
+    [self rebuildShieldRules:^{
+        [self refreshUtilityBadges];
+        [self reloadPage:nil];
+    }];
+}
+
+- (void)toggleDarkForSite:(id)sender {
+    NSString *host = [self hostKeyForURL:self.tab.web.URL];
+    if (!host.length) {
+        self.darkAutoEnabled = !self.darkAutoEnabled;
+        [self savePrefs];
+        [self syncDarkModeToAllTabs];
+        [self setStatusText:self.darkAutoEnabled ? @"Automatic Dark Mode enabled" : @"Automatic Dark Mode off"];
+        return;
+    }
+    BOOL wasOn = [self darkActiveForHost:host];
+    if (wasOn) {
+        [self.darkForcedHosts removeObject:host];
+        [self.darkDisabledHosts addObject:host];
+        [self setStatusText:[NSString stringWithFormat:@"Dark Mode off for %@", host]];
+    } else {
+        [self.darkDisabledHosts removeObject:host];
+        [self.darkForcedHosts addObject:host];
+        [self setStatusText:[NSString stringWithFormat:@"Dark Mode on for %@", host]];
+    }
+    [self savePrefs];
+    [self syncDarkModeToAllTabs];
 }
 
 - (CKTab *)addTabWithConfiguration:(WKWebViewConfiguration *)cfg select:(BOOL)select {
@@ -1346,6 +1896,10 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
 }
 
 - (void)observeValueForKeyPath:(NSString *)k ofObject:(id)o change:(NSDictionary *)c context:(void *)x {
+    if (o == NSApp && [k isEqualToString:@"effectiveAppearance"]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self syncDarkModeToAllTabs]; });
+        return;
+    }
     CKTab *t = [self tabForWeb:o];
     if (!t) return;
     [self refreshTab:t];
@@ -1384,6 +1938,7 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
     self.star.toolTip = self.star.accessibilityLabel = marked ? @"Remove Bookmark" : @"Bookmark This Page";
     self.star.hidden = t.home;
     self.window.title = t.web.title.length ? t.web.title : @"Clackium";
+    [self refreshUtilityBadges];
     [self placeLights];
 }
 
@@ -1398,15 +1953,40 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
 
 - (void)setStatusText:(NSString *)s {
     self.status.stringValue = s ?: @""; self.status.toolTip = s;
-    self.toast.hidden = !s.length || self.mirror;
-    [self layoutToast];
+    BOOL show = s.length > 0 && !self.mirror;
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(hideToast) object:nil];
-    if (self.toast.hidden) return;
+    if (!show) { [self hideToast]; return; }
+    BOOL wasHidden = self.toast.hidden;
+    self.toast.hidden = NO;
+    [self layoutToast];
+    if (wasHidden && !CKReduceMotion()) {
+        NSRect end = self.toast.frame;
+        self.toast.frame = NSOffsetRect(end, 0, 10);
+        self.toast.alphaValue = 0;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) {
+            c.duration = .26; c.timingFunction = CKSpringCurve();
+            self.toast.animator.frame = end;
+            self.toast.animator.alphaValue = 1;
+        } completionHandler:nil];
+    } else {
+        self.toast.alphaValue = 1;
+    }
     NSAccessibilityPostNotificationWithUserInfo(self.window, NSAccessibilityAnnouncementRequestedNotification,
         @{NSAccessibilityAnnouncementKey: s, NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium)});
     [self performSelector:@selector(hideToast) withObject:nil afterDelay:s.length > 40 ? 8 : 4];
 }
-- (void)hideToast { self.toast.hidden = YES; }
+- (void)hideToast {
+    if (self.toast.hidden) return;
+    if (self.mirror || CKReduceMotion()) { self.toast.hidden = YES; return; }
+    NSRect end = NSOffsetRect(self.toast.frame, 0, 8);
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) {
+        c.duration = .18; c.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+        self.toast.animator.alphaValue = 0;
+        self.toast.animator.frame = end;
+    } completionHandler:^{
+        if (self.toast.alphaValue < .05) { self.toast.hidden = YES; self.toast.alphaValue = 1; }
+    }];
+}
 
 - (void)fetchIcon:(CKTab *)t {
     NSURL *u = t.web.URL;
@@ -1474,6 +2054,29 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
         done(WKNavigationActionPolicyCancel);
         return;
     }
+    if (a.targetFrame.isMainFrame && ([s isEqualToString:@"http"] || [s isEqualToString:@"https"])) {
+        NSString *host = [self hostKeyForURL:u];
+        if ([self shieldActiveForHost:host]) {
+            NSURL *clean = CKShieldStripURL(u);
+            if (clean && ![clean.absoluteString isEqualToString:u.absoluteString]) {
+                done(WKNavigationActionPolicyCancel);
+                [w loadRequest:[NSURLRequest requestWithURL:clean]];
+                return;
+            }
+        }
+        WKUserContentController *ucc = w.configuration.userContentController;
+        [ucc removeAllUserScripts];
+        [ucc addUserScript:[[WKUserScript alloc] initWithSource:kConsoleJS
+            injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]];
+        if (![self shieldActiveForHost:host]) {
+            [ucc addUserScript:[[WKUserScript alloc] initWithSource:@"window.__clackiumShieldDisabled = true;"
+                injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
+        } else {
+            [ucc addUserScript:CKShieldUserScript()];
+        }
+        NSAppearance *app = self.window.effectiveAppearance ?: NSApp.effectiveAppearance;
+        [ucc addUserScript:CKDarkModeUserScript(CKIsSystemDark(app), [self darkActiveForHost:host])];
+    }
     done(WKNavigationActionPolicyAllow);
 }
 
@@ -1490,7 +2093,10 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
     CKTab *t = [self tabForWeb:w];
     [t.console removeAllObjects];
     t.audit = nil;
+    t.blockedCount = 0;
+    t.darkState = nil;
     if (w.URL && ![w.URL.scheme isEqualToString:@"about"]) t.home = NO;
+    if (t == self.tab) [self refreshUtilityBadges];
 }
 
 - (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n {
@@ -1638,6 +2244,7 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
 - (void)beginAddress {
     if (self.editing) return;
     self.editing = YES; self.typed = NO;
+    [self.tab.web evaluateJavaScript:@"if(document.activeElement&&document.activeElement.blur)document.activeElement.blur();" completionHandler:nil];
     NSURL *u = self.tab.web.URL;
     self.address.stringValue = !u || [u.scheme isEqualToString:@"about"] ? @"" : u.absoluteString;
     [self layoutOmni];
@@ -1811,7 +2418,7 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
         self.popover.contentViewController.view = self.library.view;
         self.popover.contentSize = self.library.view.frame.size;
     }
-    NSButton *anchor = self.utility[2];
+    NSButton *anchor = self.utility[4];
     BOOL side = self.showSidebar || self.peek;
     NSRect r = side ? [anchor convertRect:anchor.bounds toView:self.root] : NSMakeRect(12, self.root.bounds.size.height - 40, 1, 1);
     [self.popover showRelativeToRect:r ofView:self.root preferredEdge:side ? NSRectEdgeMinY : NSRectEdgeMaxX];
@@ -1876,34 +2483,119 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
 }
 
 - (NSView *)settingsView {
-    CKFlipped *v = [[CKFlipped alloc] initWithFrame:NSMakeRect(0, 0, 440, 224)];
+    CKFlipped *v = [[CKFlipped alloc] initWithFrame:NSMakeRect(0, 0, 464, 412)];
     NSDictionary *config = CKLoadDict(CKUpdateConfigPath());
-    [self label:@"Updates" size:15 weight:NSFontWeightSemibold in:v].frame = NSMakeRect(24, 22, 300, 20);
     NSSwitch *(^row)(NSString *, CGFloat, BOOL, SEL) = ^(NSString *title, CGFloat y, BOOL on, SEL action) {
-        [self label:title size:13 weight:NSFontWeightRegular in:v].frame = NSMakeRect(24, y, 300, 18);
+        [self label:title size:13 weight:NSFontWeightRegular in:v].frame = NSMakeRect(24, y, 320, 18);
         NSSwitch *s = [NSSwitch new];
         s.state = on ? NSControlStateValueOn : NSControlStateValueOff;
         s.target = self; s.action = action; s.accessibilityLabel = title;
         [s sizeToFit];
-        s.frame = NSMakeRect(416 - s.frame.size.width, y + 9 - s.frame.size.height / 2, s.frame.size.width, s.frame.size.height);
+        s.frame = NSMakeRect(440 - s.frame.size.width, y + 9 - s.frame.size.height / 2, s.frame.size.width, s.frame.size.height);
         [v addSubview:s];
         return s;
     };
-    self.checkSwitch = row(@"Check for updates automatically", 60, !CKNum(config, @"check_disabled"), @selector(checkToggled:));
-    self.autoSwitch = row(@"Install updates automatically", 96, CKNum(config, @"auto") != 0, @selector(autoToggled:));
+    void (^sep)(CGFloat) = ^(CGFloat y) {
+        NSBox *b = [[NSBox alloc] initWithFrame:NSMakeRect(24, y, 416, 1)];
+        b.boxType = NSBoxCustom; b.borderWidth = 0; b.fillColor = CKHairline();
+        [v addSubview:b];
+    };
+
+    [self label:@"Privacy & Appearance" size:15 weight:NSFontWeightSemibold in:v].frame = NSMakeRect(24, 20, 320, 20);
+    self.shieldSwitch = row(@"Ad & Tracker Shield (native WebKit blocker)", 54, self.shieldEnabled, @selector(shieldGlobalToggled:));
+    self.darkAutoSwitch = row(@"Automatic Smart Dark Mode in Dark appearance", 88, self.darkAutoEnabled, @selector(darkGlobalToggled:));
+    sep(122);
+
+    [self label:@"Chrome Login & Cookie Bridge" size:15 weight:NSFontWeightSemibold in:v].frame = NSMakeRect(24, 136, 320, 20);
+    NSString *btext = self.bridgeConnected ? @"Connected to Chrome"
+        : self.bridgeHostInstalled ? @"Bridge host installed — load extension in chrome://extensions"
+        : @"Not configured";
+    self.bridgeStatusLabel = [self label:btext size:12 weight:NSFontWeightRegular in:v];
+    self.bridgeStatusLabel.textColor = self.bridgeConnected ? [NSColor colorWithSRGBRed:.22 green:.80 blue:.46 alpha:1] : NSColor.secondaryLabelColor;
+    self.bridgeStatusLabel.frame = NSMakeRect(24, 162, 416, 16);
+    NSButton *bInstall = [NSButton buttonWithTitle:@"Install Host" target:self action:@selector(installBridgeHost:)];
+    NSButton *bReveal = [NSButton buttonWithTitle:@"Reveal Extension" target:self action:@selector(revealBridgeExtension:)];
+    NSButton *bSync = [NSButton buttonWithTitle:@"Sync Now" target:self action:@selector(syncChrome:)];
+    CGFloat bx = 24;
+    for (NSButton *b in @[bInstall, bReveal, bSync]) {
+        [b sizeToFit];
+        b.frame = NSMakeRect(bx, 188, b.frame.size.width + 6, 28);
+        [v addSubview:b];
+        bx += b.frame.size.width + 8;
+    }
+    sep(232);
+
+    [self label:@"Updates" size:15 weight:NSFontWeightSemibold in:v].frame = NSMakeRect(24, 246, 300, 20);
+    self.checkSwitch = row(@"Check for updates automatically", 280, !CKNum(config, @"check_disabled"), @selector(checkToggled:));
+    self.autoSwitch = row(@"Install updates automatically", 314, CKNum(config, @"auto") != 0, @selector(autoToggled:));
     self.versionLabel = [self label:[@"Clackium " stringByAppendingString:self.currentVersion] size:13 weight:NSFontWeightRegular in:v];
     self.versionLabel.textColor = NSColor.secondaryLabelColor;
-    self.versionLabel.frame = NSMakeRect(24, 134, 280, 18);
+    self.versionLabel.frame = NSMakeRect(24, 352, 280, 18);
     self.checkButton = [NSButton buttonWithTitle:@"Check Now" target:self action:@selector(checkNow:)];
     [self.checkButton sizeToFit];
     CGFloat bw = self.checkButton.frame.size.width;
-    self.checkButton.frame = NSMakeRect(416 - bw, 129, bw, 28);
+    self.checkButton.frame = NSMakeRect(440 - bw, 347, bw, 28);
     [v addSubview:self.checkButton];
     NSButton *done = [CKPrimaryButton buttonWithTitle:@"Done" target:self action:@selector(closeSettings:)];
     done.keyEquivalent = @"\r";
-    done.frame = NSMakeRect(416 - bw, 176, bw, 28);
+    done.frame = NSMakeRect(348, 376, 92, 28);
     [v addSubview:done];
+    [self checkBridgeStatus];
     return v;
+}
+
+- (void)shieldGlobalToggled:(NSSwitch *)s {
+    self.shieldEnabled = s.state == NSControlStateValueOn;
+    [self savePrefs];
+    [self rebuildShieldRules:^{ [self refreshUtilityBadges]; }];
+}
+- (void)darkGlobalToggled:(NSSwitch *)s {
+    self.darkAutoEnabled = s.state == NSControlStateValueOn;
+    [self savePrefs];
+    [self syncDarkModeToAllTabs];
+}
+- (void)installBridgeHost:(id)sender {
+    [self runCLI:@[@"bridge", @"install-host", @"--browser", @"all"] timeout:15 done:^(int rc, NSData *out, NSString *err) {
+        if (rc == 0) {
+            self.bridgeHostInstalled = YES;
+            [self setStatusText:@"Chrome Bridge host installed — load chrome-bridge in chrome://extensions"];
+            [self checkBridgeStatus];
+        } else {
+            [self setStatusText:[@"Bridge host install failed: " stringByAppendingString:err.length ? err : @"error"]];
+        }
+    }];
+}
+- (void)revealBridgeExtension:(id)sender {
+    NSString *bundled = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"chrome-bridge"];
+    if ([NSFileManager.defaultManager fileExistsAtPath:bundled]) {
+        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:bundled]]];
+        return;
+    }
+    [self runCLI:@[@"bridge", @"extension-path"] timeout:10 done:^(int rc, NSData *out, NSString *err) {
+        NSString *p = [[[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (rc == 0 && p.length && [NSFileManager.defaultManager fileExistsAtPath:p]) {
+            [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:p]]];
+        } else {
+            [self setStatusText:@"chrome-bridge folder not found"];
+        }
+    }];
+}
+- (void)checkBridgeStatus {
+    if (self.mirror) return;
+    [self runCLI:@[@"bridge", @"status"] timeout:10 done:^(int rc, NSData *out, NSString *err) {
+        if (rc != 0 || !out.length) return;
+        id o = [NSJSONSerialization JSONObjectWithData:out options:0 error:nil];
+        if (![o isKindOfClass:NSDictionary.class]) return;
+        self.bridgeConnected = [o[@"extension_connected"] boolValue];
+        self.bridgeHostInstalled = [o[@"host_installed"] boolValue];
+        [self refreshUtilityBadges];
+        if (self.bridgeStatusLabel) {
+            self.bridgeStatusLabel.stringValue = self.bridgeConnected ? @"Connected to Chrome"
+                : self.bridgeHostInstalled ? @"Bridge host installed — load extension in chrome://extensions"
+                : @"Not configured";
+            self.bridgeStatusLabel.textColor = self.bridgeConnected ? [NSColor colorWithSRGBRed:.22 green:.80 blue:.46 alpha:1] : NSColor.secondaryLabelColor;
+        }
+    }];
 }
 
 - (void)showSettings:(id)s {
@@ -2081,7 +2773,18 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
 
 - (void)userContentController:(WKUserContentController *)u didReceiveScriptMessage:(WKScriptMessage *)m {
     CKTab *t = [self tabForWeb:m.webView];
-    if (!t || ![m.body isKindOfClass:NSDictionary.class] || t.console.count >= 200) return;
+    if (!t || ![m.body isKindOfClass:NSDictionary.class]) return;
+    if ([m.name isEqualToString:@"clackiumShield"]) {
+        t.blockedCount = [m.body[@"blocked"] integerValue];
+        if (t == self.tab) [self refreshUtilityBadges];
+        return;
+    }
+    if ([m.name isEqualToString:@"clackiumDarkMode"]) {
+        if ([m.body[@"state"] isKindOfClass:NSString.class]) t.darkState = m.body[@"state"];
+        if (t == self.tab) [self refreshUtilityBadges];
+        return;
+    }
+    if (t.console.count >= 200) return;
     [t.console addObject:m.body];
     if (self.showDrawer && t == self.tab) [self renderDrawer];
 }
@@ -2297,8 +3000,13 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
     WKHTTPCookieStore *cs = self.store.httpCookieStore;
     NSArray *jar = [self jarCookies:NULL];
     [cs getAllCookies:^(NSArray<NSHTTPCookie *> *have) {
-        NSMutableSet *keys = [NSMutableSet new];
-        for (NSHTTPCookie *c in have) [keys addObject:[self cookieKey:c.name domain:c.domain path:c.path]];
+        NSMutableDictionary<NSString *, NSDictionary *> *haveMap = [NSMutableDictionary new];
+        for (NSHTTPCookie *c in have) {
+            NSString *k = [self cookieKey:c.name domain:c.domain path:c.path];
+            NSString *ss = c.sameSitePolicy.length ? c.sameSitePolicy.lowercaseString : @"";
+            haveMap[k] = @{@"value": c.value, @"expires": @(c.expiresDate ? (long long)c.expiresDate.timeIntervalSince1970 : 0),
+                           @"secure": @((BOOL)c.isSecure), @"http_only": @((BOOL)c.isHTTPOnly), @"same_site": ss};
+        }
         dispatch_group_t g = dispatch_group_create();
         for (NSDictionary *d in jar) {
             if (![d isKindOfClass:NSDictionary.class]) continue;
@@ -2307,7 +3015,9 @@ static NSString *CKInstallApp(NSString *app, NSString *base, NSString *version, 
             if (![path isKindOfClass:NSString.class] || !path.length) path = @"/";
             double exp = [d[@"expires"] doubleValue];
             if (exp > 0 && exp < NSDate.date.timeIntervalSince1970) continue;
-            if (!overwrite && [keys containsObject:[self cookieKey:name domain:domain path:path]]) continue;
+            NSString *key = [self cookieKey:name domain:domain path:path];
+            NSDictionary *existing = haveMap[key];
+            if (existing && (!overwrite || CKCookieDictEqual(existing, d))) continue;
             NSMutableDictionary *p = [@{NSHTTPCookieName: name, NSHTTPCookieValue: value, NSHTTPCookieDomain: domain, NSHTTPCookiePath: path} mutableCopy];
             if (exp > 0) p[NSHTTPCookieExpires] = [NSDate dateWithTimeIntervalSince1970:exp];
             if ([d[@"secure"] boolValue]) p[NSHTTPCookieSecure] = @"TRUE";
@@ -2444,13 +3154,21 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
         [self runCLI:@[@"bridge", @"sync", @"--jar", self.jarPath] timeout:60 done:^(int rc, NSData *out, NSString *err) {
             if (rc != 0) {
                 self.syncing = NO;
-                // The engine lists every route it tried; the first one is the route a person can fix.
+                if (!self.bridgeHostInstalled) {
+                    [self installBridgeHost:nil];
+                    return;
+                }
                 NSString *why = [[err componentsSeparatedByString:@"; profile:"].firstObject stringByReplacingOccurrencesOfString:@"error: extension: " withString:@""];
                 [self setStatusText:[@"Sync failed: " stringByAppendingString:why.length ? why : [NSString stringWithFormat:@"exit code %d", rc]]];
+                [self checkBridgeStatus];
                 return;
             }
+            self.bridgeConnected = YES;
+            [self refreshUtilityBadges];
             [self importCookiesOverwriting:YES done:^{
                 self.syncing = NO;
+                struct stat st;
+                if (stat(self.jarPath.fileSystemRepresentation, &st) == 0) self.lastJarMtime = st.st_mtime;
                 [self setStatusText:@"Synced with Chrome"];
                 [self reloadPage:nil];
             }];
@@ -2515,6 +3233,8 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
     [self item:@"Zoom Out" action:@selector(zoomOut:) key:@"-" mods:cmd in:m target:self];
     [self item:@"Actual Size" action:@selector(zoomReset:) key:@"0" mods:cmd in:m target:self];
     [self item:@"Show Pinned Bookmarks" action:@selector(toggleBookmarksBar:) key:@"b" mods:sh in:m target:self];
+    [self item:@"Ad & Tracker Shield for This Site" action:@selector(toggleShieldForSite:) key:@"" mods:0 in:m target:self];
+    [self item:@"Smart Dark Mode for This Site" action:@selector(toggleDarkForSite:) key:@"d" mods:sh in:m target:self];
     [self item:@"QA Runner" action:@selector(toggleDrawer:) key:@"a" mods:sh in:m target:self];
     [self item:@"Web Inspector" action:@selector(showInspector:) key:@"i" mods:opt in:m target:self];
     [self item:@"Enter Full Screen" action:@selector(toggleFullScreen:) key:@"f" mods:cmd | NSEventModifierFlagControl in:m target:nil];
@@ -2572,11 +3292,25 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
         if (!u && self.tab.home) [self focusAddress:nil];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self startUpdates]; });
     };
-    if (!self.jarPath.length) { start(); return; }
-    [self importCookiesOverwriting:NO done:^{
-        start();
-        [self.store.httpCookieStore addObserver:self];
-        [self scheduleCookieExport];
+    [NSApp addObserver:self forKeyPath:@"effectiveAppearance" options:0 context:NULL];
+    [self rebuildShieldRules:^{
+        if (!self.jarPath.length) { start(); return; }
+        [self importCookiesOverwriting:NO done:^{
+            struct stat st;
+            if (stat(self.jarPath.fileSystemRepresentation, &st) == 0) self.lastJarMtime = st.st_mtime;
+            start();
+            [self.store.httpCookieStore addObserver:self];
+            [self scheduleCookieExport];
+            [self checkBridgeStatus];
+            self.bridgeWatchTimer = [NSTimer scheduledTimerWithTimeInterval:5.0 repeats:YES block:^(NSTimer *tm) {
+                if (self.syncing || !self.jarPath.length) return;
+                struct stat st2;
+                if (stat(self.jarPath.fileSystemRepresentation, &st2) == 0 && st2.st_mtime != self.lastJarMtime) {
+                    self.lastJarMtime = st2.st_mtime;
+                    [self importCookiesOverwriting:YES done:nil];
+                }
+            }];
+        }];
     }];
 }
 
@@ -2636,13 +3370,13 @@ static NSBitmapImageRep *CKCapture(CKBrowser *b, NSString **problem) {
     __block NSString *snapError = nil;
     __block BOOL snapped = NO;
     WKSnapshotConfiguration *sc = [WKSnapshotConfiguration new];
-    sc.afterScreenUpdates = NO;
+    sc.afterScreenUpdates = YES;
     [b.tab.web takeSnapshotWithConfiguration:sc completionHandler:^(NSImage *img, NSError *e) {
         page = img; snapError = e.localizedDescription; snapped = YES;
     }];
     CKPump(10, ^BOOL{ return snapped; });
     CKPagePreview *cover = [[CKPagePreview alloc] initWithFrame:b.content.bounds];
-    cover.image = page; cover.page = b.tab.web.frame; cover.radius = b.content.bleed ? 0 : 10;
+    cover.image = page; cover.page = b.tab.web.frame; cover.radius = b.content.bleed ? 0 : 12;
     if (page) [b.content addSubview:cover];
     else *problem = [NSString stringWithFormat:@"page snapshot failed: %@", snapError ?: @"timed out"];
     NSView *frame = b.window.contentView.superview ?: b.window.contentView;
@@ -2660,10 +3394,12 @@ static NSBitmapImageRep *CKCapture(CKBrowser *b, NSString **problem) {
         [NSGraphicsContext saveGraphicsState];
         NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
         NSArray *colors = @[[NSColor colorWithSRGBRed:1 green:.37 blue:.34 alpha:1], [NSColor colorWithSRGBRed:1 green:.74 blue:.18 alpha:1], [NSColor colorWithSRGBRed:.16 green:.78 blue:.25 alpha:1]];
+        NSArray *rims = @[[NSColor colorWithSRGBRed:.84 green:.22 blue:.20 alpha:.7], [NSColor colorWithSRGBRed:.82 green:.56 blue:.08 alpha:.7], [NSColor colorWithSRGBRed:.10 green:.60 blue:.16 alpha:.7]];
         for (NSInteger i = 0; i < 3; i++) {
             NSButton *light = [b.window standardWindowButton:(NSWindowButton)i];
-            [colors[i] setFill];
-            [[NSBezierPath bezierPathWithOvalInRect:NSInsetRect([light convertRect:light.bounds toView:frame], .5, .5)] fill];
+            NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect([light convertRect:light.bounds toView:frame], .5, .5)];
+            [colors[i] setFill]; [dot fill];
+            [rims[i] setStroke]; dot.lineWidth = .5; [dot stroke];
         }
         [NSGraphicsContext restoreGraphicsState];
     }
@@ -2684,15 +3420,52 @@ static char *CKMirror(const char *url, const char *out_png, int width, int heigh
         const char *dir = getenv("CLACKIUM_DATA_DIR");
         b.dataDir = dir ? @(dir) : @"";
         [b loadData];
+        const char *appMode = getenv("CLACKIUM_MIRROR_APPEARANCE");
+        if (appMode && strcmp(appMode, "dark") == 0) {
+            app.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        } else if (appMode && strcmp(appMode, "light") == 0) {
+            app.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        }
+        const char *dmEnv = getenv("CLACKIUM_MIRROR_DARKMODE");
+        if (dmEnv) b.darkAutoEnabled = strcmp(dmEnv, "0") != 0;
+        const char *shEnv = getenv("CLACKIUM_MIRROR_SHIELD");
+        if (shEnv) b.shieldEnabled = strcmp(shEnv, "0") != 0;
+        __block BOOL rulesReady = !b.shieldEnabled;
+        if (b.shieldEnabled) {
+            [b rebuildShieldRules:^{ rulesReady = YES; }];
+            CKPump(5, ^BOOL{ return rulesReady; });
+        }
         [b buildWindow:NSMakeSize(width, height)];
+        [b.window setFrameOrigin:NSMakePoint(-20000, -20000)];
+        [b.window orderBack:nil];
+        if (appMode && strcmp(appMode, "dark") == 0) {
+            b.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        } else if (appMode && strcmp(appMode, "light") == 0) {
+            b.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        }
+        const char *compactEnv = getenv("CLACKIUM_MIRROR_COMPACT");
+        if (compactEnv && strcmp(compactEnv, "peek") == 0) {
+            b.showSidebar = NO; b.peek = YES; [b layout];
+        } else if (compactEnv && strcmp(compactEnv, "1") == 0) {
+            b.showSidebar = NO; b.peek = NO; [b layout];
+        }
         NSString *input = url ? @(url) : @"";
         NSURL *u = CKSmartURL(input);
         [b openURL:u select:YES];
         BOOL loaded = CKPump(20, ^BOOL{ return b.loadDone && !b.tab.web.loading; });
-        CKPump(.8, ^BOOL{ return NO; });
+        __block BOOL imgsDone = NO;
+        [b.tab.web evaluateJavaScript:@"(() => { const imgs = Array.from(document.querySelectorAll(\'img\')).filter(i => { const r = i.getBoundingClientRect(); return r.top < window.innerHeight * 1.3 && r.width > 20; }); imgs.forEach(i => { if (i.loading === \'lazy\') i.loading = \'eager\'; if (i.dataset && i.dataset.src && !i.src) i.src = i.dataset.src; if (i.srcset && (!i.currentSrc || /grey-placeholder/i.test(i.currentSrc))) { const first = i.srcset.split(\',\').pop().trim().split(/\\s+/)[0]; if (first) i.src = first; } }); return Promise.all(imgs.slice(0, 16).map(i => (i.decode ? i.decode().catch(() => {}) : Promise.resolve()))).then(() => true); })()" completionHandler:^(id r, NSError *e) { imgsDone = YES; }];
+        CKPump(3.0, ^BOOL{ return imgsDone; });
+        CKPump(1.0, ^BOOL{ return NO; });
         [b refreshTab:b.tab];
         [b refreshChrome:YES];
-        [b.window makeFirstResponder:nil];
+        const char *focusEnv = getenv("CLACKIUM_MIRROR_FOCUS");
+        if (focusEnv && strcmp(focusEnv, "1") == 0) {
+            [b focusAddress:nil];
+            CKPump(.25, ^BOOL{ return NO; });
+        } else {
+            [b.window makeFirstResponder:nil];
+        }
 
         NSString *failure = nil, *snapProblem = nil;
         NSBitmapImageRep *rep = CKCapture(b, &snapProblem);
