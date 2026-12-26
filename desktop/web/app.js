@@ -471,6 +471,12 @@
     if (state.mode === 'webapp') return;
     if (state.compact) { openSpot('go'); return; }
     closeOverlays();
+    const nt = $('nt-input');
+    if (!pageUrl() && nt && !$('newtab').hidden) {
+      nt.focus();
+      nt.select();
+      return;
+    }
     $('url').focus();
     $('url').select();
   }
@@ -1033,7 +1039,7 @@
     find: openFind,
     settings: () => ACTIONS.settings()
   };
-  const SHORTCUTS = { t: 'new-tab', w: 'close-tab', l: 'focus-url', r: 'reload', '[': 'back', ']': 'forward', '\\': 'toggle-sidebar', f: 'find', ',': 'settings' };
+  const SHORTCUTS = { t: 'new-tab', w: 'close-tab', k: 'focus-url', r: 'reload', '[': 'back', ']': 'forward', '\\': 'toggle-sidebar', f: 'find', ',': 'settings' };
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if (ui.spot || ui.modal || ui.popover || ui.find) { e.preventDefault(); closeOverlays(); }
@@ -1067,7 +1073,7 @@
       { id: 't3', title: 'Google', url: 'https://www.google.com/', host: 'www.google.com', loading: false, progress: 1, canGoBack: false, canGoForward: false, favicon: '', blockedCount: 3, installableApp: null }
     ];
     return {
-      version: '0.2.6', mode: 'browser', appearance: 'dark', compact: false, tabs, activeTabId: 't1',
+      version: '0.2.7', mode: 'browser', appearance: 'dark', compact: false, tabs, activeTabId: 't1',
       webapp: null,
       shield: { enabled: true, ruleCount: 148, disabledHosts: [] },
       darkMode: { mode: 'auto', systemDark: true, effectiveOn: true, disabledHosts: [] },
@@ -1099,7 +1105,7 @@
       ui.downloadsOpen = !!p.downloadsOpen;
       if (p.downloadsOpen && !p.downloads) {
         state.downloads = [
-          { id: 'd1', filename: 'Clackium-0.2.6-macos-arm64.zip', state: 'active', receivedBytes: 620000, totalBytes: 1450000, progress: 0.43, path: '/Users/demo/Downloads/Clackium-0.2.5-macos-arm64.zip' },
+          { id: 'd1', filename: 'Clackium-0.2.7-macos-arm64.zip', state: 'active', receivedBytes: 620000, totalBytes: 1450000, progress: 0.43, path: '/Users/demo/Downloads/Clackium-0.2.5-macos-arm64.zip' },
           { id: 'd2', filename: 'Xcode-Command-Line-Tools.dmg', state: 'done', receivedBytes: 18400000, totalBytes: 18400000, progress: 1, path: '/Users/demo/Downloads/Xcode-Command-Line-Tools.dmg' }
         ];
       }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.7 — 2026-12-26
+
+### Fixed
+- **Root-fixed webpage clicking & scrolling in `Clackium.app` and Standalone Web Apps:** Fixed a Bezel startup z-order race where early window attachment ran during `buildWindow` (`showEarly`) before Bezel mounted `chromeWebView`, leaving `self.chromeWebView == nil` and stacking the transparent full-window chrome WebView permanently above `pageContainer` so clicks and scroll-wheel events never reached the webpage. Added dynamic `resolveChromeWebView`, deferred post-mount z-order repair, automatic `firstResponder` synchronization on overlay open/close and keyboard menu shortcuts, and clean first-click / first-scroll / focus-loss dismissal of transient hover overlays.
+- **Search shortcut switched to `Cmd+K`:** Replaced `Cmd+L` with `Cmd+K` (`Search / Open Location...`) across the native macOS menu, JS shortcuts, and Start Page `⌘K` search badge; also stopped binding browser-only shortcuts (`Cmd+K`, `Cmd+T`, `Cmd+\`) in standalone Web Apps so web apps keep their own `Cmd+K` command palettes.
+
 ## 0.2.6 — 2026-12-26
 
 ### Scrolling, Link Clicking, Security & Performance Overhaul

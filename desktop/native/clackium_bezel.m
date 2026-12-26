@@ -44,7 +44,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKVersion = @"0.2.6";
+static NSString *const CKVersion = @"0.2.7";
 static NSString *const CKDefaultRepo = @"michael-berardi/clackium";
 static NSString *const CKBridgeExtensionId = @"olmfodaelmnacdidmenfknoojoifchbl";
 
@@ -666,20 +666,34 @@ static CKBezelController * _Nullable gCtrl = nil;
 
 // ---- Attach to Bezel's NSWindow ----
 
+- (WKWebView * _Nullable)resolveChromeWebView {
+    NSView *root = self.bezelWindow.contentView;
+    if (!root) return nil;
+    if (self.chromeWebView && self.chromeWebView.superview == root && self.chromeWebView != self.pageContainer) {
+        return self.chromeWebView;
+    }
+    for (NSView *sub in root.subviews) {
+        if (sub != self.pageContainer && [sub isKindOfClass:WKWebView.class] && ![sub isKindOfClass:CKWebView.class]) {
+            self.chromeWebView = (WKWebView *)sub;
+            return self.chromeWebView;
+        }
+    }
+    return nil;
+}
+
 - (void)attachToBezelWindow {
-    if (self.bezelWindow && self.pageContainer) return;
+    if (self.bezelWindow && self.pageContainer) {
+        [self resolveChromeWebView];
+        [self updateZOrder];
+        return;
+    }
     NSWindow *win = NSApp.mainWindow ?: NSApp.keyWindow ?: NSApp.windows.firstObject;
     if (!win) return;
     self.bezelWindow = win;
     self.systemIsDark = CKIsSystemDark(win.effectiveAppearance ?: NSApp.effectiveAppearance);
 
     NSView *root = win.contentView;
-    for (NSView *sub in root.subviews) {
-        if ([sub isKindOfClass:WKWebView.class]) {
-            self.chromeWebView = (WKWebView *)sub;
-            break;
-        }
-    }
+    [self resolveChromeWebView];
 
     // Native Apple unified toolbar style: gives exact macOS Messages.app traffic-light inset (19, 19) and 23px spacing with zero bar tint.
     win.styleMask |= NSWindowStyleMaskFullSizeContentView;
@@ -726,14 +740,25 @@ static CKBezelController * _Nullable gCtrl = nil;
         : NSColor.whiteColor.CGColor;
     [root addSubview:container positioned:NSWindowAbove relativeTo:self.chromeWebView];
     self.pageContainer = container;
+    if (!self.chromeWebView) {
+        __weak CKBezelController *wself = self;
+        void (^fixZ)(void) = ^{
+            CKBezelController *st = wself;
+            if (!st) return;
+            if ([st resolveChromeWebView]) [st updateZOrder];
+        };
+        dispatch_async(dispatch_get_main_queue(), fixZ);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)), dispatch_get_main_queue(), fixZ);
+    }
 
     [self syncTrafficLightVisibility];
 
-    // Observe appearance, resize, move, and native macOS fullscreen transitions
+    // Observe appearance, resize, move, focus loss, and native macOS fullscreen transitions
     [NSApp addObserver:self forKeyPath:@"effectiveAppearance" options:NSKeyValueObservingOptionNew context:NULL];
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self selector:@selector(windowDidResize:) name:NSWindowDidResizeNotification object:win];
     [nc addObserver:self selector:@selector(windowDidMove:) name:NSWindowDidMoveNotification object:win];
+    [nc addObserver:self selector:@selector(windowDidResignKey:) name:NSWindowDidResignKeyNotification object:win];
     [nc addObserver:self selector:@selector(windowWillEnterFullScreen:) name:NSWindowWillEnterFullScreenNotification object:win];
     [nc addObserver:self selector:@selector(windowDidExitFullScreen:) name:NSWindowDidExitFullScreenNotification object:win];
 
@@ -742,7 +767,16 @@ static CKBezelController * _Nullable gCtrl = nil;
         __weak CKBezelController *wself = self;
         self.mouseMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^NSEvent * _Nullable(NSEvent *ev) {
             CKBezelController *s = wself;
-            if (!s || !s.bezelWindow || !s.readyForEvents || ev.window != s.bezelWindow) return ev;
+            if (!s || !s.bezelWindow || !s.readyForEvents) return ev;
+            if (ev.window != s.bezelWindow) {
+                if (s.cornerOpen) [s setCornerOpenAnimated:NO];
+                if (s.edgePeekSent || s.edgeBarSent) {
+                    s.edgePeekSent = NO; s.edgeBarSent = NO;
+                    if (s.overlayOpen) { s.overlayOpen = NO; [s updateZOrder]; }
+                    bezel_emit_event_to("main", "edge", "{\"kind\":\"dismiss\"}");
+                }
+                return ev;
+            }
             NSRect bounds = s.bezelWindow.contentView.bounds;
             NSPoint pt = ev.locationInWindow;
             CGFloat mx = pt.x;
@@ -789,6 +823,16 @@ static CKBezelController * _Nullable gCtrl = nil;
             CGFloat my = bounds.size.height - pt.y;
             BOOL onLights = (mx >= 14 && mx <= 84 && my >= 12 && my <= 36 && ((!s.selfWebApp && !s.compactMode) || s.cornerOpen));
             if (onLights) return ev;
+            if (s.overlayOpen && (s.edgePeekSent || s.edgeBarSent)) {
+                BOOL overPage = (s.edgePeekSent && mx > 248.0) || (s.edgeBarSent && my > 56.0);
+                if (overPage) {
+                    s.edgePeekSent = NO;
+                    s.edgeBarSent = NO;
+                    s.overlayOpen = NO;
+                    [s updateZOrder];
+                    if (s.readyForEvents) bezel_emit_event_to("main", "edge", "{\"kind\":\"dismiss\"}");
+                }
+            }
             BOOL inTopStrip = (my >= 0 && my <= 12 && mx >= 86 && mx <= bounds.size.width - 14);
             if (inTopStrip) {
                 if (ev.clickCount == 2) {
@@ -835,11 +879,7 @@ static CKBezelController * _Nullable gCtrl = nil;
                 if (s.readyForEvents) {
                     bezel_emit_event_to("main", "edge", "{\"kind\":\"dismiss\"}");
                 }
-                CKBezelTab *act = [s activeTab];
-                if (act && act.webView && !act.webView.hidden) {
-                    [act.webView scrollWheel:ev];
-                    return nil;
-                }
+                return ev;
             }
             return ev;
         }];
@@ -854,6 +894,19 @@ static CKBezelController * _Nullable gCtrl = nil;
 
 - (void)windowDidMove:(NSNotification *)note {
     [self recordWindowFrame];
+}
+
+- (void)windowDidResignKey:(NSNotification *)note {
+    if (self.cornerOpen) [self setCornerOpenAnimated:NO];
+    if (self.edgePeekSent || self.edgeBarSent) {
+        self.edgePeekSent = NO;
+        self.edgeBarSent = NO;
+        if (self.overlayOpen) {
+            self.overlayOpen = NO;
+            [self updateZOrder];
+        }
+        if (self.readyForEvents) bezel_emit_event_to("main", "edge", "{\"kind\":\"dismiss\"}");
+    }
 }
 
 - (void)windowWillEnterFullScreen:(NSNotification *)note {
@@ -916,19 +969,25 @@ static CKBezelController * _Nullable gCtrl = nil;
 }
 
 - (void)updateZOrder {
-    if (!self.bezelWindow || !self.pageContainer || !self.chromeWebView) return;
+    WKWebView *chrome = [self resolveChromeWebView];
+    if (!self.bezelWindow || !self.pageContainer || !chrome) return;
     NSView *root = self.bezelWindow.contentView;
     NSArray<NSView *> *subs = root.subviews;
     NSUInteger iPage = [subs indexOfObject:self.pageContainer];
-    NSUInteger iChrome = [subs indexOfObject:self.chromeWebView];
+    NSUInteger iChrome = [subs indexOfObject:chrome];
     if (iPage == NSNotFound || iChrome == NSNotFound) return;
     if (self.overlayOpen) {
         if (iChrome < iPage) {
-            [root addSubview:self.chromeWebView positioned:NSWindowAbove relativeTo:self.pageContainer];
+            [root addSubview:chrome positioned:NSWindowAbove relativeTo:self.pageContainer];
+            [self.bezelWindow makeFirstResponder:chrome];
         }
     } else {
         if (iPage < iChrome) {
-            [root addSubview:self.pageContainer positioned:NSWindowAbove relativeTo:self.chromeWebView];
+            [root addSubview:self.pageContainer positioned:NSWindowAbove relativeTo:chrome];
+            CKBezelTab *act = [self activeTab];
+            if (self.canvasVisible && !self.pageContainer.hidden && act && act.webView && !act.webView.hidden) {
+                [self.bezelWindow makeFirstResponder:act.webView];
+            }
         }
     }
 }
@@ -1572,6 +1631,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
 
 - (void)webView:(WKWebView *)webView didCommitNavigation:(null_unspecified WKNavigation *)navigation {
     if (!self.bootCommitLogged) { self.bootCommitLogged = YES; [self logBoot:@"first_commit"]; }
+    [self updateZOrder];
     if (webView.window && [self.popupWindows containsObject:webView.window] && webView.URL.host.length) {
         webView.window.title = webView.URL.host;
     }
@@ -2046,13 +2106,14 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
 // ---- Composite Window Capture (Bezel Chrome + Live Webpage WKWebView) ----
 
 - (void)captureCompositeToPath:(NSString *)outPath ticket:(uint64_t)ticket {
-    if (!self.chromeWebView || !self.bezelWindow) {
+    WKWebView *chrome = [self resolveChromeWebView];
+    if (!chrome || !self.bezelWindow) {
         bezel_ipc_reject(ticket, "window not ready");
         return;
     }
     WKSnapshotConfiguration *chromeConf = [WKSnapshotConfiguration new];
     chromeConf.afterScreenUpdates = YES;
-    [self.chromeWebView takeSnapshotWithConfiguration:chromeConf completionHandler:^(NSImage * _Nullable chromeImg, NSError * _Nullable err) {
+    [chrome takeSnapshotWithConfiguration:chromeConf completionHandler:^(NSImage * _Nullable chromeImg, NSError * _Nullable err) {
         if (!chromeImg) {
             bezel_ipc_reject(ticket, "chrome snapshot failed");
             return;
@@ -2792,6 +2853,10 @@ static int CKOnBezelWindowEvent(const char *label, const char *event, const char
     (void)label; (void)ctx;
     if (!event || strcmp(event, "menu") != 0 || !detail_json) return 0;
     if (gCtrl && gCtrl.readyForEvents) {
+        if (strstr(detail_json, "\"focus-url\"") || strstr(detail_json, "\"find\"") || strstr(detail_json, "\"settings\"") || strstr(detail_json, "\"new-tab\"")) {
+            WKWebView *chrome = [gCtrl resolveChromeWebView];
+            if (chrome && gCtrl.bezelWindow) [gCtrl.bezelWindow makeFirstResponder:chrome];
+        }
         bezel_emit_event_to("main", "menu", detail_json);
     }
     return 0;
@@ -2808,22 +2873,24 @@ int bezel_app_start(void) {
 
     // Register native macOS menu shortcuts
     bezel_set_window_handler(CKOnBezelWindowEvent, NULL);
-    bezel_menu_add("File", "new-tab", "New Tab", "Cmd+T");
-    bezel_menu_add("File", "new-window", "New Window", "Cmd+N");
-    bezel_menu_add("File", "new-private-window", "New Private Window", "Cmd+Shift+N");
-    bezel_menu_add("File", "focus-url", "Open Location...", "Cmd+L");
-    bezel_menu_add("File", "close-tab", "Close Tab", "Cmd+W");
-    bezel_menu_add("File", "install-webapp", "Install Site as Web App...", "Cmd+Shift+A");
-    bezel_menu_add("Bookmarks", "bookmark", "Bookmark This Page", "Cmd+D");
+    if (!gCtrl.selfWebApp) {
+        bezel_menu_add("File", "new-tab", "New Tab", "Cmd+T");
+        bezel_menu_add("File", "new-window", "New Window", "Cmd+N");
+        bezel_menu_add("File", "new-private-window", "New Private Window", "Cmd+Shift+N");
+        bezel_menu_add("File", "focus-url", "Search / Open Location...", "Cmd+K");
+        bezel_menu_add("File", "close-tab", "Close Tab", "Cmd+W");
+        bezel_menu_add("File", "install-webapp", "Install Site as Web App...", "Cmd+Shift+A");
+        bezel_menu_add("Bookmarks", "bookmark", "Bookmark This Page", "Cmd+D");
+        bezel_menu_add("View", "toggle-sidebar", "Toggle Compact Sidebar", "Cmd+\\");
+        bezel_menu_add("View", "downloads", "Downloads", "Cmd+Shift+J");
+        bezel_menu_add("View", "toggle-qa", "Headless QA Runner", "Cmd+Shift+Q");
+    }
     bezel_menu_add("Edit", "find", "Find in Page...", "Cmd+F");
     bezel_menu_add("View", "reload", "Reload Page", "Cmd+R");
     bezel_menu_add("View", "back", "Back", "Cmd+[");
     bezel_menu_add("View", "forward", "Forward", "Cmd+]");
-    bezel_menu_add("View", "toggle-sidebar", "Toggle Compact Sidebar", "Cmd+\\");
     bezel_menu_add("View", "toggle-dark", "Toggle Smart Dark Mode", "Cmd+Shift+D");
     bezel_menu_add("View", "toggle-shield", "Toggle Ad & Tracker Shield", "Cmd+Shift+S");
-    bezel_menu_add("View", "downloads", "Downloads", "Cmd+Shift+J");
-    bezel_menu_add("View", "toggle-qa", "Headless QA Runner", "Cmd+Shift+Q");
     bezel_menu_add("View", "devtools", "Web Inspector", "Cmd+Alt+I");
     bezel_menu_add("File", "sync-bridge", "Sync Chrome Logins", "Cmd+Shift+B");
 
