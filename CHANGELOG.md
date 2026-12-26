@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1 — 2026-12-26
+
+- **Fix WebContent freeze on Google Search & native-dark pages:** Fixed a synchronous `MutationObserver` microtask loop in Smart Dark Mode's early boot observer (`clackium_darkmode.m`) where pages declaring dark mode mid-parse (`<meta name="color-scheme" content="dark">`, dark `theme-color`, or inline dark `body` styles) caused the pre-paint stylesheet to be repeatedly added and removed on every microtask, pegging WebContent at 100% CPU and preventing the page from finishing load. Added an automated offscreen WebKit regression test (`tests/darkmode_boot_loop_test.m`).
+
 ## 0.3.0 — 2026-12-26
 
 - **Full-Stack Performance Hill-Climb (Headless + Desktop + Web Apps):**
