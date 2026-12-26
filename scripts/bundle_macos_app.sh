@@ -158,10 +158,10 @@ plutil -lint "$app/Contents/Info.plist" >/dev/null
 
 SIGN_ID="${CODESIGN_IDENTITY:--}"
 if [ "$SIGN_ID" = "-" ]; then
-    codesign --force --deep --sign - "$STAGE/$APP_NAME"
+    codesign --force --deep --sign - "$app"
 else
-    codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$STAGE/$APP_NAME"
-    codesign --verify --strict --verbose=2 "$STAGE/$APP_NAME"
+    codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$app"
+    codesign --verify --strict --verbose=2 "$app"
 fi
 codesign --verify --deep --strict "$app"
 
