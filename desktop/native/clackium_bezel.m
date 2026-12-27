@@ -74,7 +74,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKFallbackVersion = @"0.3.6";
+static NSString *const CKFallbackVersion = @"0.3.7";
 static NSString *CKCurrentVersion(void) {
     static NSString *cached = nil;
     static dispatch_once_t onceToken;
@@ -1773,6 +1773,10 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
 }
 
 - (void)closeTab:(NSString *)tabId {
+    if (self.selfWebApp) {
+        [self.bezelWindow performClose:nil];
+        return;
+    }
     NSUInteger idx = [self.tabs indexOfObjectPassingTest:^BOOL(CKBezelTab *t, NSUInteger i, BOOL *stop) {
         return [t.tabId isEqualToString:tabId];
     }];
@@ -3709,6 +3713,26 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
 static int CKOnBezelWindowEvent(const char *label, const char *event, const char *detail_json, void * _Nullable ctx) {
     (void)label; (void)ctx;
     if (!event || strcmp(event, "menu") != 0 || !detail_json) return 0;
+    if (gCtrl) {
+        if (strstr(detail_json, "\"close-window\"")) {
+            NSWindow *kw = NSApp.keyWindow;
+            if (kw && kw != gCtrl.bezelWindow) {
+                [kw performClose:nil];
+            } else if (gCtrl.bezelWindow) {
+                [gCtrl.bezelWindow performClose:nil];
+            } else {
+                [NSApp terminate:nil];
+            }
+            return 0;
+        }
+        if (strstr(detail_json, "\"close-tab\"")) {
+            NSWindow *kw = NSApp.keyWindow;
+            if (kw && kw != gCtrl.bezelWindow) {
+                [kw performClose:nil];
+                return 0;
+            }
+        }
+    }
     if (gCtrl && gCtrl.readyForEvents) {
         if (strstr(detail_json, "\"focus-url\"") || strstr(detail_json, "\"find\"") || strstr(detail_json, "\"settings\"") || strstr(detail_json, "\"new-tab\"")) {
             WKWebView *chrome = [gCtrl resolveChromeWebView];
@@ -3741,6 +3765,8 @@ int bezel_app_start(void) {
         bezel_menu_add("View", "toggle-sidebar", "Toggle Compact Sidebar", "Cmd+\\");
         bezel_menu_add("View", "downloads", "Downloads", "Cmd+Shift+J");
         bezel_menu_add("View", "toggle-qa", "Headless QA Runner", "Cmd+Shift+Q");
+    } else {
+        bezel_menu_add("File", "close-window", "Close Window", "Cmd+W");
     }
     bezel_menu_add("Edit", "find", "Find in Page...", "Cmd+F");
     bezel_menu_add("View", "reload", "Reload Page", "Cmd+R");

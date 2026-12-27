@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.7 — 2026-12-26
+
+- **Rich-Text Post Composers Fixed (LinkedIn TipTap/ProseMirror & Cross-Site Editors):** Stopped Smart Dark Mode from mutating inline `style` or `dataset` attributes inside `[contenteditable]` subtrees (which caused ProseMirror/TipTap's DOM-reconciling `MutationObserver` to enter an infinite microtask loop, freezing `prosemirror.net` and breaking LinkedIn's post composer). Rich-text editors are now styled cleanly via pure CSS (`color`, `-webkit-text-fill-color`, `caret-color`, transparent dark surface, and `::before` placeholder contrast) in both Light DOM and Shadow DOM with zero DOM mutations, clean HTML serialization, and clean teardown.
+- **Smart Dark Mode Anti-Oscillation Circuit Breaker:** Added a per-element churn breaker (`untouchable` WeakSet after 6 rapid style/child-replacement fights within 250 ms) plus a per-frame synchronous microtask flush cap so no style-reconciling widget can ever freeze the main thread.
+- **Standalone Web Apps `Cmd+W` Window Close:** Registered `File → Close Window` (`Cmd+W`) in standalone Web App mode (and wired `close-window` / `closeTab:` / popup-first `Cmd+W` handling) so `Cmd+W` cleanly closes Web Apps and frontmost OAuth popups.
+- **Ad Shield Composer & Late-Iframe Hardening:** Excluded `[contenteditable]` / `textarea` / `[role="textbox"]` composers and active dialogs from overlay/seam collapse heuristics, broadened LinkedIn SDUI `Promoted` span matching, adjusted the follow-up sweep timer past the 1200 ms full-sweep gate, and added `load` + inner `MutationObserver` + delayed checks for late-populated 300×250 `about:blank` LinkedIn right-rail ad iframes while preserving legitimate frames.
+
 ## 0.3.6 — 2026-12-26
 
 - **Smart Dark Mode Shadow DOM & Zero-Flash Transition Freeze:** Hooked open `Element.prototype.attachShadow` for instant Shadow DOM theming, extended `BASE`, `VARS`, `PSEUDO`, and `FREEZE` stylesheets into Shadow Roots via `adoptedStyleSheets` (overriding `.theme--light` custom properties inside portals such as LinkedIn's `#interop-outlet` Messaging box), and committed styles synchronously before double-rAF transition unfreeze so repeated DOM mutations can never trigger white-flash oscillation.
