@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.10 — 2026-12-26
+
+- **Standalone Web App `Cmd+W` & `Cmd+Q` Fix:** Fixed `Cmd+W` silently failing in standalone Web Apps (like X and YouTube) when the stoplight close button was hidden at rest (which caused AppKit's `NSWindow -performClose:` to no-op). Replaced `performClose:` with direct window close + `bezel_quit(0)`, disabled Bezel's duplicate `Window → Close` menu item, added a Caps-Lock-safe local `Cmd+W`/`Cmd+Q` key monitor (closing OAuth popups first before closing the main Web App window), updated Web App App-menu labels (`Quit <AppName>` / `Hide <AppName>`), and synced `Info.plist`/`webapp.json` versions on Web App refresh.
+
 ## 0.3.9 — 2026-12-26
 
 - **Native macOS iCloud Passwords & 2FA AutoFill (Touch ID, Zero Export):** Focusing any username, email, password, or one-time-code input now opens Clackium's isolated Liquid Glass autofill popover with a direct **iCloud Passwords…** trigger (and **Edit → AutoFill from iCloud Passwords…** / `⇧⌘\` across tabs, standalone Web Apps, and OAuth popups), invoking macOS's native Touch ID iCloud Keychain Passwords & Verification Codes picker (`NSAutoFillHeuristicController` / `_handleInsertFromPasswordsCommand:`) with nonce + real-click security gating.

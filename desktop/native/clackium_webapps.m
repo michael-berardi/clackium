@@ -709,7 +709,7 @@ NSDictionary *CKWebAppInstallSync(NSDictionary *opts) {
         @"iconUrl": iconCandidates.firstObject ?: @"",
         @"themeColor": themeColor,
         @"installedAt": nowIso,
-        @"clackiumVersion": @"0.2.5",
+        @"clackiumVersion": ([[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.3.10"),
         @"engine": @"bezel"
     };
     NSData *cfgData = [NSJSONSerialization dataWithJSONObject:cfg options:NSJSONWritingPrettyPrinted error:nil];
@@ -723,8 +723,8 @@ NSDictionary *CKWebAppInstallSync(NSDictionary *opts) {
         @"CFBundleExecutable": execName,
         @"CFBundleIconFile": @"AppIcon",
         @"CFBundlePackageType": @"APPL",
-        @"CFBundleShortVersionString": @"0.2.5",
-        @"CFBundleVersion": @"0.2.5",
+        @"CFBundleShortVersionString": ([[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.3.10"),
+        @"CFBundleVersion": ([[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"0.3.10"),
         @"LSMinimumSystemVersion": @"14.0",
         @"NSHighResolutionCapable": @YES,
         @"NSPrincipalClass": @"NSApplication",
@@ -859,6 +859,29 @@ NSDictionary *CKWebAppRefreshAll(void) {
             [fm copyItemAtPath:srcBin toPath:dstBin error:nil];
         }
         chmod(dstBin.fileSystemRepresentation, 0755);
+        NSString *curVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+        if (!curVer.length) {
+            NSDictionary *appPl = [NSDictionary dictionaryWithContentsOfFile:@"/Applications/Clackium.app/Contents/Info.plist"];
+            curVer = [appPl[@"CFBundleShortVersionString"] isKindOfClass:NSString.class] ? appPl[@"CFBundleShortVersionString"] : nil;
+        }
+        if (curVer.length) {
+            NSString *plistPath = [ap stringByAppendingPathComponent:@"Contents/Info.plist"];
+            NSMutableDictionary *pl = [[NSDictionary dictionaryWithContentsOfFile:plistPath] mutableCopy];
+            if (pl) {
+                pl[@"CFBundleShortVersionString"] = curVer;
+                pl[@"CFBundleVersion"] = curVer;
+                NSData *plData = [NSPropertyListSerialization dataWithPropertyList:pl format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+                if (plData) [plData writeToFile:plistPath atomically:YES];
+            }
+            NSString *cfgPath = [ap stringByAppendingPathComponent:@"Contents/Resources/webapp.json"];
+            NSData *cfgRaw = [NSData dataWithContentsOfFile:cfgPath];
+            id cfgObj = cfgRaw ? [NSJSONSerialization JSONObjectWithData:cfgRaw options:NSJSONReadingMutableContainers error:nil] : nil;
+            if ([cfgObj isKindOfClass:NSMutableDictionary.class]) {
+                cfgObj[@"clackiumVersion"] = curVer;
+                NSData *outCfg = [NSJSONSerialization dataWithJSONObject:cfgObj options:NSJSONWritingPrettyPrinted error:nil];
+                if (outCfg) [outCfg writeToFile:cfgPath atomically:YES];
+            }
+        }
         NSTask *cs = [NSTask new];
         cs.executableURL = [NSURL fileURLWithPath:@"/usr/bin/codesign"];
         cs.arguments = @[@"--force", @"--deep", @"--sign", @"-", ap];

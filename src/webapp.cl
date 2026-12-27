@@ -792,6 +792,10 @@ pub fn run_webapp_cli(args: &[String]) -> i32 {
                     .unwrap_or(false);
                 if !ok { let _ = std::fs::copy(&desktop_bin, &dst); }
                 let _ = std::process::Command::new("/bin/chmod").args(["755", &dst]).status();
+                let plist_path = format!("{}/Contents/Info.plist", ap);
+                let _ = std::process::Command::new("/usr/libexec/PlistBuddy")
+                    .args(["-c", &format!("Set :CFBundleShortVersionString {}", crate::update::VERSION), "-c", &format!("Set :CFBundleVersion {}", crate::update::VERSION), &plist_path])
+                    .status();
                 let _ = std::process::Command::new("/usr/bin/codesign")
                     .args(["--force", "--deep", "--sign", "-", ap])
                     .status();

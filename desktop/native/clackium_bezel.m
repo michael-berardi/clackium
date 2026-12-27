@@ -76,7 +76,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKFallbackVersion = @"0.3.9";
+static NSString *const CKFallbackVersion = @"0.3.10";
 static NSString *CKCurrentVersion(void) {
     static NSString *cached = nil;
     static dispatch_once_t onceToken;
@@ -414,6 +414,7 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
 @property(nonatomic, strong, nullable) id mouseMonitor;
 @property(nonatomic, strong, nullable) id dragMonitor;
 @property(nonatomic, strong, nullable) id scrollMonitor;
+@property(nonatomic, strong, nullable) id keyMonitor;
 @property(nonatomic, strong) NSHashTable<WKUserContentController *> *configuredControllers;
 @property(nonatomic) BOOL edgePeekSent;
 @property(nonatomic) BOOL edgeBarSent;
@@ -1025,6 +1026,51 @@ static CKBezelController * _Nullable gCtrl = nil;
     [nc addObserver:self selector:@selector(windowDidResignKey:) name:NSWindowDidResignKeyNotification object:win];
     [nc addObserver:self selector:@selector(windowWillEnterFullScreen:) name:NSWindowWillEnterFullScreenNotification object:win];
     [nc addObserver:self selector:@selector(windowDidExitFullScreen:) name:NSWindowDidExitFullScreenNotification object:win];
+
+    // Update App menu titles for standalone Web Apps (e.g. "Quit X" instead of "Quit Clackium")
+    if (self.selfWebApp) {
+        NSString *appName = [self.selfWebApp[@"name"] isKindOfClass:NSString.class] ? self.selfWebApp[@"name"] : nil;
+        if (appName.length && NSApp.mainMenu.numberOfItems > 0) {
+            NSMenu *appMenu = [NSApp.mainMenu itemAtIndex:0].submenu;
+            for (NSMenuItem *mi in appMenu.itemArray) {
+                if (mi.action == @selector(terminate:)) {
+                    mi.title = [NSString stringWithFormat:@"Quit %@", appName];
+                } else if (mi.action == @selector(hide:)) {
+                    mi.title = [NSString stringWithFormat:@"Hide %@", appName];
+                }
+            }
+        }
+    }
+
+    // Native key monitor: ensure Cmd+W (Web Apps & popup windows) and Cmd+Q always close/quit cleanly
+    // even when standard stoplight buttons are hidden (which disables NSWindow -performClose:) or a web page has focus.
+    if (!self.keyMonitor) {
+        __weak CKBezelController *wself = self;
+        self.keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent * _Nullable(NSEvent *ev) {
+            CKBezelController *s = wself;
+            if (!s || ev.isARepeat) return ev;
+            NSEventModifierFlags mods = ev.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl);
+            if (mods != NSEventModifierFlagCommand) return ev;
+            NSString *ch = [ev.charactersIgnoringModifiers lowercaseString];
+            if ([ch isEqualToString:@"q"]) {
+                [s closeMainWindowAndQuit];
+                return nil;
+            }
+            if ([ch isEqualToString:@"w"]) {
+                NSWindow *kw = ev.window ?: NSApp.keyWindow;
+                if (kw && kw != s.bezelWindow) {
+                    [kw orderOut:nil];
+                    [kw close];
+                    return nil;
+                }
+                if (s.selfWebApp) {
+                    [s closeMainWindowAndQuit];
+                    return nil;
+                }
+            }
+            return ev;
+        }];
+    }
 
     // Native mouse hover monitor: top-left Liquid Glass stoplight corner panel + Compact sidebar peek + Web App floating pill
     if (!self.mouseMonitor) {
@@ -1774,9 +1820,25 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     }
 }
 
+- (void)closeMainWindowAndQuit {
+    [self saveSettings];
+    NSWindow *mainWin = self.bezelWindow;
+    for (NSWindow *w in [NSApp.windows copy]) {
+        if (w && w != mainWin) {
+            [w orderOut:nil];
+            [w close];
+        }
+    }
+    if (mainWin) {
+        [mainWin orderOut:nil];
+        [mainWin close];
+    }
+    bezel_quit(0);
+}
+
 - (void)closeTab:(NSString *)tabId {
     if (self.selfWebApp) {
-        [self.bezelWindow performClose:nil];
+        [self closeMainWindowAndQuit];
         return;
     }
     NSUInteger idx = [self.tabs indexOfObjectPassingTest:^BOOL(CKBezelTab *t, NSUInteger i, BOOL *stop) {
@@ -3728,13 +3790,12 @@ static int CKOnBezelWindowEvent(const char *label, const char *event, const char
         if (strstr(detail_json, "\"close-window\"")) {
             NSWindow *kw = NSApp.keyWindow;
             if (kw && kw != gCtrl.bezelWindow) {
-                [kw performClose:nil];
-            } else if (gCtrl.bezelWindow) {
-                [gCtrl.bezelWindow performClose:nil];
+                [kw orderOut:nil];
+                [kw close];
             } else {
-                [NSApp terminate:nil];
+                [gCtrl closeMainWindowAndQuit];
             }
-            return 0;
+            return 1;
         }
         if (strstr(detail_json, "\"autofill-icloud-passwords\"")) {
             WKWebView *targetWV = nil;
@@ -3757,8 +3818,9 @@ static int CKOnBezelWindowEvent(const char *label, const char *event, const char
         if (strstr(detail_json, "\"close-tab\"")) {
             NSWindow *kw = NSApp.keyWindow;
             if (kw && kw != gCtrl.bezelWindow) {
-                [kw performClose:nil];
-                return 0;
+                [kw orderOut:nil];
+                [kw close];
+                return 1;
             }
         }
     }
@@ -3782,6 +3844,7 @@ int bezel_app_start(void) {
                                                         andEventID:kAEGetURL];
 
     // Register native macOS menu shortcuts
+    bezel_set_menu_options("{\"windowClose\":false}");
     bezel_set_window_handler(CKOnBezelWindowEvent, NULL);
     if (!gCtrl.selfWebApp) {
         bezel_menu_add("File", "new-tab", "New Tab", "Cmd+T");
@@ -3867,6 +3930,10 @@ void bezel_app_shutdown(void) {
         if (gCtrl.scrollMonitor) {
             [NSEvent removeMonitor:gCtrl.scrollMonitor];
             gCtrl.scrollMonitor = nil;
+        }
+        if (gCtrl.keyMonitor) {
+            [NSEvent removeMonitor:gCtrl.keyMonitor];
+            gCtrl.keyMonitor = nil;
         }
         [gCtrl.settingsDebounceTimer invalidate];
         gCtrl.settingsDebounceTimer = nil;
