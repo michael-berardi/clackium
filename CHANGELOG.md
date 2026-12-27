@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.8 — 2026-12-26
+
+- **Toolchain & Desktop Runtime Upgrade:** Rebuilt `Clackium.app` and `clackium-headless` on **Clack 0.10.2** and **Bezel 0.7.3** (signed, notarized, and stapled).
+
 ## 0.3.7 — 2026-12-26
 
 - **Rich-Text Post Composers Fixed (LinkedIn TipTap/ProseMirror & Cross-Site Editors):** Stopped Smart Dark Mode from mutating inline `style` or `dataset` attributes inside `[contenteditable]` subtrees (which caused ProseMirror/TipTap's DOM-reconciling `MutationObserver` to enter an infinite microtask loop, freezing `prosemirror.net` and breaking LinkedIn's post composer). Rich-text editors are now styled cleanly via pure CSS (`color`, `-webkit-text-fill-color`, `caret-color`, transparent dark surface, and `::before` placeholder contrast) in both Light DOM and Shadow DOM with zero DOM mutations, clean HTML serialization, and clean teardown.
