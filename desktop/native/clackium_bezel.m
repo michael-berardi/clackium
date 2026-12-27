@@ -45,6 +45,8 @@ extern void CKHandleAutofillMessage(NSDictionary *msg, WKWebView *webView, WKFra
 extern NSInteger CKPasskeyCount(void);
 extern NSDictionary *CKPasskeyProvisioningStatus(void);
 extern void CKRequestICloudPasskeyAccess(void (^done)(NSString *authState));
+extern void CKSetPasskeyOpenURLHandler(void (^ _Nullable handler)(NSString *url));
+extern BOOL CKTriggerSystemICloudPasswords(WKWebView * _Nullable webView);
 extern void CKUpdaterCheckLatest(NSString *repo, NSString *currentVersion, BOOL force, void (^completion)(NSDictionary *result));
 extern void CKUpdaterSkipVersion(NSString *version);
 extern NSString * _Nullable CKFaviconNormalizeHost(NSString * _Nullable raw);
@@ -74,7 +76,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKFallbackVersion = @"0.3.8";
+static NSString *const CKFallbackVersion = @"0.3.9";
 static NSString *CKCurrentVersion(void) {
     static NSString *cached = nil;
     static dispatch_once_t onceToken;
@@ -3649,6 +3651,15 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
             });
             return NULL;
         }
+        if ([op isEqualToString:@"openPasswordsApp"]) {
+            NSURL *appURL = [NSURL fileURLWithPath:@"/System/Applications/Passwords.app"];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:appURL.path]) {
+                [[NSWorkspace sharedWorkspace] openApplicationAtURL:appURL configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:nil];
+            } else {
+                [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.Passwords-Settings.extension"]];
+            }
+            return CKDupJSON(@{@"ok": @YES});
+        }
         if ([op isEqualToString:@"requestICloudAccess"]) {
             NSDictionary *st = CKPasskeyProvisioningStatus();
             if (![st[@"entitled"] boolValue]) {
@@ -3725,6 +3736,24 @@ static int CKOnBezelWindowEvent(const char *label, const char *event, const char
             }
             return 0;
         }
+        if (strstr(detail_json, "\"autofill-icloud-passwords\"")) {
+            WKWebView *targetWV = nil;
+            NSWindow *kw = NSApp.keyWindow;
+            if (kw && kw != gCtrl.bezelWindow) {
+                if ([kw.firstResponder isKindOfClass:WKWebView.class]) targetWV = (WKWebView *)kw.firstResponder;
+                else {
+                    for (NSView *sv in kw.contentView.subviews) {
+                        if ([sv isKindOfClass:WKWebView.class]) { targetWV = (WKWebView *)sv; break; }
+                    }
+                }
+            }
+            if (!targetWV) {
+                CKBezelTab *t = [gCtrl activeTab];
+                if (t) targetWV = t.webView;
+            }
+            CKTriggerSystemICloudPasswords(targetWV);
+            return 0;
+        }
         if (strstr(detail_json, "\"close-tab\"")) {
             NSWindow *kw = NSApp.keyWindow;
             if (kw && kw != gCtrl.bezelWindow) {
@@ -3769,6 +3798,13 @@ int bezel_app_start(void) {
         bezel_menu_add("File", "close-window", "Close Window", "Cmd+W");
     }
     bezel_menu_add("Edit", "find", "Find in Page...", "Cmd+F");
+    bezel_menu_add("Edit", "autofill-icloud-passwords", "AutoFill from iCloud Passwords...", "Cmd+Shift+\\");
+    CKSetPasskeyOpenURLHandler(^(NSString *url) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (gCtrl && !gCtrl.selfWebApp) [gCtrl createTabWithURL:url select:YES];
+            else [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]];
+        });
+    });
     bezel_menu_add("View", "reload", "Reload Page", "Cmd+R");
     bezel_menu_add("View", "back", "Back", "Cmd+[");
     bezel_menu_add("View", "forward", "Forward", "Cmd+]");

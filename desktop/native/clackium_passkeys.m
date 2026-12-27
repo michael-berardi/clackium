@@ -24,9 +24,12 @@
 #import <AuthenticationServices/AuthenticationServices.h>
 #import <sqlite3.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #include <sys/stat.h>
 
 NS_ASSUME_NONNULL_BEGIN
+
+WKContentWorld *CKAutofillContentWorld(void);
 
 static NSString *const CKPasskeyService = @"com.clackium.passkey.p256";
 static NSString *const CKPasswordService = @"com.clackium.passwords";
@@ -69,11 +72,53 @@ static NSString *CKPasskeyAuthStateString(void) {
     return @"unentitled";
 }
 
+static void (^gCKPasskeyOpenURLHandler)(NSString *url) = nil;
+
+void CKSetPasskeyOpenURLHandler(void (^ _Nullable handler)(NSString *url)) {
+    gCKPasskeyOpenURLHandler = [handler copy];
+}
+
+BOOL CKCanUseSystemICloudPasswords(void) {
+    if ([NSApp respondsToSelector:NSSelectorFromString(@"_handleInsertFromPasswordsCommand:")]) return YES;
+    Class cls = NSClassFromString(@"NSAutoFillHeuristicController");
+    if (cls && [cls respondsToSelector:NSSelectorFromString(@"sharedInstance")]) {
+        id ctrl = ((id (*)(id, SEL))objc_msgSend)(cls, NSSelectorFromString(@"sharedInstance"));
+        if (ctrl && [ctrl respondsToSelector:NSSelectorFromString(@"showAutoFillPasswordsForView:")]) return YES;
+    }
+    return NO;
+}
+
+BOOL CKTriggerSystemICloudPasswords(WKWebView * _Nullable webView) {
+    if (webView && webView.window) {
+        [webView.window makeFirstResponder:webView];
+    }
+    SEL menuSel = NSSelectorFromString(@"_handleInsertFromPasswordsCommand:");
+    if ([NSApp respondsToSelector:menuSel]) {
+        if ([NSApp sendAction:menuSel to:NSApp from:nil]) return YES;
+    }
+    Class cls = NSClassFromString(@"NSAutoFillHeuristicController");
+    if (cls && [cls respondsToSelector:NSSelectorFromString(@"sharedInstance")]) {
+        id ctrl = ((id (*)(id, SEL))objc_msgSend)(cls, NSSelectorFromString(@"sharedInstance"));
+        SEL viewSel = NSSelectorFromString(@"showAutoFillPasswordsForView:");
+        if (webView && ctrl && [ctrl respondsToSelector:viewSel]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(ctrl, viewSel, webView);
+            return YES;
+        }
+        SEL popSel = NSSelectorFromString(@"showAutoFillPasswordsPopover");
+        if (ctrl && [ctrl respondsToSelector:popSel]) {
+            ((void (*)(id, SEL))objc_msgSend)(ctrl, popSel);
+            return YES;
+        }
+    }
+    return NO;
+}
+
 NSDictionary *CKPasskeyProvisioningStatus(void) {
     BOOL entitled = CKHasWebBrowserPasskeyEntitlement();
     return @{
         @"entitled": @(entitled),
         @"authState": CKPasskeyAuthStateString(),
+        @"systemPasswordsAvailable": @(CKCanUseSystemICloudPasswords()),
         @"profilePath": [NSHomeDirectory() stringByAppendingPathComponent:@".config/clackium/Clackium.provisionprofile"]
     };
 }
@@ -692,13 +737,33 @@ void CKHandlePasskeyMessage(NSDictionary *msg, WKWebView *webView, WKFrameInfo *
             dispatch_async(dispatch_get_main_queue(), ^{
                 NSAlert *al = [NSAlert new];
                 al.alertStyle = NSAlertStyleInformational;
-                al.messageText = [NSString stringWithFormat:@"No Clackium Passkey for %@ yet", rpId];
-                al.informativeText = @"Sign in with your password or another method first, then add a Touch ID Passkey in your account's security settings. (Direct iCloud Keychain passkey access on macOS requires Apple's Web Browser Passkey provisioning profile.)";
-                [al addButtonWithTitle:@"Use Another Sign-In Method"];
+                al.messageText = [NSString stringWithFormat:@"iCloud Passkeys for %@ Need Apple's Browser Profile", rpId];
+                al.informativeText = @"No local Clackium passkey is saved for this site yet. You can sign in right now using iCloud Passwords (Touch ID), or request Apple's managed Web Browser Passkey profile for dev.clackium.browser.";
+                BOOL hasSysPw = CKCanUseSystemICloudPasswords();
+                if (hasSysPw) {
+                    [al addButtonWithTitle:@"Use iCloud Passwords…"];
+                    [al addButtonWithTitle:@"Request Apple Profile…"];
+                    [al addButtonWithTitle:@"Cancel"];
+                } else {
+                    [al addButtonWithTitle:@"Request Apple Profile…"];
+                    [al addButtonWithTitle:@"Cancel"];
+                }
                 NSWindow *anchor = window ?: NSApp.keyWindow;
                 if (anchor) {
-                    [al beginSheetModalForWindow:anchor completionHandler:^(__unused NSModalResponse r) {
+                    [al beginSheetModalForWindow:anchor completionHandler:^(NSModalResponse r) {
                         reply(nil, @"NotAllowedError: User cancelled");
+                        if (hasSysPw && r == NSAlertFirstButtonReturn) {
+                            NSString *focusJS = @"(function(){const el=document.querySelector('input[type=password]:not([disabled]),input[autocomplete*=username]:not([disabled]),input[type=email]:not([disabled]),input[name*=login i]:not([disabled])');if(el){el.focus();return true;}return false;})();";
+                            [webView evaluateJavaScript:focusJS inFrame:nil inContentWorld:CKAutofillContentWorld() completionHandler:^(__unused id res, __unused NSError *err) {
+                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                    CKTriggerSystemICloudPasswords(webView);
+                                });
+                            }];
+                        } else if ((hasSysPw && r == NSAlertSecondButtonReturn) || (!hasSysPw && r == NSAlertFirstButtonReturn)) {
+                            NSString *reqUrl = @"https://developer.apple.com/contact/request/macos-browsers-passkeys/";
+                            if (gCKPasskeyOpenURLHandler) gCKPasskeyOpenURLHandler(reqUrl);
+                            else [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:reqUrl]];
+                        }
                     }];
                 } else {
                     reply(nil, @"NotAllowedError: No matching passkey");
@@ -1053,22 +1118,50 @@ WKUserScript *CKAutofillUserScript(void) {
         @"if(window.__clackiumAutofillShow)return;"
         @"const h=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.clackiumAutofill;if(!h)return;"
         @"const post=h.postMessage.bind(h),later=window.setTimeout.bind(window),attach=Element.prototype.attachShadow;"
-        @"let bar=null,curInput=null,activeNonce='';"
-        @"const hide=()=>{if(bar){bar.remove();bar=null;}activeNonce='';};"
-        @"const show=(n,users)=>{hide();if(!n||!curInput||!users||!users.length)return;activeNonce=n;"
-        @"const r=curInput.getBoundingClientRect();bar=document.createElement('div');"
+        @"let bar=null,curInput=null,activeNonce='',hideTmr=0;"
+        @"const cancelHide=()=>{if(hideTmr){clearTimeout(hideTmr);hideTmr=0;}};"
+        @"const hide=()=>{cancelHide();if(bar){bar.remove();bar=null;}activeNonce='';};"
+        @"const isLogin=t=>{if(!t||t.tagName!=='INPUT'||t.readOnly||t.disabled)return false;"
+        @"const ty=(t.type||'text').toLowerCase();if(ty==='password')return true;"
+        @"if(/^(search|checkbox|radio|submit|button|hidden|file|range|date|color|reset|image)$/.test(ty))return false;"
+        @"if((t.getAttribute('role')||'').toLowerCase()==='searchbox')return false;"
+        @"const ac=(t.getAttribute('autocomplete')||'').toLowerCase();"
+        @"if(/\\b(username|current-password|new-password|one-time-code|email)\\b/.test(ac))return true;"
+        @"const meta=((t.name||'')+' '+(t.id||'')).toLowerCase();"
+        @"if(/search|filter|query/.test(meta))return false;"
+        @"if(ty==='email')return true;"
+        @"return /\\b(login|user|username|userid|email|identifier|account|otp|totp|2fa|passcode)\\b|user_?name|user_?id|login_?field|email_?address|one_?time|totp|2fa|passcode/.test(meta);};"
+        @"const show=(n,users,hasICloud)=>{hide();const listUsers=Array.isArray(users)?users:[];"
+        @"if(!n||!curInput||(!listUsers.length&&!hasICloud))return;activeNonce=n;"
+        @"const r=curInput.getBoundingClientRect();if(r.width<=0||r.height<=0)return;"
+        @"bar=document.createElement('div');"
         @"const root=attach.call(bar,{mode:'closed'}),list=document.createElement('div');"
-        @"list.style.cssText='position:fixed;z-index:2147483647;left:'+Math.max(8,r.left)+'px;top:'+Math.min(innerHeight-48,r.bottom+4)+'px;background:rgba(28,30,38,0.95);color:#f2f2f7;border:1px solid rgba(255,255,255,0.16);border-radius:10px;padding:4px;box-shadow:0 10px 30px rgba(0,0,0,0.45);font:12.5px -apple-system,system-ui,sans-serif;display:flex;flex-direction:column;gap:2px;backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);';"
-        @"users.slice(0,4).forEach((u,i)=>{const b=document.createElement('button');b.type='button';b.textContent='Fill '+u;"
-        @"b.style.cssText='text-align:left;padding:6px 10px;border:0;border-radius:7px;background:transparent;color:#f2f2f7;cursor:pointer;font:inherit;';"
-        @"b.onmouseenter=()=>b.style.background='rgba(75,116,255,0.28)';b.onmouseleave=()=>b.style.background='transparent';"
+        @"const top=Math.max(8,Math.min(innerHeight-56,r.bottom+6));"
+        @"const left=Math.max(8,Math.min(innerWidth-260,r.left));"
+        @"list.style.cssText='position:fixed;z-index:2147483647;left:'+left+'px;top:'+top+'px;box-sizing:border-box;min-width:'+Math.min(280,Math.max(210,Math.round(r.width)))+'px;background:rgba(24,26,34,0.92);color:#f5f5f7;border:1px solid rgba(255,255,255,0.16);border-radius:12px;padding:4px;box-shadow:0 12px 32px rgba(0,0,0,0.48),inset 0 1px 0 rgba(255,255,255,0.12);font:12.5px -apple-system,system-ui,sans-serif;display:flex;flex-direction:column;gap:2px;backdrop-filter:blur(24px) saturate(180%);-webkit-backdrop-filter:blur(24px) saturate(180%);';"
+        @"const mkBtn=()=>{const b=document.createElement('button');b.type='button';"
+        @"b.style.cssText='display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;text-align:left;padding:7px 10px;border:0;border-radius:8px;background:transparent;color:#f5f5f7;cursor:pointer;font:inherit;';"
+        @"b.onmouseenter=()=>b.style.background='rgba(255,255,255,0.12)';b.onmouseleave=()=>b.style.background='transparent';return b;};"
+        @"listUsers.slice(0,4).forEach((u,i)=>{const b=mkBtn();const sp=document.createElement('span');sp.textContent='Fill '+u;sp.style.cssText='overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';b.appendChild(sp);"
         @"b.onmousedown=e=>{if(!e.isTrusted||!activeNonce)return;e.preventDefault();const nToUse=activeNonce;hide();post({op:'fill',nonce:nToUse,index:i});};list.appendChild(b);});"
+        @"if(hasICloud){if(listUsers.length){const hr=document.createElement('div');hr.style.cssText='height:1px;margin:2px 6px;background:rgba(255,255,255,0.12);';list.appendChild(hr);}"
+        @"const b=mkBtn();const leftW=document.createElement('span');leftW.style.cssText='display:inline-flex;align-items:center;gap:7px;font-weight:500;';"
+        @"const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('width','14');svg.setAttribute('height','14');svg.setAttribute('fill','none');svg.setAttribute('stroke','currentColor');svg.setAttribute('stroke-width','2');svg.setAttribute('stroke-linecap','round');svg.setAttribute('stroke-linejoin','round');"
+        @"const c=document.createElementNS('http://www.w3.org/2000/svg','circle');c.setAttribute('cx','7.5');c.setAttribute('cy','15.5');c.setAttribute('r','4.5');"
+        @"const p1=document.createElementNS('http://www.w3.org/2000/svg','path');p1.setAttribute('d','m11 12 9.5-9.5');"
+        @"const p2=document.createElementNS('http://www.w3.org/2000/svg','path');p2.setAttribute('d','m18 5 3 3');"
+        @"const p3=document.createElementNS('http://www.w3.org/2000/svg','path');p3.setAttribute('d','m15 8 2.5 2.5');"
+        @"svg.appendChild(c);svg.appendChild(p1);svg.appendChild(p2);svg.appendChild(p3);"
+        @"const lbl=document.createElement('span');lbl.textContent='iCloud Passwords…';leftW.appendChild(svg);leftW.appendChild(lbl);"
+        @"const hint=document.createElement('span');hint.textContent='Touch ID';hint.style.cssText='font-size:11px;color:rgba(235,235,245,0.58);white-space:nowrap;';"
+        @"b.appendChild(leftW);b.appendChild(hint);"
+        @"b.onmousedown=e=>{if(!e.isTrusted||!activeNonce)return;e.preventDefault();const nToUse=activeNonce;hide();post({op:'icloudPasswords',nonce:nToUse});};"
+        @"list.appendChild(b);}"
         @"root.appendChild(list);document.documentElement.appendChild(bar);};"
         @"Object.defineProperty(window,'__clackiumAutofillShow',{value:show});"
-        @"document.addEventListener('focusin',e=>{const t=e.target;if(!t||t.tagName!=='INPUT')return;"
-        @"if(t.type==='password'||/user|email|login/i.test((t.name||'')+' '+(t.autocomplete||'')+' '+(t.id||''))){"
-        @"curInput=t;try{post({op:'query'});}catch(err){}}},true);"
-        @"document.addEventListener('focusout',()=>later(hide,180),true);"
+        @"document.addEventListener('focusin',e=>{const t=e.target;if(!isLogin(t))return;cancelHide();curInput=t;try{post({op:'query'});}catch(err){}},true);"
+        @"document.addEventListener('keydown',e=>{if(e.key==='Escape')hide();},true);"
+        @"document.addEventListener('focusout',()=>{cancelHide();hideTmr=later(()=>{hideTmr=0;if(document.activeElement!==curInput)hide();},180);},true);"
         @"})();";
     static WKUserScript *cached = nil;
     static dispatch_once_t once;
@@ -1116,29 +1209,36 @@ void CKHandleAutofillMessage(NSDictionary *msg, WKWebView *webView, WKFrameInfo 
 
     if ([op isEqualToString:@"query"]) {
         CKWatchClicks();
-        NSArray<NSDictionary *> *creds = CKPasswordsForHost(host);
-        if (!creds.count) { objc_setAssociatedObject(webView, &CKAutofillStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); return; }
+        NSArray<NSDictionary *> *creds = CKPasswordsForHost(host) ?: @[];
+        BOOL hasICloud = CKCanUseSystemICloudPasswords();
+        if (!creds.count && !hasICloud) { objc_setAssociatedObject(webView, &CKAutofillStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); return; }
         NSString *nativeNonce = CKRandomNonce();
         objc_setAssociatedObject(webView, &CKAutofillStateKey, @{@"nonce": nativeNonce, @"origin": origin, @"creds": creds, @"ts": @(NSProcessInfo.processInfo.systemUptime)}, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSData *jd = [NSJSONSerialization dataWithJSONObject:[creds valueForKey:@"username"] options:0 error:nil];
         if (!jd) return;
-        NSString *js = [NSString stringWithFormat:@"window.__clackiumAutofillShow && window.__clackiumAutofillShow(%@, %@);",
-                        CKJSONString(nativeNonce), [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding]];
+        NSString *js = [NSString stringWithFormat:@"window.__clackiumAutofillShow && window.__clackiumAutofillShow(%@, %@, %@);",
+                        CKJSONString(nativeNonce), [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding], hasICloud ? @"true" : @"false"];
         [webView evaluateJavaScript:js inFrame:frameInfo inContentWorld:CKAutofillContentWorld() completionHandler:nil];
         return;
     }
 
-    if (![op isEqualToString:@"fill"]) return;
+    if (![op isEqualToString:@"fill"] && ![op isEqualToString:@"icloudPasswords"]) return;
     NSString *nonce = [msg[@"nonce"] isKindOfClass:NSString.class] ? msg[@"nonce"] : @"";
     NSDictionary *state = objc_getAssociatedObject(webView, &CKAutofillStateKey);
-    // Burn nonce on first fill attempt regardless of outcome.
+    // Burn nonce on first fill/picker attempt regardless of outcome.
     objc_setAssociatedObject(webView, &CKAutofillStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    NSNumber *index = [msg[@"index"] isKindOfClass:NSNumber.class] ? msg[@"index"] : nil;
     NSTimeInterval ts = [state[@"ts"] doubleValue];
-    if (!nonce.length || !index || ![state[@"nonce"] isEqualToString:nonce] || ![state[@"origin"] isEqualToString:origin] || (NSProcessInfo.processInfo.systemUptime - ts > 60.0)) return;
-    NSArray<NSDictionary *> *creds = state[@"creds"];
-    if (index.integerValue < 0 || (NSUInteger)index.integerValue >= creds.count) return;
+    if (!nonce.length || ![state[@"nonce"] isEqualToString:nonce] || ![state[@"origin"] isEqualToString:origin] || (NSProcessInfo.processInfo.systemUptime - ts > 60.0)) return;
     if (!CKConsumeClickIn(webView)) return;
+    if ([op isEqualToString:@"icloudPasswords"]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            CKTriggerSystemICloudPasswords(webView);
+        });
+        return;
+    }
+    NSNumber *index = [msg[@"index"] isKindOfClass:NSNumber.class] ? msg[@"index"] : nil;
+    NSArray<NSDictionary *> *creds = state[@"creds"];
+    if (!index || index.integerValue < 0 || (NSUInteger)index.integerValue >= creds.count) return;
     NSDictionary *cred = creds[(NSUInteger)index.integerValue];
     NSString *password = CKPasswordForAccount(cred[@"account"]);
     if (!password.length) { NSLog(@"Clackium autofill: Keychain did not return the password for %@", cred[@"host"]); return; }

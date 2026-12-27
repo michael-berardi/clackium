@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.9 — 2026-12-26
+
+- **Native macOS iCloud Passwords & 2FA AutoFill (Touch ID, Zero Export):** Focusing any username, email, password, or one-time-code input now opens Clackium's isolated Liquid Glass autofill popover with a direct **iCloud Passwords…** trigger (and **Edit → AutoFill from iCloud Passwords…** / `⇧⌘\` across tabs, standalone Web Apps, and OAuth popups), invoking macOS's native Touch ID iCloud Keychain Passwords & Verification Codes picker (`NSAutoFillHeuristicController` / `_handleInsertFromPasswordsCommand:`) with nonce + real-click security gating.
+- **Autofill Tab-Switch Fix & Passkey Fallback Upgrade:** Fixed a stale `focusout` timer that dismissed the autofill dropdown 180 ms after moving from Username to Password, added `box-sizing: border-box` alignment, added one-click **Use iCloud Passwords…** and **Request Apple Profile…** actions to the unentitled Passkey sheet, and surfaced **iCloud Passwords & 2FA** status + **Open Passwords** in **Settings → General**.
+
 ## 0.3.8 — 2026-12-26
 
 - **Toolchain & Desktop Runtime Upgrade:** Rebuilt `Clackium.app` and `clackium-headless` on **Clack 0.10.2** and **Bezel 0.7.3** (signed, notarized, and stapled).

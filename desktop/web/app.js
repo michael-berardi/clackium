@@ -961,9 +961,14 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
           const btnLabel = ic.entitled
             ? (ic.authState === 'authorized' ? null : (ic.authState === 'denied' ? 'Open System Settings' : 'Enable iCloud Passkeys'))
             : 'Request Apple Profile';
-          return line('iCloud Passkeys', h('div', { class: 'actions' },
-            h('span', { class: 'status' + (ic.entitled && ic.authState === 'authorized' ? ' ok' : '') }, stLabel),
-            btnLabel ? button('secondary', btnLabel, () => act('native.passwords', { op: 'requestICloudAccess' })) : null));
+          const pwAvail = ic.systemPasswordsAvailable !== false;
+          return h('div', null,
+            line('iCloud Passwords & 2FA', h('div', { class: 'actions' },
+              h('span', { class: 'status' + (pwAvail ? ' ok' : '') }, pwAvail ? 'Ready (Touch ID · ⇧⌘\\)' : 'macOS 15+ required'),
+              button('secondary', 'Open Passwords', () => act('native.passwords', { op: 'openPasswordsApp' })))),
+            line('iCloud Passkeys', h('div', { class: 'actions' },
+              h('span', { class: 'status' + (ic.entitled && ic.authState === 'authorized' ? ' ok' : '') }, stLabel),
+              btnLabel ? button('secondary', btnLabel, () => act('native.passwords', { op: 'requestICloudAccess' })) : null)));
         })(),
         line('Local Touch ID Passkeys', ((state.passwords && state.passwords.passkeys) || 0) + ' saved'),
         line('Saved Passwords (Zero-PIN)', ((state.passwords && state.passwords.count) || 0) + ' logins'),
