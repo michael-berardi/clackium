@@ -214,6 +214,7 @@ static CkSession *session_new(void) {
     webkit_user_content_manager_add_script(s->ucm, hooks);
     webkit_user_script_unref(hooks);
     s->web = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "web-context", s->ctx, "user-content-manager", s->ucm, NULL));
+    if (!ck_sound_wanted()) webkit_web_view_set_is_muted(s->web, TRUE);
     g_signal_connect(s->web, "load-changed", G_CALLBACK(on_load_changed), s);
     g_signal_connect(s->web, "load-failed", G_CALLBACK(on_load_failed), s);
     g_signal_connect(s->web, "load-failed-with-tls-errors", G_CALLBACK(on_tls_failed), s);

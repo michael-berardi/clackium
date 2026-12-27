@@ -21,7 +21,7 @@ mod webapp;
 
 use serde_json::{json, Value};
 
-const VERSION: &str = "0.3.10";
+const VERSION: &str = "0.3.11";
 
 fn print_help() {
     println!("Clackium {} — fast native browser in Clack (desktop + headless QA/agent engine)", VERSION);
@@ -55,6 +55,8 @@ fn print_help() {
     println!("");
     println!("PERSISTENT SESSIONS & PROTOCOLS:");
     println!("  session start|open|snapshot|click|fill|type|select|press|scroll|eval|screenshot|pdf|audit|stop");
+    println!("  session audio              Record what the page plays: --seconds 3, or start ... stop (-o out.wav)");
+    println!("                             Headless pages are silent on the speakers; --sound turns them on");
     println!("  serve                      Start HTTP API server (--cdp, --webdriver, --host, --port)");
     println!("  mcp                        Start MCP server over stdio (--http HOST:PORT for Streamable HTTP)");
     println!("");
@@ -117,7 +119,7 @@ fn first_positional(args: &[String]) -> Option<String> {
         "--host", "--port", "--token", "--session", "--via", "--cdp-url",
         "--profile", "--domain", "--exclude", "--extension-id", "--browser",
         "--max-pages", "--depth", "--concurrency", "--actions", "--http",
-        "--name", "--value", "--path", "--file", "--input",
+        "--name", "--value", "--path", "--file", "--input", "--seconds",
     ];
     let mut i: usize = 0;
     while i < args.len() {
@@ -829,6 +831,12 @@ fn cmd_session(args: &[String]) -> i32 {
         }),
         "audit" => json!({"op": "audit"}),
         "console" => json!({"op": "console"}),
+        "audio" => {
+            let mut cmd = json!({"op": "audio", "action": first_positional(rest).unwrap_or_default()});
+            if let Some(s) = get_flag_val(rest, "--seconds", "") { cmd["seconds"] = json!(s.parse::<f64>().unwrap_or(0.0)); }
+            if let Some(p) = get_flag_val(rest, "--output", "-o") { cmd["path"] = json!(p); }
+            cmd
+        }
         "stop" | "close" => json!({"op": "stop"}),
         _ => json!({"op": sub}),
     };
@@ -928,6 +936,14 @@ fn main() {
         return;
     }
 
+    if args.contains(&"--sound".to_string()) {
+        args.retain(|a| a != "--sound");
+        std::env::set_var("CLACKIUM_SOUND", "1");
+    }
+    if args.is_empty() {
+        print_help();
+        return;
+    }
     let cmd = args[0].as_str();
     let rest: &[String] = if args.len() > 1 { &args[1..] } else { &[] };
 

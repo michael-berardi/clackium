@@ -1,6 +1,6 @@
 [app]
 name = "Clackium"
-version = "0.3.10"
+version = "0.3.11"
 web = "web"
 
 [window]

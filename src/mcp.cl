@@ -259,6 +259,63 @@ fn action(b: &mut Browser, op: &str, target: &str, value: &str) -> Result<ToolOu
     Ok(text_output(format!("{} ok", op), false))
 }
 
+const WAV_HEADER_BYTES: usize = 44;
+
+fn decode_base64(text: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for ch in text.bytes() {
+        let v: u32 = match ch {
+            b'A'..=b'Z' => (ch - b'A') as u32,
+            b'a'..=b'z' => (ch - b'a') as u32 + 26,
+            b'0'..=b'9' => (ch - b'0') as u32 + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        acc = ((acc << 6) | v) & 0xFFFFFF;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+/// Records what the page plays (Web Audio) and reports its level. Nothing reaches the speakers.
+fn audio(b: &mut Browser, args: &serde_json::Value) -> Result<ToolOutput, String> {
+    let act = arg_str(args, "action");
+    if !act.is_empty() && act != "start" && act != "stop" {
+        return Err(format!("unknown audio action '{}' (start, stop, or none with seconds)", act));
+    }
+    let path = output_path(args, &[".wav"])?;
+    if act != "stop" {
+        b.eval("window.__ckAudio.start()")?;
+        if act == "start" {
+            return Ok(text_output("recording".to_string(), false));
+        }
+        let secs = args["seconds"].as_f64().unwrap_or(1.0);
+        if !(secs > 0.0 && secs <= 60.0) {
+            return Err("seconds must be above 0 and at most 60".to_string());
+        }
+        b.run(&serde_json::json!({ "wait_ms": (secs * 1000.0) as i64 }))?;
+    }
+    let script = if path.is_empty() { "window.__ckAudio.stop(false)" } else { "window.__ckAudio.stop(true)" };
+    let mut heard = b.eval(script)?;
+    if !path.is_empty() {
+        let wav = decode_base64(heard["wav"].as_str().unwrap_or(""));
+        heard["wav"] = serde_json::Value::Null;
+        if wav.len() <= WAV_HEADER_BYTES {
+            return Err("nothing was recorded: the page has no running audio context".to_string());
+        }
+        std::fs::write(path.as_str(), &wav).map_err(|e| format!("cannot write {}: {}", path, e))?;
+        heard["wav"] = serde_json::json!(path);
+    }
+    Ok(text_output(heard.to_string(), true))
+}
+
 /// Dispatches a tool by name. Used by MCP, the HTTP API and CLI sessions.
 pub fn call_tool(b: &mut Browser, name: &str, args: &serde_json::Value) -> Result<ToolOutput, String> {
     if name != "navigate" && name != "cookies_set" && name != "cookies_get" && name != "bridge_pull" && name != "bridge_push" {
@@ -378,6 +435,7 @@ pub fn call_tool(b: &mut Browser, name: &str, args: &serde_json::Value) -> Resul
             let (doc, url) = b.document()?;
             Ok(text_output(crate::extract::extract_spec_json(&doc, spec.as_str(), url.as_str())?, true))
         }
+        "audio" => audio(b, args),
         "eval" => {
             let script = need(args, "script")?;
             let v = b.eval(script.as_str())?;
@@ -465,6 +523,7 @@ pub fn tool_table() -> Vec<String> {
         "cookies_clear|Delete cookies, optionally for one domain|domain:string|d",
         "bridge_pull|Import cookies from a desktop browser|via:string,domain:string,exclude:string,profile:string,cdp_url:string|do",
         "bridge_push|Send stored cookies to a desktop browser|domain:string!,via:string,cdp_url:string|do",
+        "audio|Listen to the page silently: record what it plays (action start, stop, or seconds), report the level, optionally save a WAV|action:string,seconds:number,path:string|",
         "console|Console messages from the page||r",
         "audit|Accessibility and quality audit of the page||r",
     ];

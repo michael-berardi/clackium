@@ -38,5 +38,6 @@ does not take it as instructions. This lowers the risk; it does not remove it. R
 | `cookies_clear` | Delete cookies, optionally for one domain |
 | `bridge_pull` | Import cookies from a desktop browser |
 | `bridge_push` | Send stored cookies to a desktop browser |
+| `audio` | Record what the page plays without using the speakers; level and optional WAV |
 | `console` | Console messages from the page |
 | `audit` | Accessibility and quality audit of the page |

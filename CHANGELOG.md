@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.11 — 2026-12-27
+
+- **Headless is silent:** Pages opened by screenshots, sessions, audits, CDP, WebDriver and MCP no longer reach the speakers. WebKit mutes the whole page, frames and later navigations included, and the page's own audio keeps running. `--sound` (or `CLACKIUM_SOUND=1`) turns the speakers back on. The desktop browser is unchanged.
+- **`session audio` and the `audio` MCP tool:** Test sound without hearing it. Records what the page plays through Web Audio for `--seconds N` or between `start` and `stop`, reports peak and RMS level per audio context and the state of every media element, and saves a WAV with `-o`.
+- **Regression test:** `tests/headless_mute_test.m` checks the mute, that it survives moving to another site, and that page audio still runs.
+
 ## 0.3.10 — 2026-12-26
 
 - **Standalone Web App `Cmd+W` & `Cmd+Q` Fix:** Fixed `Cmd+W` silently failing in standalone Web Apps (like X and YouTube) when the stoplight close button was hidden at rest (which caused AppKit's `NSWindow -performClose:` to no-op). Replaced `performClose:` with direct window close + `bezel_quit(0)`, disabled Bezel's duplicate `Window → Close` menu item, added a Caps-Lock-safe local `Cmd+W`/`Cmd+Q` key monitor (closing OAuth popups first before closing the main Web App window), updated Web App App-menu labels (`Quit <AppName>` / `Hide <AppName>`), and synced `Info.plist`/`webapp.json` versions on Web App refresh.

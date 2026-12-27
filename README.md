@@ -27,6 +27,7 @@ Measured on Apple silicon (December 26, 2026) via `bench/run_bench.sh` against s
 
 - **One-click standalone macOS Web Apps:** Turn any site into a native Dock app with Liquid Glass chrome and zero Chromium footprint.
 - **Built-in shield and smart dark mode:** Blocks ads and trackers natively inside WebKit and applies contextual automatic dark mode without extensions.
+- **Silent sound testing:** Headless pages never reach your speakers, yet `clackium session audio --seconds 3 -o out.wav` records what a game or app plays through Web Audio and reports its level.
 - **Zero-window headless QA and WCAG audits:** Capture mobile (`375px`) and desktop (`1920px`) full-page screenshots and run accessibility audits completely offscreen — zero windows ever pop onto your display.
 - **Bi-directional Chrome login bridge:** Reuse signed-in sessions from Chrome on demand for authenticated QA and agent workflows. [Chrome Bridge guide](docs/CHROME_BRIDGE.md)
 - **Drop-in Playwright, Selenium, and MCP support:** Expose CDP and WebDriver with `clackium serve`, or attach directly to coding agents via `clackium mcp`.

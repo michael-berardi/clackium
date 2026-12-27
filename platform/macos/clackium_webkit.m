@@ -150,6 +150,18 @@ static void CKPrivateDouble(id obj, NSString *name, double v) {
     [inv invokeWithTarget:obj];
 }
 
+/* Mutes every media element and audio context of the page, frames included. The page cannot tell and its audio still runs. */
+static BOOL CKMute(WKWebView *web) {
+    SEL s = NSSelectorFromString(@"_setPageMuted:");
+    if (![web respondsToSelector:s]) return NO;
+    NSInteger audio = 1; /* _WKMediaAudioMuted */
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:[web methodSignatureForSelector:s]];
+    inv.selector = s;
+    [inv setArgument:&audio atIndex:2];
+    [inv invokeWithTarget:web];
+    return YES;
+}
+
 static void CKResize(CKSession *s, double w, double h) {
     [s.window setContentSize:NSMakeSize(w, h)];
     s.web.frame = NSMakeRect(0, 0, w, h);
@@ -192,6 +204,10 @@ static CKSession *CKCreate(void) {
     s.web.navigationDelegate = s;
     s.web.UIDelegate = s;
     CKPrivateDouble(s.web, @"_setOverrideDeviceScaleFactor:", s.dpr);
+    if (!ck_sound_wanted() && !CKMute(s.web)) {
+        fputs("clackium: this WebKit cannot mute a page; refusing to open one that could be heard (--sound allows it)\n", stderr);
+        return nil;
+    }
     [s.window.contentView addSubview:s.web];
     return s;
 }
@@ -655,6 +671,7 @@ char *ck_render_exec_json(const char *req_json) {
         NSDictionary *req = CKDecodeObject(req_json);
         if (!req) return CKError(@"invalid_request_json");
         CKSession *s = CKCreate();
+        if (!s) return CKError(@"cannot_mute_page");
         char *out = CKEncode(CKRun(s, req));
         CKDestroy(s);
         return out;
@@ -667,6 +684,7 @@ int64_t ck_session_open(const char *opts_json) {
         NSDictionary *opts = CKDecodeObject(opts_json && *opts_json ? opts_json : "{}");
         if (!opts) return -1;
         CKSession *s = CKCreate();
+        if (!s) return -1;
         NSMutableDictionary *first = [opts mutableCopy];
         if (!CKStr(first, @"url").length && ![first[@"html"] isKindOfClass:[NSString class]]) first[@"html"] = @"";
         first[@"want_html"] = @NO;
