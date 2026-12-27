@@ -76,7 +76,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKFallbackVersion = @"0.3.11";
+static NSString *const CKFallbackVersion = @"0.3.12";
 static NSString *CKCurrentVersion(void) {
     static NSString *cached = nil;
     static dispatch_once_t onceToken;
@@ -2439,6 +2439,12 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     [webView reload];
+}
+
+// Mouse capture (the Pointer Lock API) for games and 3D tools. WebKit refuses every request unless the UI delegate answers this one.
+// It only asks after a real click in the focused window, and gives the pointer back on Esc, a tab switch or losing focus.
+- (void)_webViewDidRequestPointerLock:(WKWebView *)webView completionHandler:(void (^)(BOOL))completionHandler {
+    completionHandler(webView.window.isKeyWindow && !webView.isHiddenOrHasHiddenAncestor);
 }
 
 - (void)webView:(WKWebView *)webView

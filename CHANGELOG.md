@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.12 — 2026-12-27
+
+- **Games can capture the mouse:** The desktop browser now answers the Pointer Lock API, in tabs, frames, popups and standalone Web Apps. First-person games and 3D tools hide the cursor and turn the camera without it running into the edge of the page. Only the focused window gets the mouse, and Esc always gives it back. Every request used to be refused.
+- **Headless pages never take the mouse:** Screenshots, sessions and audits still refuse capture, so a test cannot grab the real pointer.
+- **Regression test:** `tests/pointer_lock_test.m` drives a real WebKit request through the browser's own answer.
+
 ## 0.3.11 — 2026-12-27
 
 - **Headless is silent:** Pages opened by screenshots, sessions, audits, CDP, WebDriver and MCP no longer reach the speakers. WebKit mutes the whole page, frames and later navigations included, and the page's own audio keeps running. `--sound` (or `CLACKIUM_SOUND=1`) turns the speakers back on. The desktop browser is unchanged.
