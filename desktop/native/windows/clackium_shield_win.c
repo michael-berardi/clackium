@@ -9,7 +9,7 @@
 #include "clackium_win_internal.h"
 
 /* Strictly lexicographically sorted (ASCII) ad & tracker host table. */
-#include "../clackium_adhosts.h"
+#include "clackium_adhosts.h" /* Same file as ../clackium_adhosts.h: Bezel copies headers from the source's own folder only. */
 
 static const char *const k_shield_hosts[] = {
     "2mdn.net",

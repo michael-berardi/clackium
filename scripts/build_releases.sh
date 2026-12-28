@@ -15,6 +15,8 @@ ARCH="$(uname -m)"
 [ "$ARCH" = "x86_64" ] && ARCH="x64"
 [ "$OS" = "darwin" ] && OS="macos"
 
+cmp desktop/native/clackium_adhosts.h desktop/native/windows/clackium_adhosts.h || { echo "error: the macOS and Windows copies of clackium_adhosts.h differ" >&2; exit 1; }
+
 DIST="$ROOT/dist/release-$VERSION"
 rm -rf "$DIST"
 mkdir -p "$DIST"
