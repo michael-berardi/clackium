@@ -21,7 +21,7 @@ mod webapp;
 
 use serde_json::{json, Value};
 
-const VERSION: &str = "0.5.2";
+const VERSION: &str = "0.5.3";
 
 fn print_help() {
     println!("Clackium {} — fast native browser in Clack (desktop + headless QA/agent engine)", VERSION);
@@ -51,7 +51,10 @@ fn print_help() {
     println!("  eval <URL> --script <JS>   Evaluate JavaScript on page (--jsc for lightweight JSC-only)");
     println!("  snapshot <URL>             Live accessibility tree with @e1..@eN refs (--js)");
     println!("  audit <URL>                QA + WCAG 2.1 AA accessibility & responsive audit (--mobile, --wide)");
-    println!("  run <URL> --actions JSON   Run scripted action batch (click/fill/type/select/wait/screenshot)");
+    println!("  run <URL> --actions JSON   Run an array of click/fill/type/select/check/hover/press/scroll/wait steps; -o saves a final screenshot");
+    if cfg!(target_os = "macos") {
+        println!("  macOS screenshot step:     {{\"op\":\"screenshot\",\"path\":\"step.png\"}} (optional target selector)");
+    }
     println!("");
     println!("PERSISTENT SESSIONS & PROTOCOLS:");
     println!("  session start|open|snapshot|click|fill|type|select|press|scroll|eval|screenshot|pdf|audit|stop");
@@ -202,7 +205,10 @@ fn load_page_html(url: &str, use_js: bool, args: &[String], jar: &mut cookies::C
             }
         }
     }
-    let html_str = resp.get("html").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let html_str = match resp.get("html").and_then(|v| v.as_str()) {
+        Some(text) if !text.is_empty() => text.to_string(),
+        _ => return Err("render: missing HTML output".to_string()),
+    };
     let final_u = resp.get("url").and_then(|v| v.as_str()).unwrap_or(url).to_string();
     Ok((final_u, html_str))
 }
@@ -297,6 +303,30 @@ fn cmd_extract_family(cmd: &str, args: &[String]) -> i32 {
     0
 }
 
+fn parse_actions(text: &str) -> Result<Value, String> {
+    let actions: Value = serde_json::from_str(text).map_err(|e| format!("invalid --actions JSON: {}", e))?;
+    let steps = match actions.as_array() {
+        Some(a) => a,
+        None => return Err("--actions must be a JSON array".to_string()),
+    };
+    for (index, step) in steps.iter().enumerate() {
+        match step.get("op").and_then(|v| v.as_str()) {
+            Some("click" | "fill" | "type" | "select" | "check" | "hover" | "press" | "scroll" | "wait") => {}
+            Some("screenshot") => {
+                if !cfg!(target_os = "macos") {
+                    return Err("screenshot steps require macOS; use -o for a final screenshot".to_string());
+                }
+                if step["path"].as_str().unwrap_or("").is_empty() {
+                    return Err(format!("--actions[{}]: screenshot requires a path", index));
+                }
+            }
+            Some(op) => return Err(format!("--actions[{}]: unknown action '{}'", index, op)),
+            None => return Err(format!("--actions[{}] must be an object with a string op", index)),
+        }
+    }
+    Ok(actions)
+}
+
 fn cmd_render_family(cmd: &str, args: &[String]) -> i32 {
     if cmd == "eval" && has_flag(args, "--jsc", "") {
         let script = match get_flag_val(args, "--script", "-e").or_else(|| first_positional(args)) {
@@ -385,6 +415,10 @@ fn cmd_render_family(cmd: &str, args: &[String]) -> i32 {
         req["screenshot"] = json!(out_path);
         req["full_page"] = json!(has_flag(args, "--full-page", "") || has_flag(args, "--full", ""));
         req["screenshot_selector"] = json!(get_flag_val(args, "--selector", "").unwrap_or_default());
+        if req["full_page"].as_bool() == Some(true) && !req["screenshot_selector"].as_str().unwrap_or("").is_empty() {
+            eprintln!("error: --full-page and --selector are mutually exclusive");
+            return 2;
+        }
         req["screenshot_format"] = json!(fmt);
         req["screenshot_quality"] = json!(quality);
         req["want_html"] = json!(false);
@@ -413,13 +447,16 @@ fn cmd_render_family(cmd: &str, args: &[String]) -> i32 {
         req["want_html"] = json!(false);
     } else if cmd == "run" {
         if let Some(act_str) = get_flag_val(args, "--actions", "") {
-            match serde_json::from_str::<Value>(&act_str) {
+            match parse_actions(&act_str) {
                 Ok(v) => { req["actions"] = v; }
                 Err(e) => {
-                    eprintln!("error: invalid --actions JSON: {}", e);
+                    eprintln!("error: {}", e);
                     return 2;
                 }
             }
+        } else {
+            eprintln!("error: `run` requires --actions '<json array>'");
+            return 2;
         }
         if let Some(out_path) = get_flag_val(args, "--output", "-o") {
             req["screenshot"] = json!(out_path);
@@ -436,6 +473,11 @@ fn cmd_render_family(cmd: &str, args: &[String]) -> i32 {
         }
     };
 
+    if (cmd == "audit" && !resp["audit"]["violations"].is_array()) ||
+       ((cmd == "snapshot" || cmd == "run") && !resp["snapshot"]["nodes"].is_array()) {
+        eprintln!("error: render returned missing or invalid {} output", cmd);
+        return 1;
+    }
     if let Some(cval) = resp.get("cookies") {
         if let Ok(incoming) = serde_json::from_value::<Vec<cookies::Cookie>>(cval.clone()) {
             if !incoming.is_empty() {
@@ -532,11 +574,11 @@ fn cmd_cookies(args: &[String]) -> i32 {
     match sub {
         "list" | "get" => {
             let domain = get_flag_val(rest, "--domain", "-d").unwrap_or_default();
-            if domain.is_empty() {
+            if domain.trim().is_empty() {
                 println!("{}", jar.to_json());
             } else {
                 let filtered: Vec<cookies::Cookie> = jar.cookies.iter()
-                    .filter(|c| c.domain.contains(&domain))
+                    .filter(|c| cookies::in_domains(&c.domain, &domain))
                     .cloned()
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&filtered).unwrap_or_else(|_| "[]".to_string()));
@@ -610,16 +652,12 @@ fn cmd_cookies(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            let incoming = if content.trim_start().starts_with('[') {
-                match cookies::CookieJar::from_json(&content) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        eprintln!("error parsing JSON cookies: {}", e);
-                        return 1;
-                    }
+            let incoming = match cookies::CookieJar::from_import(&content) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error parsing cookies: {}", e);
+                    return 1;
                 }
-            } else {
-                cookies::CookieJar::from_netscape(&content)
             };
             let domain = get_flag_val(rest, "--domain", "-d").unwrap_or_default();
             let exclude = get_flag_val(rest, "--exclude", "").unwrap_or_default();
@@ -1037,6 +1075,15 @@ fn main() {
     if code != 0 {
         std::process::exit(code);
     }
+}
+
+#[test]
+fn action_batches_require_an_array_of_known_steps() {
+    assert!(parse_actions("{}").is_err());
+    assert!(parse_actions("[1]").is_err());
+    assert!(parse_actions("[{\"op\":\"unknown\"}]").is_err());
+    assert!(parse_actions("[{\"op\":\"screenshot\"}]").is_err());
+    assert!(parse_actions("[{\"op\":\"wait\",\"value\":1}]").is_ok());
 }
 
 #[test]

@@ -2,6 +2,11 @@
  * Certificate and host name verification are always on; no option turns them off. */
 #include "clack_rt.h"
 #include <curl/curl.h>
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#else
+#include <iconv.h>
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -77,20 +82,26 @@ static void buf_json(Buf *b, const char *s, size_t n) {
 
 /* ---- legacy charsets ---------------------------------------------------- */
 
-/* Whether the charset named after "charset=" in s[0..n) is Latin-1 or Windows-1252.
- * Returns -1 when none is named. */
-static int declared_latin1(const char *s, size_t n) {
-    static const char *names[] = {"iso-8859-1", "iso8859-1", "latin1", "windows-1252", "cp1252", "us-ascii"};
+/* Extract a bounded encoding label, not arbitrary conversion options. */
+static int declared_charset(const char *s, size_t n, char *label, size_t cap) {
     for (size_t i = 0; i + 8 <= n; i++) {
-        if (strncasecmp(s + i, "charset=", 8)) continue;
-        size_t a = i + 8, b;
-        while (a < n && (s[a] == '"' || s[a] == '\'' || s[a] == ' ')) a++;
-        for (b = a; b < n && !strchr("\"'; />\t\r\n", s[b]); b++) {}
-        for (size_t k = 0; k < sizeof names / sizeof *names; k++)
-            if (strlen(names[k]) == b - a && !strncasecmp(s + a, names[k], b - a)) return 1;
-        return 0;
+        if (i && !isspace((unsigned char)s[i-1]) && !strchr(";\"'", s[i-1])) continue;
+        if (strncasecmp(s + i, "charset", 7)) continue;
+        size_t a = i + 7;
+        while (a < n && isspace((unsigned char)s[a])) a++;
+        if (a >= n || s[a++] != '=') continue;
+        while (a < n && (s[a] == '"' || s[a] == '\'' || isspace((unsigned char)s[a]))) a++;
+        size_t b = a;
+        while (b < n && !isspace((unsigned char)s[b]) && !strchr("\"'; />", s[b])) {
+            if (!isalnum((unsigned char)s[b]) && !strchr("-_.:", s[b])) return -1;
+            b++;
+        }
+        if (b == a || b - a >= cap) return -1;
+        memcpy(label, s + a, b - a);
+        label[b - a] = 0;
+        return 1;
     }
-    return -1;
+    return 0;
 }
 
 static int valid_utf8(const char *s, size_t n) {
@@ -102,39 +113,77 @@ static int valid_utf8(const char *s, size_t n) {
     return 1;
 }
 
-/* Replace a Latin-1 / Windows-1252 body with UTF-8. The header outranks <meta>.
- * A body that already is valid UTF-8 is left alone (mislabelled servers are common). */
-static void decode_body(Buf *body, const char *ctype) {
-    static const unsigned short high[32] = {
-        0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F,
-        0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178};
-    if (!body->n) return;
-    int latin = ctype ? declared_latin1(ctype, strlen(ctype)) : -1;
-    if (latin < 0 && ctype && strstr(ctype, "html")) {
+static const char *transcode(Buf *body, const char *label, Buf *out) {
+#ifdef __APPLE__
+    CFStringRef name = CFStringCreateWithCString(NULL, label, kCFStringEncodingASCII);
+    if (!name) return "unsupported_charset";
+    CFStringEncoding encoding = CFStringConvertIANACharSetNameToEncoding(name);
+    CFRelease(name);
+    if (encoding == kCFStringEncodingInvalidId) return "unsupported_charset";
+    CFStringRef text = CFStringCreateWithBytes(NULL, (const UInt8 *)body->p, body->n, encoding, true);
+    if (!text) return "invalid_charset_data";
+    CFIndex length = CFStringGetLength(text), bytes = 0;
+    CFRange range = CFRangeMake(0, length);
+    CFIndex converted = CFStringGetBytes(text, range, kCFStringEncodingUTF8, 0, false, NULL, 0, &bytes);
+    if (converted != length) { CFRelease(text); return "invalid_charset_data"; }
+    out->cap = (size_t)bytes + 1;
+    out->p = malloc(out->cap);
+    if (!out->p) { CFRelease(text); return "out_of_memory"; }
+    converted = CFStringGetBytes(text, range, kCFStringEncodingUTF8, 0, false, (UInt8 *)out->p, bytes, &bytes);
+    CFRelease(text);
+    if (converted != length) return "invalid_charset_data";
+    out->p[bytes] = 0;
+    out->n = (size_t)bytes;
+#else
+    iconv_t cd = iconv_open("UTF-8", label);
+    if (cd == (iconv_t)-1) return "unsupported_charset";
+    char *src = body->p;
+    size_t left = body->n;
+    while (left) {
+        char buffer[16384], *dest = buffer;
+        size_t space = sizeof buffer;
+        size_t rc = iconv(cd, &src, &left, &dest, &space);
+        if (rc == (size_t)-1 && errno != E2BIG) { iconv_close(cd); return "invalid_charset_data"; }
+        buf_add(out, buffer, sizeof buffer - space);
+        if (out->failed) { iconv_close(cd); return "out_of_memory"; }
+    }
+    iconv_close(cd);
+#endif
+    return NULL;
+}
+
+/* HTTP charset outranks the early HTML meta declaration. Never serialize a
+ * failed conversion through buf_json's replacement-character fallback. */
+static const char *decode_body(Buf *body, const char *ctype) {
+    if (!body->n) return NULL;
+    char label[80];
+    int found = ctype ? declared_charset(ctype, strlen(ctype), label, sizeof label) : 0;
+    if (!found && (!ctype || !strncasecmp(ctype, "text/html", 9) || !strncasecmp(ctype, "application/xhtml+xml", 21))) {
         size_t head = body->n < 4096 ? body->n : 4096;
-        for (size_t i = 0; latin < 0 && i + 5 < head; i++) {
-            if (strncasecmp(body->p + i, "<meta", 5)) continue;
+        for (size_t i = 0; !found && i + 5 < head; i++) {
+            if (strncasecmp(body->p + i, "<meta", 5) || !isspace((unsigned char)body->p[i+5])) continue;
             const char *end = memchr(body->p + i, '>', head - i);
-            if (end) latin = declared_latin1(body->p + i, (size_t)(end - body->p) - i);
+            if (end) found = declared_charset(body->p + i, (size_t)(end - body->p) - i, label, sizeof label);
         }
     }
-    if (latin != 1 || valid_utf8(body->p, body->n)) return;
+    if (!found) return NULL;
+    if (found < 0) return "unsupported_charset";
+    if (!strcasecmp(label, "utf-8") || !strcasecmp(label, "utf8"))
+        return valid_utf8(body->p, body->n) ? NULL : "invalid_charset_data";
+    static const char *western[] = {"iso-8859-1", "iso8859-1", "latin1", "windows-1252", "cp1252", "us-ascii"};
+    for (size_t i = 0; i < sizeof western / sizeof *western; i++) {
+        if (strcasecmp(label, western[i])) continue;
+        /* Keep the existing tolerance for UTF-8 served with a Western default. */
+        if (valid_utf8(body->p, body->n)) return NULL;
+        strcpy(label, "windows-1252");
+        break;
+    }
     Buf out = {0};
-    for (size_t i = 0; i < body->n; i++) {
-        unsigned char c = (unsigned char)body->p[i];
-        if (c < 0x80) buf_add(&out, body->p + i, 1);
-        else {
-            unsigned cp = c < 0xA0 ? high[c - 0x80] : c;
-            char u[3];
-            size_t len = cp < 0x800 ? 2 : 3;
-            if (len == 2) { u[0] = (char)(0xC0 | (cp >> 6)); u[1] = (char)(0x80 | (cp & 0x3F)); }
-            else { u[0] = (char)(0xE0 | (cp >> 12)); u[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); u[2] = (char)(0x80 | (cp & 0x3F)); }
-            buf_add(&out, u, len);
-        }
-    }
-    if (out.failed) { free(out.p); return; }
+    const char *error = transcode(body, label, &out);
+    if (error) { free(out.p); return error; }
     free(body->p);
     *body = out;
+    return NULL;
 }
 
 /* ---- minimal JSON reader for the request object ------------------------- */
@@ -469,15 +518,17 @@ static ClackString perform(Request *r) {
     curl_easy_getinfo(c, CURLINFO_REDIRECT_URL, &next_url);
     curl_easy_getinfo(c, CURLINFO_TOTAL_TIME, &seconds);
 
-    decode_body(&res.body, ctype);
-
     const char *error = "";
     if (res.too_large) error = "response_body_too_large";
     else if (code != CURLE_OK) error = *errbuf ? errbuf : curl_easy_strerror(code);
+    else {
+        const char *decode_error = decode_body(&res.body, ctype);
+        if (decode_error) { error = decode_error; res.body.n = 0; }
+    }
 
     Buf out = {0};
     char num[96];
-    buf_str(&out, code == CURLE_OK ? "{\"ok\":true" : "{\"ok\":false");
+    buf_str(&out, !*error ? "{\"ok\":true" : "{\"ok\":false");
     snprintf(num, sizeof num, ",\"status\":%ld,\"elapsed_ms\":%ld", status, (long)(seconds * 1000.0));
     buf_str(&out, num);
     buf_str(&out, ",\"final_url\":");

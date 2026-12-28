@@ -63,7 +63,20 @@ static int runCase(NSString *name, NSString *html, BOOL expectNative) {
     __block BOOL evalDone = NO;
     __block NSDictionary *resDict = nil;
     __block NSError *evalErr = nil;
-    [wv evaluateJavaScript:@"({native:document.documentElement.hasAttribute('data-clackium-native-dark'),pre:!!document.getElementById('__clackium-dark-pre'),textLen:(document.body&&document.body.innerText||'').trim().length})"
+    // Read immediately after each transition, before any delayed load retries.
+    NSString *check = @"(() => {"
+        "const dm = window.__clackiumDark, html = document.documentElement;"
+        "const sample = () => {"
+        "  const r = getComputedStyle(html), b = getComputedStyle(document.body);"
+        "  return {state:dm.state, native:html.hasAttribute('data-clackium-native-dark'),"
+        "    pre:!!document.getElementById('__clackium-dm-pre'),"
+        "    visible:[r,b].every(s => +s.opacity === 1 && s.visibility === 'visible' && s.display !== 'none'),"
+        "    root:r.backgroundColor, body:b.backgroundColor, ink:b.color};"
+        "};"
+        "const boot = sample(); dm.setEnabled(false); const off = sample(); dm.setEnabled(true);"
+        "return {boot, off, on:sample(), textLen:document.body.innerText.trim().length};"
+        "})()";
+    [wv evaluateJavaScript:check
          completionHandler:^(id res, NSError *err) {
              if ([res isKindOfClass:NSDictionary.class]) resDict = (NSDictionary *)res;
              evalErr = err;
@@ -77,15 +90,24 @@ static int runCase(NSString *name, NSString *html, BOOL expectNative) {
         fprintf(stderr, "FAIL [%s]: JS eval failed (%s)\n", name.UTF8String, evalErr.localizedDescription.UTF8String ?: "timeout");
         return 1;
     }
-    BOOL isNative = [resDict[@"native"] boolValue];
-    BOOL hasPre = [resDict[@"pre"] boolValue];
+    NSDictionary *boot = resDict[@"boot"], *off = resDict[@"off"], *on = resDict[@"on"];
     NSInteger textLen = [resDict[@"textLen"] integerValue];
-    if (textLen < 5 || hasPre || isNative != expectNative) {
-        fprintf(stderr, "FAIL [%s]: native=%d (want %d) pre=%d textLen=%ld\n",
-                name.UTF8String, isNative, expectNative, hasPre, (long)textLen);
+    BOOL visible = YES;
+    for (NSDictionary *sample in @[boot, off, on]) {
+        visible &= [sample[@"visible"] boolValue] && ![sample[@"pre"] boolValue];
+    }
+    BOOL paint = expectNative
+        ? [boot[@"root"] isEqual:off[@"root"]] && [boot[@"body"] isEqual:off[@"body"]] && [boot[@"ink"] isEqual:off[@"ink"]]
+        : [boot[@"root"] isEqual:@"rgb(18, 19, 23)"] && [boot[@"body"] isEqual:@"rgb(18, 19, 23)"] &&
+          [off[@"root"] isEqual:@"rgb(255, 255, 255)"] && [off[@"body"] isEqual:@"rgb(255, 255, 255)"] &&
+          ![boot[@"ink"] isEqual:off[@"ink"]];
+    if (textLen < 5 || !visible || !paint || ![boot isEqual:on] ||
+        ![off[@"state"] isEqual:@"off"] || [off[@"native"] boolValue] ||
+        [boot[@"native"] boolValue] != expectNative || ![boot[@"state"] isEqual:(expectNative ? @"native-dark" : @"themed")]) {
+        fprintf(stderr, "FAIL [%s]: %s\n", name.UTF8String, resDict.description.UTF8String);
         return 1;
     }
-    printf("PASS [%s] (%.0f ms, native=%d, textLen=%ld)\n", name.UTF8String, ms, isNative, (long)textLen);
+    printf("PASS [%s] (%.0f ms, native=%d, textLen=%ld)\n", name.UTF8String, ms, expectNative, (long)textLen);
     return 0;
 }
 

@@ -5,6 +5,8 @@
 #import <Cocoa/Cocoa.h>
 #import <CommonCrypto/CommonDigest.h>
 #include <sys/stat.h>
+#include <errno.h>
+#include <stdio.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -125,7 +127,7 @@ static BOOL CKUpdaterRunTool(NSString *launchPath, NSArray<NSString *> *args, NS
     task.executableURL = [NSURL fileURLWithPath:launchPath];
     task.arguments = args;
     NSPipe *errPipe = [NSPipe pipe];
-    task.standardOutput = [NSPipe pipe];
+    task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
     task.standardError = errPipe;
     NSError *err = nil;
     if (![task launchAndReturnError:&err]) {
@@ -418,42 +420,47 @@ void CKUpdaterInstallAndRelaunch(NSString *repo, NSString *version,
                     dispatch_async(dispatch_get_main_queue(), ^{
                         onStatus(@"installing", 0.92, [NSString stringWithFormat:@"Installing Clackium v%@…", cleanVer]);
                     });
-                    NSString *siblingStage = [parentDir stringByAppendingPathComponent:@"Clackium.app.staging"];
-                    NSString *siblingBackup = [parentDir stringByAppendingPathComponent:@"Clackium.app.previous"];
-                    [fm removeItemAtPath:siblingStage error:nil];
-                    [fm removeItemAtPath:siblingBackup error:nil];
-
+                    // Both exchanges are same-volume. A failed swap leaves both names intact;
+                    // on success the unique sibling is the previous app until rollback is durable.
+                    NSString *token = NSUUID.UUID.UUIDString;
+                    NSString *siblingStage = [parentDir stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@".Clackium-%@.app", token]];
                     NSError *fsErr = nil;
                     if (![fm moveItemAtPath:stagedApp toPath:siblingStage error:&fsErr]) {
-                        // Cross-volume move fallback via ditto
+                        [fm removeItemAtPath:siblingStage error:nil];
                         if (!CKUpdaterRunTool(@"/usr/bin/ditto", @[stagedApp, siblingStage], &toolErr)) {
-                            fail(fsErr.localizedDescription ?: @"Could not stage updated app");
+                            [fm removeItemAtPath:siblingStage error:nil];
+                            fail(toolErr.length ? toolErr : fsErr.localizedDescription);
                             return;
                         }
                     }
-
-                    if (![fm moveItemAtPath:appPath toPath:siblingBackup error:&fsErr]) {
+                    if (renamex_np(siblingStage.fileSystemRepresentation, appPath.fileSystemRepresentation, RENAME_SWAP) != 0) {
+                        NSString *reason = [NSString stringWithUTF8String:strerror(errno)];
                         [fm removeItemAtPath:siblingStage error:nil];
-                        fail(fsErr.localizedDescription ?: @"Could not swap existing app");
-                        return;
-                    }
-                    if (![fm moveItemAtPath:siblingStage toPath:appPath error:&fsErr]) {
-                        // Rollback immediately!
-                        [fm moveItemAtPath:siblingBackup toPath:appPath error:nil];
-                        [fm removeItemAtPath:siblingStage error:nil];
-                        fail(fsErr.localizedDescription ?: @"Swap failed; previous version restored");
+                        fail([NSString stringWithFormat:@"Update swap failed (original unchanged): %@", reason]);
                         return;
                     }
 
-                    // Keep one durable rollback copy outside /Applications
                     NSString *rbDir = CKUpdaterRollbackDir();
-                    [fm createDirectoryAtPath:rbDir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @(0700)} error:nil];
                     NSString *rbApp = [rbDir stringByAppendingPathComponent:@"Clackium.app"];
-                    [fm removeItemAtPath:rbApp error:nil];
-                    if (![fm moveItemAtPath:siblingBackup toPath:rbApp error:nil]) {
-                        CKUpdaterRunTool(@"/usr/bin/ditto", @[siblingBackup, rbApp], nil);
-                        [fm removeItemAtPath:siblingBackup error:nil];
+                    NSString *rbStage = [rbDir stringByAppendingPathComponent:token];
+                    fsErr = nil;
+                    toolErr = nil;
+                    BOOL archived = [fm createDirectoryAtPath:rbDir withIntermediateDirectories:YES
+                        attributes:@{NSFilePosixPermissions: @(0700)} error:&fsErr] &&
+                        CKUpdaterRunTool(@"/usr/bin/ditto", @[siblingStage, rbStage], &toolErr);
+                    if (archived && renamex_np(rbStage.fileSystemRepresentation, rbApp.fileSystemRepresentation,
+                                               [fm fileExistsAtPath:rbApp] ? RENAME_SWAP : RENAME_EXCL) != 0) {
+                        archived = NO;
+                        toolErr = [NSString stringWithUTF8String:strerror(errno)];
                     }
+                    [fm removeItemAtPath:rbStage error:nil]; // partial copy or superseded rollback
+                    if (!archived) {
+                        fail([NSString stringWithFormat:@"Update installed but rollback could not be archived (%@). Previous app retained at %@",
+                              toolErr.length ? toolErr : (fsErr.localizedDescription ?: @"copy failed"), siblingStage]);
+                        return;
+                    }
+                    [fm removeItemAtPath:siblingStage error:nil];
 
                     // Refresh installed standalone Web Apps quickly (best-effort)
                     NSString *newCli = [appPath stringByAppendingPathComponent:@"Contents/MacOS/clackium"];
@@ -473,8 +480,12 @@ void CKUpdaterInstallAndRelaunch(NSString *repo, NSString *version,
                         [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:appPath]
                                                             configuration:openCfg
                                                         completionHandler:^(NSRunningApplication * _Nullable app, NSError * _Nullable openErr) {
-                            (void)app; (void)openErr;
-                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                if (openErr || !app || app.terminated || app.processIdentifier == getpid()) {
+                                    onError([NSString stringWithFormat:@"Could not launch the update (%@). Previous app: %@",
+                                             openErr.localizedDescription ?: @"no running replacement", rbApp]);
+                                    return;
+                                }
                                 [NSApp terminate:nil];
                             });
                         }];

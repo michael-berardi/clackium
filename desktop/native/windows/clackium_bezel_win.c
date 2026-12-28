@@ -318,15 +318,18 @@ void ck_extract_host(const char *url, char *out, size_t cap)
     p = strstr(url, "://");
     if (!p) return;
     p += 3;
-    while (*p == '/') p++;
-    end = p;
-    while (*end && *end != '/' && *end != '?' && *end != '#' && *end != ':') end++;
-    if (end > p) {
-        const char *at = memchr(p, '@', (size_t)(end - p));
-        if (at) p = at + 1;
+    end = p + strcspn(p, "/?#");
+    for (const char *q = p; q < end; ++q) if (*q == '@') p = q + 1;
+    if (p < end && *p == '[') {
+        const char *close = memchr(p, ']', (size_t)(end - p));
+        if (!close) return;
+        end = close + 1;
+    } else {
+        const char *port = memchr(p, ':', (size_t)(end - p));
+        if (port) end = port;
     }
     n = (size_t)(end - p);
-    if (n >= cap) n = cap - 1;
+    if (!n || n >= cap) return;
     memcpy(out, p, n);
     out[n] = '\0';
 }
@@ -338,11 +341,14 @@ void ck_normalize_host(const char *raw, char *out, size_t cap)
     out[0] = '\0';
     if (!raw) return;
     while (*raw && (*raw == ' ' || *raw == '\t')) raw++;
-    if (strncmp(raw, "www.", 4) == 0 || strncmp(raw, "WWW.", 4) == 0) raw += 4;
-    for (i = 0; raw[i] && j + 1 < cap; i++) {
+    if (!strncmp(raw, "*.", 2)) raw += 2;
+    if (!_strnicmp(raw, "www.", 4)) raw += 4;
+    for (i = 0; raw[i]; i++) {
         unsigned char c = (unsigned char)raw[i];
-        if (c == ':' || c == '/' || c == '?' || c == '#') break;
+        if ((c == ':' && raw[0] != '[') || c == '/' || c == '?' || c == '#') break;
+        if (j + 1 >= cap) { out[0] = '\0'; return; }
         out[j++] = (char)tolower(c);
+        if (c == ']') break;
     }
     while (j > 0 && (out[j - 1] == '.' || out[j - 1] == ' ')) j--;
     out[j] = '\0';
@@ -429,8 +435,23 @@ int ck_json_get_string(const char *json, const char *key, char *out, size_t cap)
             out[j++] = *v++;
         }
     }
+    if (*v != '"' && (!strcmp(key, "url") || !strcmp(key, "homepage") || !strcmp(key, "host"))) {
+        out[0] = '\0';
+        return 0;
+    }
     out[j] = '\0';
     return 1;
+}
+
+static char *ck_navigation_input(const char *json)
+{
+    const char *raw = ck_json_find_val(json, "url");
+    if (!raw) return ck_strdup("");
+    size_t cap = strlen(raw) + 1;
+    char *url = malloc(cap);
+    if (url && ck_json_get_string(json, "url", url, cap)) return url;
+    free(url);
+    return NULL;
 }
 
 int ck_json_get_bool(const char *json, const char *key, int fallback)
@@ -486,9 +507,15 @@ typedef struct CKTab {
     int suspend_pending;
     char id[32];
     char title[256];
-    char url[1024];
+    char *url;
     char host[256];
-    char pending_url[1024];
+    WCHAR *pending_navigation;
+    int registering, shield_pending, dark_pending, shield_failed;
+    int shield_needs_reload, document_shield, loading_shield;
+    uint64_t loading_gen;
+    ULONGLONG script_deadline;
+    ICoreWebView2NewWindowRequestedEventArgs *popup;
+    ICoreWebView2Deferral *popup_deferral;
     int loading;
     double progress;
     int can_go_back;
@@ -534,7 +561,7 @@ static struct {
     char webapp_id[96];
     char webapp_name[128];
     char webapp_url[512];
-    char initial_url[1024];
+    char *initial_url;
     char homepage[512];
     char hover_url[512];
 
@@ -574,6 +601,8 @@ static struct {
     char update_latest[64];
     char update_notes[1024];
     char update_status[256];
+    HANDLE startup_check;
+    CKUpdateInfo startup_result;
 
     /* Bridge state */
     int bridge_connected;
@@ -596,6 +625,7 @@ static void ck_save_history(void);
 static void ck_save_settings(void);
 static void ck_update_hover_pill(const char *href);
 static void ck_check_tab_lifecycle(void);
+static void ck_ensure_tab_webview(CKTab *t);
 static void ck_append_string_array(CKBuf *b, char **list, int count);
 
 /* ---- Diagnostic lifecycle log (for headless PicoSoft verification) ---- */
@@ -662,41 +692,29 @@ static int ck_is_blank_url(const char *url)
     return (!url || !*url || strcmp(url, "about:blank") == 0);
 }
 
-static void ck_resolve_input_url(const char *raw, char *out, size_t cap)
+static char *ck_resolve_input_url(const char *raw)
 {
     const char *p = raw ? raw : "";
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (!*p || strcmp(p, "about:blank") == 0) {
-        snprintf(out, cap, "about:blank");
-        return;
-    }
-    if (strncmp(p, "http://", 7) == 0 || strncmp(p, "https://", 8) == 0 ||
-        strncmp(p, "file://", 7) == 0) {
-        snprintf(out, cap, "%s", p);
-        return;
-    }
-    if (!strchr(p, ' ') && strchr(p, '.') != NULL) {
-        snprintf(out, cap, "https://%s", p);
-        return;
-    }
-    /* Search query fallback */
-    {
-        CKBuf b;
-        ck_buf_init(&b);
+    while (isspace((unsigned char)*p)) ++p;
+    if (ck_is_blank_url(p)) return ck_strdup("about:blank");
+    if (!_strnicmp(p, "http://", 7) || !_strnicmp(p, "https://", 8) || !_strnicmp(p, "file://", 7))
+        return ck_strdup(p);
+    CKBuf b;
+    ck_buf_init(&b);
+    if (!ck_buf_reserve(&b, 40 + 3 * strlen(p))) return NULL;
+    if (!strchr(p, ' ') && strchr(p, '.')) {
+        ck_buf_append(&b, "https://");
+        ck_buf_append(&b, p);
+    } else {
         ck_buf_append(&b, "https://duckduckgo.com/?q=");
         for (; *p; p++) {
             unsigned char c = (unsigned char)*p;
-            if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
-                ck_buf_append_char(&b, (char)c);
-            } else if (c == ' ') {
-                ck_buf_append_char(&b, '+');
-            } else {
-                ck_buf_appendf(&b, "%%%02X", c);
-            }
+            if (isalnum(c) || strchr("-_.~", c)) ck_buf_append_char(&b, (char)c);
+            else if (c == ' ') ck_buf_append_char(&b, '+');
+            else ck_buf_appendf(&b, "%%%02X", c);
         }
-        snprintf(out, cap, "%s", b.data ? b.data : "about:blank");
-        ck_buf_free(&b);
     }
+    return b.data;
 }
 
 /* ---- Host-list helpers ---- */
@@ -707,16 +725,17 @@ static void ck_host_list_toggle(char **list, int *count, const char *raw_host)
     int i;
     ck_normalize_host(raw_host, norm, sizeof(norm));
     if (!norm[0]) return;
-    for (i = 0; i < *count; i++) {
-        if (list[i] && strcmp(list[i], norm) == 0) {
-            free(list[i]);
-            if (i + 1 < *count) memmove(&list[i], &list[i + 1], sizeof(char *) * (size_t)(*count - i - 1));
-            (*count)--;
-            return;
-        }
+    int removed = 0;
+    for (i = *count - 1; i >= 0; --i) {
+        if (!ck_shield_host_in_list(norm, &list[i], 1)) continue;
+        free(list[i]);
+        if (i + 1 < *count) memmove(&list[i], &list[i + 1], sizeof(char *) * (size_t)(*count - i - 1));
+        (*count)--;
+        removed = 1;
     }
-    if (*count < CK_MAX_HOSTS) {
-        list[(*count)++] = ck_strdup(norm);
+    if (!removed && *count < CK_MAX_HOSTS) {
+        char *dup = ck_strdup(norm);
+        if (dup) list[(*count)++] = dup;
     }
 }
 
@@ -936,7 +955,7 @@ static void ck_history_add(const char *title, const char *url)
 {
     int i;
     CKHistoryItem it;
-    if (g.private_mode || ck_is_blank_url(url)) return;
+    if (g.private_mode || ck_is_blank_url(url) || strlen(url) >= sizeof(it.url)) return;
     for (i = 0; i < g.history_count; i++) {
         if (strcmp(g.history[i].url, url) == 0) {
             if (i + 1 < g.history_count) {
@@ -991,10 +1010,46 @@ static CKTab *ck_active_tab(void)
     return t;
 }
 
+static void ck_append_update_json(CKBuf *b);
+
+static DWORD WINAPI ck_startup_check(void *context)
+{
+    CKUpdateInfo *info = (CKUpdateInfo *)context;
+    return ck_updater_check_sync(CLACKIUM_DEFAULT_REPO, CLACKIUM_VERSION, 0, info);
+}
+
+static void ck_update_result(const CKUpdateInfo *info, int ok)
+{
+    if (ok) {
+        g.update_available = info->available;
+        snprintf(g.update_latest, sizeof(g.update_latest), "%s", info->latest);
+        snprintf(g.update_notes, sizeof(g.update_notes), "%s", info->notes);
+    }
+    snprintf(g.update_status, sizeof(g.update_status), "%s", !ok ? (info->error[0] ? info->error : "Update check failed") :
+             info->disabled ? "Not checked" : info->available ? "Update available" : "Clackium is up to date");
+}
+
 static LRESULT CALLBACK ck_host_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_TIMER && wp == CK_TIMER_LIFECYCLE) {
         ck_check_tab_lifecycle();
+        if (g.startup_check && WaitForSingleObject(g.startup_check, 0) == WAIT_OBJECT_0) {
+            DWORD ok = 0;
+            GetExitCodeThread(g.startup_check, &ok);
+            CloseHandle(g.startup_check);
+            g.startup_check = NULL;
+            if (g.update_checking) {
+                g.update_checking = 0;
+                if (g.update_auto) ck_update_result(&g.startup_result, ok != 0);
+                CKBuf b;
+                ck_buf_init(&b);
+                ck_buf_append(&b, "{\"update\":");
+                ck_append_update_json(&b);
+                ck_buf_append_char(&b, '}');
+                if (b.data) ck_emit_partial_json(b.data);
+                ck_buf_free(&b);
+            }
+        }
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1274,12 +1329,55 @@ static void ck_tab_deactivate(CKTab *t)
     ck_tab_set_memory_level(t, 1);
 }
 
+static int ck_shield_for_host(const char *host)
+{
+    return g.shield_enabled && *host && !ck_shield_host_in_list(host, g.shield_disabled, g.shield_disabled_count);
+}
+
+/* A new-window event can be a POST or a scripted popup. Assign the actual
+ * WebView, never synthesize a GET from the event's URI. On failure leave it
+ * unhandled so WebView2 retains the original navigation. */
+static void ck_finish_popup(CKTab *t, ICoreWebView2 *target)
+{
+    if (!t->popup) return;
+    ICoreWebView2NewWindowRequestedEventArgs *args = t->popup;
+    ICoreWebView2Deferral *deferral = t->popup_deferral;
+    t->popup = NULL;
+    t->popup_deferral = NULL;
+    if (target && SUCCEEDED(ICoreWebView2NewWindowRequestedEventArgs_put_NewWindow(args, target)))
+        ICoreWebView2NewWindowRequestedEventArgs_put_Handled(args, TRUE);
+    ICoreWebView2Deferral_Complete(deferral);
+    ICoreWebView2Deferral_Release(deferral);
+    ICoreWebView2NewWindowRequestedEventArgs_Release(args);
+}
+
+static void ck_start_pending(CKTab *t)
+{
+    if (!t->webview || t->registering || t->shield_pending || t->dark_pending) return;
+    if (t->popup) { ck_finish_popup(t, t->webview); return; }
+    if (!t->pending_navigation) return;
+    WCHAR *url = t->pending_navigation;
+    t->pending_navigation = NULL;
+    if (!url || FAILED(ICoreWebView2_Navigate(t->webview, url))) {
+        t->loading = 0;
+        ck_emit_toast("Could not open URL", "error");
+    }
+    free(url);
+}
+
 static void ck_check_tab_lifecycle(void)
 {
     ULONGLONG now = GetTickCount64();
     int i;
     for (i = 0; i < g.tab_count; i++) {
         CKTab *t = g.tabs[i];
+        if (t && (t->shield_pending || t->dark_pending) && now >= t->script_deadline) {
+            if (t->shield_pending) t->shield_failed = 1;
+            t->shield_pending = t->dark_pending = 0;
+            ck_emit_toast("Page scripts timed out; protection may be incomplete", "error");
+            ck_start_pending(t);
+            ck_emit_state_tabs();
+        }
         if (!t || !t->webview || t->suspended || t->suspend_pending) continue;
         if (strcmp(t->id, g.active_tab_id) == 0) continue;
         if (ck_is_blank_url(t->url)) continue;
@@ -1343,26 +1441,15 @@ static HRESULT STDMETHODCALLTYPE ck_on_nav_starting(
         char *u8 = ck_wide_to_utf8(wuri);
         CoTaskMemFree(wuri);
         if (u8) {
-            char clean[1024];
-            if (g.shield_enabled &&
-                !ck_shield_host_in_list(t->host, g.shield_disabled, g.shield_disabled_count) &&
-                ck_shield_strip_url(u8, clean, sizeof(clean)) &&
-                strcmp(clean, u8) != 0) {
-                WCHAR *wclean = ck_utf8_to_wide(clean);
-                ICoreWebView2NavigationStartingEventArgs_put_Cancel(args, TRUE);
-                if (wclean && t->webview) {
-                    ICoreWebView2_Navigate(t->webview, wclean);
-                }
-                free(wclean);
-                free(u8);
-                return S_OK;
-            }
-            snprintf(t->url, sizeof(t->url), "%s", u8);
+            /* NavigationStarting carries no HTTP method or body. Observe only. */
+            free(t->url);
+            t->url = u8;
+            t->loading_gen = t->shield_script_gen;
             ck_extract_host(u8, t->host, sizeof(t->host));
             t->loading = 1;
             t->progress = 0.2;
             t->blocked_count = 0;
-            free(u8);
+            t->loading_shield = ck_shield_for_host(t->host) && t->shield_script_id && !t->shield_pending;
             ck_emit_state_tabs();
         }
     }
@@ -1426,9 +1513,15 @@ static HRESULT STDMETHODCALLTYPE ck_on_source_changed(
         char *u8 = ck_wide_to_utf8(wuri);
         CoTaskMemFree(wuri);
         if (u8) {
-            snprintf(t->url, sizeof(t->url), "%s", u8);
+            free(t->url);
+            t->url = u8;
             ck_extract_host(u8, t->host, sizeof(t->host));
-            free(u8);
+            BOOL new_document = FALSE;
+            if (args && SUCCEEDED(ICoreWebView2SourceChangedEventArgs_get_IsNewDocument(args, &new_document)) && new_document) {
+                t->document_shield = t->loading_shield;
+                t->shield_needs_reload = t->loading_gen != t->shield_script_gen || t->document_shield != ck_shield_for_host(t->host);
+            }
+            ck_update_layout();
             ck_emit_state_tabs();
         }
     }
@@ -1483,19 +1576,22 @@ static HRESULT STDMETHODCALLTYPE ck_on_new_window(
     ICoreWebView2 *sender,
     ICoreWebView2NewWindowRequestedEventArgs *args)
 {
-    LPWSTR wuri = NULL;
     (void)self;
     (void)sender;
-    if (!args) return S_OK;
-    if (SUCCEEDED(ICoreWebView2NewWindowRequestedEventArgs_get_Uri(args, &wuri)) && wuri) {
-        char *u8 = ck_wide_to_utf8(wuri);
-        CoTaskMemFree(wuri);
-        if (u8) {
-            ICoreWebView2NewWindowRequestedEventArgs_put_Handled(args, TRUE);
-            ck_create_tab(u8, 1);
-            free(u8);
-        }
+    ICoreWebView2Deferral *deferral = NULL;
+    if (!args || g.tab_count >= CK_MAX_TABS || g.shutting_down ||
+        FAILED(ICoreWebView2NewWindowRequestedEventArgs_GetDeferral(args, &deferral)) || !deferral) return S_OK;
+    CKTab *t = ck_create_tab("about:blank", 1);
+    if (!t) {
+        ICoreWebView2Deferral_Complete(deferral);
+        ICoreWebView2Deferral_Release(deferral);
+        return S_OK;
     }
+    ICoreWebView2NewWindowRequestedEventArgs_AddRef(args);
+    t->popup = args;
+    t->popup_deferral = deferral;
+    ck_ensure_tab_webview(t);
+    if (!t->creating && !t->webview) ck_finish_popup(t, NULL);
     return S_OK;
 }
 
@@ -1510,7 +1606,20 @@ static HRESULT STDMETHODCALLTYPE ck_on_web_resource(
     ICoreWebView2WebResourceRequest *req = NULL;
     LPWSTR wuri = NULL;
     (void)sender;
-    if (!g.shield_enabled || !t || !args) return S_OK;
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT context;
+    if (!g.shield_enabled || !t || !args || !t->host[0] ||
+        FAILED(ICoreWebView2WebResourceRequestedEventArgs_get_ResourceContext(args, &context))) return S_OK;
+    /* Restrict host and bounded pathname rules to subresources. Never intercept
+     * a main-frame or subframe document (including form navigations). */
+    switch (context) {
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT:
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE:
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST:
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH:
+    case COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING:
+        break;
+    default: return S_OK;
+    }
     if (FAILED(ICoreWebView2WebResourceRequestedEventArgs_get_Request(args, &req)) || !req)
         return S_OK;
     if (SUCCEEDED(ICoreWebView2WebResourceRequest_get_Uri(req, &wuri)) && wuri) {
@@ -1667,31 +1776,26 @@ static HRESULT STDMETHODCALLTYPE ck_addscript_invoke(
     HRESULT err, LPCWSTR id)
 {
     CKAddScriptHandler *h = (CKAddScriptHandler *)self;
-    CKTab *t;
-    if (FAILED(err) || !id || !*id) return S_OK;
-    t = ck_tab_by_uid(h->tab_uid);
+    CKTab *t = ck_tab_by_uid(h->tab_uid);
     if (!t || !t->webview) return S_OK;
-    if (h->kind == 1) {
-        if (t->shield_script_gen != h->script_gen || !g.shield_enabled) {
-            ICoreWebView2_RemoveScriptToExecuteOnDocumentCreated(t->webview, id);
-            return S_OK;
-        }
-        if (t->shield_script_id) {
-            ICoreWebView2_RemoveScriptToExecuteOnDocumentCreated(t->webview, t->shield_script_id);
-            free(t->shield_script_id);
-        }
-        t->shield_script_id = ck_wcsdup(id);
-    } else if (h->kind == 2) {
-        if (t->darkmode_script_gen != h->script_gen) {
-            ICoreWebView2_RemoveScriptToExecuteOnDocumentCreated(t->webview, id);
-            return S_OK;
-        }
-        if (t->darkmode_script_id) {
-            ICoreWebView2_RemoveScriptToExecuteOnDocumentCreated(t->webview, t->darkmode_script_id);
-            free(t->darkmode_script_id);
-        }
-        t->darkmode_script_id = ck_wcsdup(id);
+    int shield = h->kind == 1;
+    int ok = SUCCEEDED(err) && id && *id;
+    if (h->script_gen != (shield ? t->shield_script_gen : t->darkmode_script_gen)) {
+        if (ok) ICoreWebView2_RemoveScriptToExecuteOnDocumentCreated(t->webview, id);
+        return S_OK;
     }
+    LPWSTR *script = shield ? &t->shield_script_id : &t->darkmode_script_id;
+    if (ok) {
+        *script = ck_wcsdup(id);
+        if (!*script) ICoreWebView2_RemoveScriptToExecuteOnDocumentCreated(t->webview, id);
+    }
+    if (shield) {
+        t->shield_pending = 0;
+        t->shield_failed = !*script;
+    } else t->dark_pending = 0;
+    if (!*script) ck_emit_toast(shield ? "Shield page script failed" : "Dark Mode page script failed", "error");
+    ck_start_pending(t);
+    ck_emit_state_tabs();
     return S_OK;
 }
 
@@ -1702,58 +1806,54 @@ static ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandlerVtbl k_ad
     .Invoke = ck_addscript_invoke
 };
 
+static void ck_register_script(CKTab *t, int kind, WCHAR *js, uint64_t gen)
+{
+    CKAddScriptHandler *h = js ? calloc(1, sizeof(*h)) : NULL;
+    HRESULT hr = E_FAIL;
+    if (h) {
+        h->iface.lpVtbl = &k_addscript_vtbl;
+        h->ref_count = 1;
+        h->tab_uid = t->tab_uid;
+        h->kind = kind;
+        h->script_gen = gen;
+        t->script_deadline = GetTickCount64() + 5000;
+        hr = ICoreWebView2_AddScriptToExecuteOnDocumentCreated(t->webview, js, &h->iface);
+        ck_addscript_release(&h->iface);
+    }
+    free(js);
+    if (FAILED(hr)) {
+        if (kind == 1) { t->shield_pending = 0; t->shield_failed = 1; }
+        else t->dark_pending = 0;
+        ck_emit_toast("Could not register page script", "error");
+        ck_start_pending(t);
+    }
+}
+
 static void ck_tab_update_shield_script(CKTab *t)
 {
-    WCHAR *shield_js;
-    CKAddScriptHandler *h;
-    if (!t || !t->webview) return;
-    t->shield_script_gen++;
+    ++t->shield_script_gen;
+    t->shield_failed = 0;
+    t->shield_pending = g.shield_enabled;
     if (t->shield_script_id) {
         ICoreWebView2_RemoveScriptToExecuteOnDocumentCreated(t->webview, t->shield_script_id);
         free(t->shield_script_id);
         t->shield_script_id = NULL;
     }
-    if (!g.shield_enabled) return;
-    shield_js = ck_shield_build_user_script_w(g.shield_disabled, g.shield_disabled_count);
-    if (!shield_js) return;
-    h = (CKAddScriptHandler *)calloc(1, sizeof(*h));
-    if (h) {
-        h->iface.lpVtbl = &k_addscript_vtbl;
-        h->ref_count = 1;
-        h->tab_uid = t->tab_uid;
-        h->kind = 1;
-        h->script_gen = t->shield_script_gen;
-        ICoreWebView2_AddScriptToExecuteOnDocumentCreated(t->webview, shield_js, &h->iface);
-        ck_addscript_release(&h->iface);
-    }
-    free(shield_js);
+    if (!g.shield_enabled) { ck_start_pending(t); return; }
+    ck_register_script(t, 1, ck_shield_build_user_script_w(g.shield_disabled, g.shield_disabled_count), t->shield_script_gen);
 }
 
 static void ck_tab_update_darkmode_script(CKTab *t)
 {
-    WCHAR *dark_js;
-    CKAddScriptHandler *h;
-    if (!t || !t->webview) return;
-    t->darkmode_script_gen++;
+    ++t->darkmode_script_gen;
+    t->dark_pending = 1;
     if (t->darkmode_script_id) {
         ICoreWebView2_RemoveScriptToExecuteOnDocumentCreated(t->webview, t->darkmode_script_id);
         free(t->darkmode_script_id);
         t->darkmode_script_id = NULL;
     }
-    dark_js = ck_darkmode_build_user_script_w(ck_effective_dark_global(),
-                                              g.dark_disabled, g.dark_disabled_count);
-    if (!dark_js) return;
-    h = (CKAddScriptHandler *)calloc(1, sizeof(*h));
-    if (h) {
-        h->iface.lpVtbl = &k_addscript_vtbl;
-        h->ref_count = 1;
-        h->tab_uid = t->tab_uid;
-        h->kind = 2;
-        h->script_gen = t->darkmode_script_gen;
-        ICoreWebView2_AddScriptToExecuteOnDocumentCreated(t->webview, dark_js, &h->iface);
-        ck_addscript_release(&h->iface);
-    }
-    free(dark_js);
+    ck_register_script(t, 2, ck_darkmode_build_user_script_w(ck_effective_dark_global(),
+                       g.dark_disabled, g.dark_disabled_count), t->darkmode_script_gen);
 }
 
 static void ck_inject_tab_scripts(CKTab *t)
@@ -1794,7 +1894,7 @@ static HRESULT STDMETHODCALLTYPE ck_on_ctrl_created(
         return S_OK;
     }
     t->creating = 0;
-    if (FAILED(err) || !controller) return S_OK;
+    if (FAILED(err) || !controller) { ck_finish_popup(t, NULL); return S_OK; }
 
     ICoreWebView2Controller_AddRef(controller);
     t->controller = controller;
@@ -1840,17 +1940,11 @@ static HRESULT STDMETHODCALLTYPE ck_on_ctrl_created(
             }
         }
 
+        t->registering = 1;
         ck_inject_tab_scripts(t);
-
-        if (t->pending_url[0] && !ck_is_blank_url(t->pending_url)) {
-            WCHAR *wu = ck_utf8_to_wide(t->pending_url);
-            t->pending_url[0] = '\0';
-            if (wu) {
-                ICoreWebView2_Navigate(wv, wu);
-                free(wu);
-            }
-        }
-    }
+        t->registering = 0;
+        ck_start_pending(t);
+    } else ck_finish_popup(t, NULL);
     ck_update_layout();
     return S_OK;
 }
@@ -1979,7 +2073,6 @@ static void ck_update_layout(void)
 static CKTab *ck_create_tab(const char *url, int select)
 {
     CKTab *t;
-    char resolved[1024];
     if (g.tab_count >= CK_MAX_TABS) return ck_active_tab();
     t = (CKTab *)calloc(1, sizeof(CKTab));
     if (!t) return NULL;
@@ -1987,10 +2080,8 @@ static CKTab *ck_create_tab(const char *url, int select)
     t->lifecycle_gen = 1;
     t->suspend_pending = 0;
     snprintf(t->id, sizeof(t->id), "t%lu", ++g.tab_seq);
-    ck_resolve_input_url(url ? url : "about:blank", resolved, sizeof(resolved));
-    snprintf(t->url, sizeof(t->url), "%s", resolved);
-    ck_extract_host(resolved, t->host, sizeof(t->host));
-    snprintf(t->title, sizeof(t->title), "%s", t->host[0] ? t->host : "New Tab");
+    t->url = ck_strdup("about:blank");
+    if (!t->url) { free(t); return NULL; }
     t->zoom_factor = 1.0;
     t->last_active_ms = GetTickCount64();
     g.tabs[g.tab_count++] = t;
@@ -2000,10 +2091,8 @@ static CKTab *ck_create_tab(const char *url, int select)
         if (prev && prev != t) ck_tab_deactivate(prev);
         snprintf(g.active_tab_id, sizeof(g.active_tab_id), "%s", t->id);
     }
-    if (!ck_is_blank_url(resolved)) {
-        g.canvas_visible = 1;
-        ck_navigate_tab(t, resolved);
-    }
+    if (!ck_is_blank_url(url)) ck_navigate_tab(t, url);
+    snprintf(t->title, sizeof(t->title), "%s", t->host[0] ? t->host : "New Tab");
     ck_update_layout();
     ck_emit_state_tabs();
     return t;
@@ -2039,6 +2128,7 @@ static void ck_close_tab(const char *id)
     }
     if (idx < 0) return;
     t = g.tabs[idx];
+    ck_finish_popup(t, NULL);
     free(t->shield_script_id);
     t->shield_script_id = NULL;
     free(t->darkmode_script_id);
@@ -2049,6 +2139,8 @@ static void ck_close_tab(const char *id)
         ICoreWebView2Controller_Release(t->controller);
         t->controller = NULL;
     }
+    free(t->pending_navigation);
+    free(t->url);
     free(t);
     if (idx + 1 < g.tab_count) {
         memmove(&g.tabs[idx], &g.tabs[idx + 1], sizeof(CKTab *) * (size_t)(g.tab_count - idx - 1));
@@ -2070,40 +2162,41 @@ static void ck_close_tab(const char *id)
 
 static void ck_navigate_tab(CKTab *t, const char *raw_url)
 {
-    char resolved[1024], clean[1024];
     if (!t) return;
-    ck_resolve_input_url(raw_url, resolved, sizeof(resolved));
-    if (g.shield_enabled &&
-        !ck_shield_host_in_list(t->host, g.shield_disabled, g.shield_disabled_count) &&
-        ck_shield_strip_url(resolved, clean, sizeof(clean))) {
-        snprintf(resolved, sizeof(resolved), "%s", clean);
-    }
-    snprintf(t->url, sizeof(t->url), "%s", resolved);
+    char *resolved = ck_resolve_input_url(raw_url);
+    if (!resolved) { ck_emit_toast("Cannot allocate URL", "error"); return; }
+    /* Only this browser-initiated main-frame Navigate call is known to be
+     * a fresh GET. Use the destination policy and retain every encoded byte. */
     ck_extract_host(resolved, t->host, sizeof(t->host));
+    if (ck_shield_for_host(t->host) && strchr(resolved, '?')) {
+        size_t cap = strlen(resolved) + 1;
+        char *clean = malloc(cap);
+        if (clean && ck_shield_strip_url(resolved, clean, cap)) {
+            free(resolved);
+            resolved = clean;
+        } else free(clean);
+    }
+    free(t->pending_navigation);
+    t->pending_navigation = NULL;
+    if (t->popup) ck_finish_popup(t, NULL);
+    free(t->url);
+    t->url = resolved;
     t->blocked_count = 0;
-
-    if (ck_is_blank_url(resolved)) {
-        t->loading = 0;
-        t->progress = 0.0;
-        ck_update_layout();
-        return;
-    }
-
-    g.canvas_visible = 1;
-    t->loading = 1;
-    t->progress = 0.1;
-    ck_tab_resume(t);
-
-    if (t->webview) {
-        WCHAR *wu = ck_utf8_to_wide(resolved);
-        if (wu) {
-            ICoreWebView2_Navigate(t->webview, wu);
-            free(wu);
+    int blank = ck_is_blank_url(resolved);
+    t->loading = !blank;
+    t->progress = blank ? 0.0 : 0.1;
+    if (!blank) g.canvas_visible = 1;
+    if (!blank || t->webview) {
+        t->pending_navigation = ck_utf8_to_wide(resolved);
+        if (!t->pending_navigation) {
+            t->loading = 0;
+            ck_emit_toast("Cannot allocate navigation", "error");
+            return;
         }
-    } else {
-        snprintf(t->pending_url, sizeof(t->pending_url), "%s", resolved);
-        ck_ensure_tab_webview(t);
     }
+    ck_tab_resume(t);
+    if (t->webview) ck_start_pending(t);
+    else if (!blank) ck_ensure_tab_webview(t);
     ck_update_layout();
 }
 
@@ -2113,6 +2206,14 @@ static void ck_refresh_shield_across_tabs(void)
     for (i = 0; i < g.tab_count; i++) {
         CKTab *t = g.tabs[i];
         if (!t || !t->webview) continue;
+        if (t->host[0] && !t->pending_navigation) {
+            int on = ck_shield_for_host(t->host);
+            if (t->document_shield && !on) {
+                ICoreWebView2_ExecuteScript(t->webview, L"window.__ckShieldDisable?.()", NULL);
+                t->document_shield = 0;
+                t->shield_needs_reload = 1; /* network effects still require a reload */
+            } else if (!t->document_shield && on) t->shield_needs_reload = 1;
+        }
         ck_tab_update_shield_script(t);
     }
 }
@@ -2171,6 +2272,7 @@ static void ck_append_tabs_json(CKBuf *b)
         ck_buf_append_json_str(b, t->host);
         ck_buf_appendf(b, ",\"loading\":%s,\"progress\":%.2f,\"canGoBack\":%s,\"canGoForward\":%s,"
                           "\"favicon\":\"\",\"blockedCount\":%d,\"discarded\":%s,"
+                          "\"shieldNeedsReload\":%s,\"shieldPending\":%s,\"shieldFailed\":%s,"
                           "\"shieldPaused\":%s,\"darkModeActive\":%s,\"darkModeSiteOff\":%s}",
                        t->loading ? "true" : "false",
                        t->progress,
@@ -2178,6 +2280,9 @@ static void ck_append_tabs_json(CKBuf *b)
                        t->can_go_forward ? "true" : "false",
                        t->blocked_count,
                        t->discarded ? "true" : "false",
+                       t->shield_needs_reload ? "true" : "false",
+                       t->shield_pending ? "true" : "false",
+                       t->shield_failed ? "true" : "false",
                        shield_paused ? "true" : "false",
                        (dark_global && !dark_site_off) ? "true" : "false",
                        dark_site_off ? "true" : "false");
@@ -2189,7 +2294,7 @@ static void ck_append_shield_json(CKBuf *b)
 {
     ck_buf_appendf(b, "{\"enabled\":%s,\"ruleCount\":%d,\"disabledHosts\":",
                    g.shield_enabled ? "true" : "false",
-                   ck_shield_rule_count());
+                   g.shield_enabled ? ck_shield_rule_count() : 0);
     ck_append_string_array(b, g.shield_disabled, g.shield_disabled_count);
     ck_buf_append_char(b, '}');
 }
@@ -2501,11 +2606,11 @@ int bezel_app_start(void)
                                strcmp(arg, "--hot-js") == 0 ||
                                strcmp(arg, "--allow-mirror-read") == 0) {
                         if (ai + 1 < argc) ai++;
-                    } else if (arg[0] != '-' && !g.initial_url[0] && arg[0]) {
-                        snprintf(g.initial_url, sizeof(g.initial_url), "%s", arg);
+                    } else if (arg[0] != '-' && !g.initial_url && arg[0]) {
+                        g.initial_url = ck_strdup(arg);
                     }
-                } else if (!g.initial_url[0] && arg[0]) {
-                    snprintf(g.initial_url, sizeof(g.initial_url), "%s", arg);
+                } else if (!g.initial_url && arg[0]) {
+                    g.initial_url = ck_strdup(arg);
                 }
                 free(arg);
             }
@@ -2554,8 +2659,8 @@ int bezel_app_start(void)
                                   g.webapp_url, sizeof(g.webapp_url))) {
             snprintf(g.mode, sizeof(g.mode), "webapp");
             snprintf(g.webapp_id, sizeof(g.webapp_id), "%s", g.webapp_arg);
-            if (!g.initial_url[0] && g.webapp_url[0]) {
-                snprintf(g.initial_url, sizeof(g.initial_url), "%s", g.webapp_url);
+            if (!g.initial_url && g.webapp_url[0]) {
+                g.initial_url = ck_strdup(g.webapp_url);
             }
         }
     }
@@ -2593,7 +2698,7 @@ int bezel_app_start(void)
         ck_log_lifecycle(line);
         snprintf(line, sizeof(line), "mode:%s", g.mode);
         ck_log_lifecycle(line);
-        if (g.initial_url[0]) {
+        if (g.initial_url) {
             snprintf(line, sizeof(line), "initial_url:%s", g.initial_url);
             ck_log_lifecycle(line);
         }
@@ -2621,10 +2726,14 @@ char *bezel_app_ipc(const char *cmd, const char *payload_json)
         g.ready_for_events = 1;
         ck_ensure_host_hwnd();
         if (g.tab_count == 0) {
-            const char *initial = g.initial_url[0] ? g.initial_url
+            const char *initial = g.initial_url ? g.initial_url
                                 : (g.webapp_url[0] ? g.webapp_url
                                 : (g.homepage[0] ? g.homepage : "about:blank"));
             ck_create_tab(initial, 1);
+            if (g.host_hwnd && g.update_auto && !g.private_mode && !strcmp(g.mode, "browser") && !ck_updater_checks_disabled()) {
+                g.startup_check = CreateThread(NULL, 0, ck_startup_check, &g.startup_result, 0, NULL);
+                g.update_checking = g.startup_check != NULL;
+            }
         }
         ck_log_lifecycle("ipc:native.init");
         return ck_build_full_snapshot();
@@ -2652,14 +2761,16 @@ char *bezel_app_ipc(const char *cmd, const char *payload_json)
 
     /* 4. native.tab */
     if (strcmp(cmd, "native.tab") == 0) {
-        char op[64] = {0}, id[64] = {0}, url[1024] = {0};
+        char op[64] = {0}, id[64] = {0};
         CKBuf b;
         ck_json_get_string(p, "op", op, sizeof(op));
         ck_json_get_string(p, "id", id, sizeof(id));
 
         if (strcmp(op, "new") == 0) {
-            ck_json_get_string(p, "url", url, sizeof(url));
-            ck_create_tab(url[0] ? url : "about:blank", 1);
+            char *url = ck_navigation_input(p);
+            if (!url) return bezel_ipc_error("invalid URL");
+            ck_create_tab(url, 1);
+            free(url);
         } else if (strcmp(op, "select") == 0) {
             ck_select_tab(id);
         } else if (strcmp(op, "close") == 0) {
@@ -2719,7 +2830,7 @@ char *bezel_app_ipc(const char *cmd, const char *payload_json)
 
     /* 5. native.nav */
     if (strcmp(cmd, "native.nav") == 0) {
-        char op[64] = {0}, tab_id[64] = {0}, url[1024] = {0};
+        char op[64] = {0}, tab_id[64] = {0};
         CKTab *t;
         CKBuf b;
         ck_json_get_string(p, "op", op, sizeof(op));
@@ -2727,23 +2838,29 @@ char *bezel_app_ipc(const char *cmd, const char *payload_json)
         t = tab_id[0] ? ck_tab_by_id(tab_id) : ck_active_tab();
 
         if (strcmp(op, "openExternal") == 0) {
-            ck_json_get_string(p, "url", url, sizeof(url));
-            if (!url[0] && t) snprintf(url, sizeof(url), "%s", t->url);
-            if (url[0]) bezel_open_url(url);
+            char *url = ck_navigation_input(p);
+            if (!url) return bezel_ipc_error("invalid URL");
+            if (*url || t) bezel_open_url(*url ? url : t->url);
+            free(url);
             return ck_ok_json();
         }
         if (t) {
             if (strcmp(op, "go") == 0) {
-                ck_json_get_string(p, "url", url, sizeof(url));
+                char *url = ck_navigation_input(p);
+                if (!url) return bezel_ipc_error("invalid URL");
                 ck_navigate_tab(t, url);
+                free(url);
             } else if (strcmp(op, "back") == 0 && t->webview) {
                 ICoreWebView2_GoBack(t->webview);
             } else if (strcmp(op, "forward") == 0 && t->webview) {
                 ICoreWebView2_GoForward(t->webview);
             } else if (strcmp(op, "reload") == 0 && t->webview) {
                 ICoreWebView2_Reload(t->webview);
-            } else if (strcmp(op, "stop") == 0 && t->webview) {
-                ICoreWebView2_Stop(t->webview);
+            } else if (strcmp(op, "stop") == 0) {
+                free(t->pending_navigation);
+                t->pending_navigation = NULL;
+                t->loading = 0;
+                if (t->webview) ICoreWebView2_Stop(t->webview);
             }
         }
         ck_buf_init(&b);
@@ -2872,10 +2989,14 @@ char *bezel_app_ipc(const char *cmd, const char *payload_json)
             int ok;
             CKTab *t = ck_active_tab();
             ck_json_get_string(p, "name", name, sizeof(name));
-            ck_json_get_string(p, "url", url, sizeof(url));
+            if (ck_json_find_val(p, "url") && !ck_json_get_string(p, "url", url, sizeof(url)))
+                return bezel_ipc_error("URL does not fit in this record");
             ck_json_get_string(p, "iconUrl", icon_url, sizeof(icon_url));
             ck_json_get_string(p, "themeColor", theme, sizeof(theme));
-            if (!url[0] && t) snprintf(url, sizeof(url), "%s", t->url);
+            if (!url[0] && t) {
+                if (strlen(t->url) >= sizeof(url)) return bezel_ipc_error("URL does not fit in this record");
+                strcpy(url, t->url);
+            }
             if (!name[0] && t) snprintf(name, sizeof(name), "%s", t->title);
             ok = ck_webapps_install(name, url, icon_url, theme, open_after,
                                     new_id, sizeof(new_id), err, sizeof(err));
@@ -2905,8 +3026,11 @@ char *bezel_app_ipc(const char *cmd, const char *payload_json)
         CKTab *t = ck_active_tab();
         CKBuf b;
         ck_json_get_string(p, "op", op, sizeof(op));
-        if (!ck_json_get_string(p, "url", url, sizeof(url)) || !url[0]) {
-            if (t) snprintf(url, sizeof(url), "%s", t->url);
+        if (ck_json_find_val(p, "url") && !ck_json_get_string(p, "url", url, sizeof(url)))
+            return bezel_ipc_error("URL does not fit in this record");
+        if (!url[0] && t) {
+            if (strlen(t->url) >= sizeof(url)) return bezel_ipc_error("URL does not fit in this record");
+            strcpy(url, t->url);
         }
         ck_buf_init(&b);
         ck_buf_append(&b, "{\"ok\":true,\"op\":");
@@ -2927,10 +3051,14 @@ char *bezel_app_ipc(const char *cmd, const char *payload_json)
             char url[512] = {0}, title[256] = {0}, folder[96] = {0};
             CKTab *t = ck_active_tab();
             int i, found = -1, added = 0;
-            ck_json_get_string(p, "url", url, sizeof(url));
+            if (ck_json_find_val(p, "url") && !ck_json_get_string(p, "url", url, sizeof(url)))
+                return bezel_ipc_error("URL does not fit in this record");
             ck_json_get_string(p, "title", title, sizeof(title));
             ck_json_get_string(p, "folder", folder, sizeof(folder));
-            if (!url[0] && t) snprintf(url, sizeof(url), "%s", t->url);
+            if (!url[0] && t) {
+                if (strlen(t->url) >= sizeof(url)) return bezel_ipc_error("URL does not fit in this record");
+                strcpy(url, t->url);
+            }
             if (!title[0]) snprintf(title, sizeof(title), "%s", (t && t->title[0]) ? t->title : url);
 
             for (i = 0; i < g.bookmark_count; i++) {
@@ -3019,7 +3147,8 @@ char *bezel_app_ipc(const char *cmd, const char *payload_json)
         if (strcmp(op, "moveBookmark") == 0) {
             char url[512] = {0}, folder[96] = {0};
             int i;
-            ck_json_get_string(p, "url", url, sizeof(url));
+            if (ck_json_find_val(p, "url") && !ck_json_get_string(p, "url", url, sizeof(url)))
+                return bezel_ipc_error("URL does not fit in this record");
             ck_json_get_string(p, "folder", folder, sizeof(folder));
             for (i = 0; i < g.bookmark_count; i++) {
                 if (strcmp(g.bookmarks[i].url, url) == 0) {
@@ -3042,7 +3171,9 @@ char *bezel_app_ipc(const char *cmd, const char *payload_json)
             return ck_buf_take_bezel(&b);
         }
         if (strcmp(op, "setHomepage") == 0) {
-            ck_json_get_string(p, "homepage", g.homepage, sizeof(g.homepage));
+            char homepage[sizeof(g.homepage)];
+            if (!ck_json_get_string(p, "homepage", homepage, sizeof(homepage))) return bezel_ipc_error("Invalid or oversized homepage URL");
+            strcpy(g.homepage, homepage);
             ck_save_settings();
             ck_buf_init(&b);
             ck_buf_append(&b, "{\"ok\":true,\"homepage\":");
@@ -3117,16 +3248,9 @@ char *bezel_app_ipc(const char *cmd, const char *payload_json)
             g.update_available = 0;
         } else if (strcmp(op, "check") == 0) {
             CKUpdateInfo info;
-            if (ck_updater_check_sync(CLACKIUM_DEFAULT_REPO, CLACKIUM_VERSION, 1, &info)) {
-                g.update_available = info.available;
-                snprintf(g.update_latest, sizeof(g.update_latest), "%s", info.latest);
-                snprintf(g.update_notes, sizeof(g.update_notes), "%s", info.notes);
-                snprintf(g.update_status, sizeof(g.update_status), "%s",
-                         info.available ? "Update available" : "Clackium is up to date");
-            } else {
-                snprintf(g.update_status, sizeof(g.update_status), "%s",
-                         info.error[0] ? info.error : "Update check failed");
-            }
+            g.update_checking = 0; /* manual result supersedes the startup request */
+            int ok = ck_updater_check_sync(CLACKIUM_DEFAULT_REPO, CLACKIUM_VERSION, 1, &info);
+            ck_update_result(&info, ok);
         } else if (strcmp(op, "install") == 0) {
             char err[256] = {0};
             ck_json_get_string(p, "version", ver, sizeof(ver));
@@ -3176,14 +3300,13 @@ void bezel_app_shutdown(void)
 {
     int i;
     g.shutting_down = 1;
+    if (g.startup_check) { CloseHandle(g.startup_check); g.startup_check = NULL; }
+    free(g.initial_url);
+    g.initial_url = NULL;
     g.ready_for_events = 0;
 
     /* Drain favicon worker threads before tearing down cache or windows. */
     ck_favicons_shutdown();
-
-    ck_save_bookmarks();
-    ck_save_history();
-    ck_save_settings();
 
     if (g.host_hwnd && IsWindow(g.host_hwnd)) {
         KillTimer(g.host_hwnd, CK_TIMER_LIFECYCLE);
@@ -3192,6 +3315,7 @@ void bezel_app_shutdown(void)
     for (i = 0; i < g.tab_count; i++) {
         CKTab *t = g.tabs[i];
         if (!t) continue;
+        ck_finish_popup(t, NULL);
         free(t->shield_script_id);
         t->shield_script_id = NULL;
         free(t->darkmode_script_id);
@@ -3202,7 +3326,10 @@ void bezel_app_shutdown(void)
             ICoreWebView2Controller_Release(t->controller);
             t->controller = NULL;
         }
+        free(t->pending_navigation);
+        free(t->url);
         free(t);
+        g.tabs[i] = NULL;
     }
     g.tab_count = 0;
 

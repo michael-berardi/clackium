@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.3 — 2026-12-28
+
+Audited Clackium across 647 live websites and deep static/WebKit audits of Smart Dark Mode, Ad Shield, the desktop browser, updater, web apps, Windows backend, and headless engine.
+
+### Smart Dark Mode (macOS & Windows)
+- Cut visual defects on the 100 hardest sites from our 647-site live audit: dark-on-dark `60 -> 27` (-55%), light-on-light `26 -> 7` (-73%), white residual surfaces `76 -> 27` (-64%), bright gradients `14 -> 3` (-79%), low-contrast text `75 -> 32` (-57%), invisible SVGs `20 -> 9` (-55%), bright inputs `26 -> 6` (-77%), average bright area `34.7% -> 16.5%` (-52%), and average luminance `0.460 -> 0.293`.
+- Fixed native-dark false positives/negatives across SPA routes, dark hero scrims over light bodies, gradients, and `rgba` alpha overlays; ensured `PRE_CSS` never hides author colors from the first mapper; handled `background-clip: text`, mask icons, form `-webkit-text-fill-color`/`caret-color`, pseudo-element badges, mixed multi-stop gradients, and legacy repeating light `body[background]` GIFs.
+- Eliminated `CSSStyleDeclaration.prototype.setProperty`/`removeProperty` thrash loops on non-color rule updates, throttled steady-state reclassification, re-queued direct colored children when a container flips light->dark, raised frame/initial budgets (`12 ms` / `64 ms`), committed top-level landmark/app-shell containers synchronously alongside `html`/`body`, ensured `removeSheet()` always removes stray sheet nodes on teardown, and updated `tests/darkmode_boot_loop_test.m` to assert the real `__clackium-dm-pre` sheet ID.
+- Fixed Windows Smart Dark Mode `-1` transparent sentinel handling, dynamic subtree/SPA re-processing, and `rgba()` alpha threshold detection.
+
+### Ad Shield (macOS & Windows)
+- Fixed Windows navigation stripping replacing POST form submissions with GETs or truncating URIs; restricted stripping to main-frame GET navigations.
+- Fixed YouTube ad-skip accidentally seeking the main video when it precedes an ad player, plus player replacement/skip-button observation and deeper JSON payload pruning.
+- Hardened CMP stub/privacy control handling (`#onetrust-pc-sdk`, GDPR state reporting), scroll-lock recovery (`.fc-ab-root` / YouTube enforcement dialogs), footer-phrase and global seam false positives, X organic author "Ad" false positives, LinkedIn promotion identity/style restoration, GPT stub callback safety, wildcard pause matching, and shared cache eviction races.
+- Added missing tracking parameters (`srsltid`, `gad_source`, `gad_campaignid`, `gclsrc`) on both macOS and Windows, fixed unreachable Windows first-party YouTube rules, and aligned/sorted Windows ad-host (153 hosts) and tracking-key (49 keys) tables.
+
+### Browser, Web Apps, Updater & Headless Engine
+- Protected multi-window bookmarks/history/site-prefs persistence against last-writer clobbering on close, protected `active` and `needsSave` downloads during history trimming, and preserved deferred-save recovery paths.
+- Made Web App reinstall atomic (sibling staging, strict write/`codesign` validation before swap), protected updater durable rollback on failed backup/swap, gated startup update checks on the Auto-update toggle, and prevented updater exit when relaunch fails.
+- Fixed Smart Dark Mode re-enabling on inherited domain exceptions, made Shield policy generations atomic across rule-list compile and live tabs, centralized auth/signed URL strip guards across entrypoints, protected dirty tabs from automatic discard, cleared stale `installableApp` state on navigation, and tied `knownNativeHosts`/reveal signals to navigation generations.
+- Fixed headless engine error propagation (no swallowed helper exceptions), failed `actions` on nav timeout/error, validated `run --actions` arrays/unknown steps, prevented silent viewport screenshot clamping and mislabeled selector `full_page` output, added full charset conversion in `platform/clackium_http.c`, and added `{"cookies":[...]}` wrapper support to `cookies import`.
+
 ## 0.5.2 — 2026-12-28
 
 Fixed macOS downloads, right-click context menu download actions, Web App refresh safety, and Downloads UI layout/accessibility.

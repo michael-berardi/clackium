@@ -178,6 +178,8 @@ body.fullscreen #sidebar .navrow { padding-left: 0; }
 .dot { position: absolute; top: 5px; right: 5px; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); transform: scale(0); transition: transform .35s var(--ease); }
 .dot.show { transform: scale(1); }
 #d-shield .dot { background: var(--teal); }
+#d-shield.attention, #appbar .attention { color: var(--warn); }
+.shield-notice { display: grid; gap: 6px; color: var(--warn); }
 #d-shield:has(.count:not(:empty)) .dot { opacity: 0; }
 #d-dark .dot { background: var(--indigo); }
 .dbtn.spin > svg { animation: spin 1s linear infinite; }
@@ -222,7 +224,7 @@ body.webapp.bar-open #appbar {
 .ab-sep { width: 1px; height: 16px; background: var(--edge); flex: none; margin: 0; }
 .ab-title { display: flex; align-items: center; gap: 7px; min-width: 0; height: 100%; padding: 0 4px; }
 .ab-title > * { pointer-events: none; }
-.ab-title strong { white-space: nowrap; font-size: 12.5px; font-weight: 600; }
+.ab-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 600; }
 .hostpill { font-size: 11px; color: var(--muted); background: var(--fill); border-radius: 9px; padding: 1px 7px; white-space: nowrap; }
 .btn.text { padding: 0 8px; white-space: nowrap; font-size: 12px; }
 @media (max-width: 860px) { .btn.text span, .hostpill { display: none; } }

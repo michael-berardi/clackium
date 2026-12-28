@@ -6,6 +6,10 @@
 #import <WebKit/WebKit.h>
 #include <sys/clonefile.h>
 #include <sys/stat.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <stdio.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -191,6 +195,7 @@ WKUserScript *CKWebAppDetectorUserScript(void) {
         @"  }\n"
         @"  async function detect() {\n"
         @"    try {\n"
+        @"      const currentUrl = location.href;\n"
         @"      const proto = location.protocol;\n"
         @"      if (proto !== 'https:' && proto !== 'http:') return;\n"
         @"      const icons = [];\n"
@@ -251,7 +256,8 @@ WKUserScript *CKWebAppDetectorUserScript(void) {
         @"      const fallbackIcons = [];\n"
         @"      const seen = new Set([iconUrl]);\n"
         @"      for (const ic of icons) { if (ic.url && !seen.has(ic.url)) { seen.add(ic.url); fallbackIcons.push(ic.url); if (fallbackIcons.length >= 6) break; } }\n"
-        @"      const payload = { installable, name, url: startUrl, currentUrl: location.href, scope, host: location.hostname, iconUrl, fallbackIcons, themeColor };\n"
+        @"      if (location.href !== currentUrl) return;\n"
+        @"      const payload = { installable, name, url: startUrl, currentUrl, scope, host: location.hostname, iconUrl, fallbackIcons, themeColor };\n"
         @"      const key = JSON.stringify(payload);\n"
         @"      if (key !== lastSent && window.webkit?.messageHandlers?.clackiumWebApp) {\n"
         @"        lastSent = key;\n"
@@ -262,6 +268,9 @@ WKUserScript *CKWebAppDetectorUserScript(void) {
         @"  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => setTimeout(detect, 180));\n"
         @"  else setTimeout(detect, 180);\n"
         @"  window.addEventListener('load', () => setTimeout(detect, 300));\n"
+        @"  const origReplace = history.replaceState;\n"
+        @"  if (origReplace) history.replaceState = function() { const r = origReplace.apply(this, arguments); setTimeout(detect, 350); return r; };\n"
+        @"  window.addEventListener('hashchange', () => setTimeout(detect, 350));\n"
         @"  const origPush = history.pushState;\n"
         @"  if (origPush) history.pushState = function() { const r = origPush.apply(this, arguments); setTimeout(detect, 350); return r; };\n"
         @"  window.addEventListener('popstate', () => setTimeout(detect, 350));\n"
@@ -466,37 +475,36 @@ static BOOL CKRenderMacOSAppIconPNG(NSImage * _Nullable sourceImg, NSString *app
     return png.length > 0 && [png writeToFile:outPngPath atomically:YES];
 }
 
+static BOOL CKWebAppRunTool(NSString *path, NSArray<NSString *> *args) {
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:path];
+    task.arguments = args;
+    task.standardOutput = task.standardError = NSFileHandle.fileHandleWithNullDevice;
+    if (![task launchAndReturnError:nil]) return NO;
+    [task waitUntilExit];
+    return task.terminationReason == NSTaskTerminationReasonExit && task.terminationStatus == 0;
+}
+
+static BOOL CKWebAppSign(NSString *app) {
+    return CKWebAppRunTool(@"/usr/bin/codesign", @[@"--force", @"--deep", @"--sign", @"-", app]) &&
+           CKWebAppRunTool(@"/usr/bin/codesign", @[@"--verify", @"--deep", @"--strict", app]);
+}
+
 static BOOL CKBuildICNSFromPNG(NSString *pngPath, NSString *outIcnsPath) {
     NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:
                      [NSString stringWithFormat:@"clackium-icon-%@", NSUUID.UUID.UUIDString]];
     NSString *iconset = [tmp stringByAppendingPathComponent:@"AppIcon.iconset"];
-    [NSFileManager.defaultManager createDirectoryAtPath:iconset withIntermediateDirectories:YES attributes:nil error:nil];
-
-    NSArray<NSNumber *> *sizes = @[@16, @32, @128, @256, @512];
-    for (NSNumber *sz in sizes) {
-        int s = sz.intValue;
-        NSString *p1 = [iconset stringByAppendingPathComponent:[NSString stringWithFormat:@"icon_%dx%d.png", s, s]];
-        NSString *p2 = [iconset stringByAppendingPathComponent:[NSString stringWithFormat:@"icon_%dx%d@2x.png", s, s]];
-        NSTask *t1 = [NSTask new];
-        t1.executableURL = [NSURL fileURLWithPath:@"/usr/bin/sips"];
-        t1.arguments = @[@"-z", @(s).stringValue, @(s).stringValue, pngPath, @"--out", p1];
-        t1.standardOutput = [NSPipe pipe]; t1.standardError = [NSPipe pipe];
-        [t1 launchAndReturnError:nil]; [t1 waitUntilExit];
-
-        NSTask *t2 = [NSTask new];
-        t2.executableURL = [NSURL fileURLWithPath:@"/usr/bin/sips"];
-        t2.arguments = @[@"-z", @(s * 2).stringValue, @(s * 2).stringValue, pngPath, @"--out", p2];
-        t2.standardOutput = [NSPipe pipe]; t2.standardError = [NSPipe pipe];
-        [t2 launchAndReturnError:nil]; [t2 waitUntilExit];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    BOOL ok = [fm createDirectoryAtPath:iconset withIntermediateDirectories:YES attributes:nil error:nil];
+    for (NSNumber *sz in @[@16, @32, @128, @256, @512]) {
+        for (int scale = 1; scale <= 2 && ok; ++scale) {
+            NSString *size = @(sz.intValue * scale).stringValue;
+            NSString *name = [NSString stringWithFormat:@"icon_%@x%@%@.png", sz, sz, scale == 1 ? @"" : @"@2x"];
+            ok = CKWebAppRunTool(@"/usr/bin/sips", @[@"-z", size, size, pngPath, @"--out", [iconset stringByAppendingPathComponent:name]]);
+        }
     }
-
-    NSTask *iu = [NSTask new];
-    iu.executableURL = [NSURL fileURLWithPath:@"/usr/bin/iconutil"];
-    iu.arguments = @[@"-c", @"icns", iconset, @"-o", outIcnsPath];
-    iu.standardOutput = [NSPipe pipe]; iu.standardError = [NSPipe pipe];
-    [iu launchAndReturnError:nil]; [iu waitUntilExit];
-    BOOL ok = (iu.terminationStatus == 0) && [NSFileManager.defaultManager fileExistsAtPath:outIcnsPath];
-    [NSFileManager.defaultManager removeItemAtPath:tmp error:nil];
+    ok = ok && CKWebAppRunTool(@"/usr/bin/iconutil", @[@"-c", @"icns", iconset, @"-o", outIcnsPath]) && [fm fileExistsAtPath:outIcnsPath];
+    [fm removeItemAtPath:tmp error:nil];
     return ok;
 }
 
@@ -534,13 +542,7 @@ static BOOL CKAddAppToDock(NSString *appPath) {
         @"p = subprocess.Popen(['defaults', 'import', 'com.apple.dock', '-'], stdin=subprocess.PIPE)\n"
         @"p.communicate(plistlib.dumps(d, fmt=plistlib.FMT_BINARY))\n"
         @"subprocess.call(['killall', 'Dock'])\n";
-    NSTask *t = [NSTask new];
-    t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/python3"];
-    t.arguments = @[@"-c", py, appPath];
-    t.standardOutput = [NSPipe pipe]; t.standardError = [NSPipe pipe];
-    [t launchAndReturnError:nil];
-    [t waitUntilExit];
-    return t.terminationStatus == 0;
+    return CKWebAppRunTool(@"/usr/bin/python3", @[@"-c", py, appPath]);
 }
 
 // In-memory list cache: decoding and encoding every icon is too slow for each navigation.
@@ -576,7 +578,7 @@ static NSArray<NSDictionary *> *CKWebAppReadList(void) {
     // Also scan ~/Applications/Clackium Apps for any manually installed bundles
     NSString *dir = CKWebAppsInstallDir();
     for (NSString *name in ([fm contentsOfDirectoryAtPath:dir error:nil] ?: @[])) {
-        if (![name hasSuffix:@".app"]) continue;
+        if ([name hasPrefix:@"."] || ![name hasSuffix:@".app"]) continue;
         NSString *ap = [dir stringByAppendingPathComponent:name];
         if ([seenPaths containsObject:ap]) continue;
         NSString *cfgPath = [ap stringByAppendingPathComponent:@"Contents/Resources/webapp.json"];
@@ -609,7 +611,7 @@ NSArray<NSDictionary *> *CKWebAppList(void) {
     }
 }
 
-static void CKWebAppSaveRegistry(NSArray<NSDictionary *> *apps) {
+static BOOL CKWebAppSaveRegistry(NSArray<NSDictionary *> *apps) {
     NSString *dir = CKWebAppsDataDir();
     [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     NSMutableArray *clean = [NSMutableArray new];
@@ -619,12 +621,13 @@ static void CKWebAppSaveRegistry(NSArray<NSDictionary *> *apps) {
         [clean addObject:m];
     }
     NSData *data = [NSJSONSerialization dataWithJSONObject:clean options:NSJSONWritingPrettyPrinted error:nil];
-    if (data) {
-        NSString *p = CKWebAppsRegistryPath();
-        NSString *tmp = [NSString stringWithFormat:@"%@.%d.tmp", p, (int)getpid()];
-        if ([data writeToFile:tmp atomically:NO]) { chmod(tmp.fileSystemRepresentation, 0600); rename(tmp.fileSystemRepresentation, p.fileSystemRepresentation); }
-    }
+    NSString *p = CKWebAppsRegistryPath();
+    NSString *tmp = [p stringByAppendingPathExtension:NSUUID.UUID.UUIDString];
+    BOOL ok = data && [data writeToFile:tmp atomically:NO] && chmod(tmp.fileSystemRepresentation, 0600) == 0 &&
+              rename(tmp.fileSystemRepresentation, p.fileSystemRepresentation) == 0;
+    if (!ok) [NSFileManager.defaultManager removeItemAtPath:tmp error:nil];
     CKWebAppInvalidateList();
+    return ok;
 }
 
 // Install a standalone native Clackium Web App .app bundle (call on background queue).
@@ -679,8 +682,14 @@ NSDictionary *CKWebAppInstallSync(NSDictionary *opts) {
     NSString *tmpApp = [installDir stringByAppendingPathComponent:[NSString stringWithFormat:@".%@.staging-%@.app", slug, NSUUID.UUID.UUIDString]];
     NSString *macosDir = [tmpApp stringByAppendingPathComponent:@"Contents/MacOS"];
     NSString *resDir = [tmpApp stringByAppendingPathComponent:@"Contents/Resources"];
-    [fm createDirectoryAtPath:macosDir withIntermediateDirectories:YES attributes:nil error:nil];
-    [fm createDirectoryAtPath:resDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSDictionary *(^fail)(NSString *) = ^NSDictionary *(NSString *reason) {
+        [fm removeItemAtPath:tmpApp error:nil];
+        return @{@"ok": @NO, @"error": reason};
+    };
+    NSError *err = nil;
+    if (![fm createDirectoryAtPath:macosDir withIntermediateDirectories:YES attributes:nil error:&err] ||
+        ![fm createDirectoryAtPath:resDir withIntermediateDirectories:YES attributes:nil error:&err])
+        return fail(err.localizedDescription ?: @"Could not create staging bundle");
 
     // APFS copy-on-write clone of Clackium's Bezel desktop binary (zero extra disk blocks on APFS!)
     NSString *srcBin = CKFindClackiumDesktopBinary();
@@ -693,15 +702,14 @@ NSDictionary *CKWebAppInstallSync(NSDictionary *opts) {
             return @{@"ok": @NO, @"error": cpErr.localizedDescription ?: @"failed to copy Clackium engine"};
         }
     }
-    chmod(dstBin.fileSystemRepresentation, 0755);
+    if (chmod(dstBin.fileSystemRepresentation, 0755) != 0) return fail(@"Could not set executable permissions");
 
     // Render 1024x1024 PNG & compile AppIcon.icns
     NSString *tmpPng = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"ck-icon-%@.png", NSUUID.UUID.UUIDString]];
     NSString *icnsPath = [resDir stringByAppendingPathComponent:@"AppIcon.icns"];
-    if (CKRenderMacOSAppIconPNG(iconImg, name, themeColor, tmpPng)) {
-        CKBuildICNSFromPNG(tmpPng, icnsPath);
-        [fm removeItemAtPath:tmpPng error:nil];
-    }
+    BOOL iconReady = CKRenderMacOSAppIconPNG(iconImg, name, themeColor, tmpPng) && CKBuildICNSFromPNG(tmpPng, icnsPath);
+    [fm removeItemAtPath:tmpPng error:nil];
+    if (!iconReady) return fail(@"Could not create Web App icon");
 
     // Write webapp.json
     NSString *nowIso = [[NSISO8601DateFormatter new] stringFromDate:[NSDate date]] ?: @"";
@@ -718,7 +726,8 @@ NSDictionary *CKWebAppInstallSync(NSDictionary *opts) {
         @"engine": @"bezel"
     };
     NSData *cfgData = [NSJSONSerialization dataWithJSONObject:cfg options:NSJSONWritingPrettyPrinted error:nil];
-    [cfgData writeToFile:[resDir stringByAppendingPathComponent:@"webapp.json"] atomically:YES];
+    if (!cfgData || ![cfgData writeToFile:[resDir stringByAppendingPathComponent:@"webapp.json"] atomically:YES])
+        return fail(@"Could not write Web App configuration");
 
     // Write Info.plist
     NSDictionary *plist = @{
@@ -740,23 +749,28 @@ NSDictionary *CKWebAppInstallSync(NSDictionary *opts) {
         @"CKWebAppId": slug
     };
     NSData *plistData = [NSPropertyListSerialization dataWithPropertyList:plist format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
-    [plistData writeToFile:[tmpApp stringByAppendingPathComponent:@"Contents/Info.plist"] atomically:YES];
+    if (!plistData || ![plistData writeToFile:[tmpApp stringByAppendingPathComponent:@"Contents/Info.plist"] atomically:YES])
+        return fail(@"Could not write Web App metadata");
+    if (!CKWebAppSign(tmpApp)) return fail(@"Could not sign or verify Web App");
 
-    // Ad-hoc sign so macOS launches cleanly
-    NSTask *cs = [NSTask new];
-    cs.executableURL = [NSURL fileURLWithPath:@"/usr/bin/codesign"];
-    cs.arguments = @[@"--force", @"--deep", @"--sign", @"-", tmpApp];
-    cs.standardOutput = [NSPipe pipe]; cs.standardError = [NSPipe pipe];
-    [cs launchAndReturnError:nil];
-    [cs waitUntilExit];
-
-    // Atomic swap into final path
-    [fm removeItemAtPath:appPath error:nil];
-    NSError *mvErr = nil;
-    if (![fm moveItemAtPath:tmpApp toPath:appPath error:&mvErr]) {
-        [fm removeItemAtPath:tmpApp error:nil];
-        return @{@"ok": @NO, @"error": mvErr.localizedDescription ?: @"failed to finalize Web App bundle"};
+    // Serialize the short publication transaction, not the network/icon work.
+    NSString *lockPath = [installDir stringByAppendingPathComponent:@".publish.lock"];
+    int fd = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR | O_EXLOCK | O_CLOEXEC, 0600);
+    if (fd < 0) return fail(@"Could not lock Web App registry");
+    NSFileHandle *lock = [[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
+    // Exchange sibling directories in one operation; keep the old app at tmpApp
+    // until registry publication succeeds. Never overwrite an unrelated bundle.
+    BOOL replacing = [fm fileExistsAtPath:appPath];
+    if (replacing) {
+        NSData *data = [NSData dataWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Contents/Resources/webapp.json"]];
+        id current = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if (![current isKindOfClass:NSDictionary.class]) return fail(@"Another app already uses this name");
+        NSString *existing = [current[@"host"] isKindOfClass:NSString.class] ? [current[@"host"] lowercaseString] : nil;
+        if (existing.length ? ![existing isEqual:host] : ![current[@"id"] isEqual:slug])
+            return fail(@"Another app already uses this name");
     }
+    if (renamex_np(tmpApp.fileSystemRepresentation, appPath.fileSystemRepresentation, replacing ? RENAME_SWAP : RENAME_EXCL) != 0)
+        return fail([NSString stringWithUTF8String:strerror(errno)]);
 
     // Update registry
     CKWebAppInvalidateList();
@@ -768,7 +782,14 @@ NSDictionary *CKWebAppInstallSync(NSDictionary *opts) {
     NSMutableDictionary *entry = [cfg mutableCopy];
     entry[@"appPath"] = appPath;
     [list addObject:entry];
-    CKWebAppSaveRegistry(list);
+    if (!CKWebAppSaveRegistry(list)) {
+        if (replacing && renamex_np(tmpApp.fileSystemRepresentation, appPath.fileSystemRepresentation, RENAME_SWAP) != 0)
+            return @{@"ok": @NO, @"error": [NSString stringWithFormat:@"Registry and rollback failed. Previous app retained at %@", tmpApp]};
+        if (!replacing) [fm removeItemAtPath:appPath error:nil];
+        return fail(@"Could not publish Web App registry");
+    }
+    if (replacing) [fm removeItemAtPath:tmpApp error:nil];
+    [lock closeFile];
 
     NSString *iconData = CKWebAppReadIconDataURL(appPath);
     if (iconData.length) entry[@"iconDataUrl"] = iconData;
@@ -873,7 +894,11 @@ NSDictionary *CKWebAppRefreshAll(void) {
                 continue;
             }
         }
-        chmod(dstBin.fileSystemRepresentation, 0755);
+        if (chmod(dstBin.fileSystemRepresentation, 0755) != 0) {
+            [fm removeItemAtPath:tmpApp error:nil];
+            [failed addObject:slug];
+            continue;
+        }
         NSString *curVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
         if (!curVer.length) {
             NSDictionary *appPl = [NSDictionary dictionaryWithContentsOfFile:@"/Applications/Clackium.app/Contents/Info.plist"];
@@ -914,24 +939,8 @@ NSDictionary *CKWebAppRefreshAll(void) {
                 }
             }
         }
-        NSTask *cs = [NSTask new];
-        cs.executableURL = [NSURL fileURLWithPath:@"/usr/bin/codesign"];
-        cs.arguments = @[@"--force", @"--deep", @"--sign", @"-", tmpApp];
-        cs.standardOutput = [NSPipe pipe]; cs.standardError = [NSPipe pipe];
-        NSError *launchErr = nil;
-        if (![cs launchAndReturnError:&launchErr]) {
+        if (CKWebAppSign(tmpApp) && renamex_np(tmpApp.fileSystemRepresentation, ap.fileSystemRepresentation, RENAME_SWAP) == 0) {
             [fm removeItemAtPath:tmpApp error:nil];
-            [failed addObject:slug];
-            continue;
-        }
-        [cs waitUntilExit];
-        if (cs.terminationStatus != 0) {
-            [fm removeItemAtPath:tmpApp error:nil];
-            [failed addObject:slug];
-            continue;
-        }
-        NSError *repErr = nil;
-        if ([fm replaceItemAtURL:[NSURL fileURLWithPath:ap] withItemAtURL:[NSURL fileURLWithPath:tmpApp] backupItemName:nil options:0 resultingItemURL:nil error:&repErr]) {
             updated++;
         } else {
             [fm removeItemAtPath:tmpApp error:nil];

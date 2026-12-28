@@ -180,7 +180,7 @@ fn default_cookie_path(path: &str) -> String {
 }
 
 /// `domain_list` is a comma-separated list; empty matches nothing.
-fn in_domains(cookie_domain: &str, domain_list: &str) -> bool {
+pub fn in_domains(cookie_domain: &str, domain_list: &str) -> bool {
     let host = bare(cookie_domain);
     for item in domain_list.split(',') {
         let d = bare(item.trim());
@@ -671,6 +671,22 @@ impl CookieJar {
         out
     }
 
+    pub fn from_import(s: &str) -> Result<Vec<Cookie>, String> {
+        let start = s.trim_start();
+        if start.starts_with('[') || start.starts_with('{') {
+            return CookieJar::from_json(start);
+        }
+        for line in s.lines() {
+            if line.trim().is_empty() || (line.starts_with("#") && !line.starts_with("#HttpOnly_")) {
+                continue;
+            }
+            if line.split('\t').count() < 7 {
+                return Err("expected cookie JSON or a Netscape cookie file".to_string());
+            }
+        }
+        Ok(CookieJar::from_netscape(s))
+    }
+
     pub fn from_netscape(s: &str) -> Vec<Cookie> {
         let mut out: Vec<Cookie> = Vec::new();
         for raw in s.lines() {
@@ -950,4 +966,14 @@ mod merge_tests {
         assert!(String::from_utf8_lossy(&mode.stdout).starts_with("-rw-------"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+#[test]
+fn imports_cookie_arrays_wrappers_and_netscape_rows() {
+    let rows = "[{\"domain\":\"example.test\",\"name\":\"a\",\"value\":\"1\"}]";
+    assert_eq!(CookieJar::from_import(rows).unwrap().len(), 1);
+    assert_eq!(CookieJar::from_import(&format!("  {{\"cookies\":{}}}", rows)).unwrap().len(), 1);
+    assert_eq!(CookieJar::from_import("example.test\tFALSE\t/\tFALSE\t0\ta\t1").unwrap().len(), 1);
+    assert!(CookieJar::from_import("{}").is_err());
+    assert!(CookieJar::from_import("not a cookie file").is_err());
 }

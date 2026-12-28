@@ -110,13 +110,14 @@
   function apply(patch) {
     if (!patch) return;
     const prevDl = state.downloads || [];
+    const previousReload = tab()?.shieldNeedsReload && tab().id;
     for (const k of KEYS) if (patch[k] !== undefined) state[k] = patch[k];
     if (patch.downloads !== undefined) {
       const prevIds = new Set(prevDl.map((d) => d.id));
       const prevActiveIds = new Set(prevDl.filter((d) => d.state === 'active').map((d) => d.id));
       const list = state.downloads || [];
       const started = list.some((d) => d.state === 'active' && !prevActiveIds.has(d.id));
-      if (started) {
+      if (started && state.mode !== 'webapp') {
         ui.downloadsOpen = true;
         $('dl-tray').querySelector('.dl-list')?.scrollTo(0, 0);
       }
@@ -152,6 +153,11 @@
     }
     for (const k of MERGED) if (patch[k]) state[k] = { ...state[k], ...patch[k] };
     if (patch.bookmarkFeedback && mirror) showBookmarkPill(!!patch.bookmarkFeedback.added, patch.bookmarkFeedback.title || '');
+    if (patch.openedRequestForm && ui.modal === 'settings') closeOverlays();
+    if (ui.modal === 'install' && ui.install && (ui.install.tabId !== tab()?.id || ui.install.pageUrl !== pageUrl())) closeOverlays();
+    if (tab()?.shieldNeedsReload && previousReload !== tab().id) {
+      toast('Save your work, then reload to apply Shield changes.', 'warn');
+    }
     if (patch.toast) toast(patch.toast.message || patch.toast, patch.toast.kind);
     render();
   }
@@ -279,7 +285,7 @@
     closeCtxMenu();
     const wasOpen = ui.spot || ui.modal || ui.popover;
     if (ui.spot) { ui.spot = false; hide($('spot')); }
-    if (ui.modal) { ui.modal = null; ui.install = null; ui.editBm = null; hide($('modal')); }
+    if (ui.modal) { ui.homeDraft = null; ui.modal = null; ui.install = null; ui.editBm = null; hide($('modal')); }
     if (ui.popover) { ui.popover = null; ui.bmAddFolder = false; hide($('popover')); }
     if (ui.find && !keepFind) closeFind();
     if (wasOpen) { scrim(); syncOverlay(); render(); }
@@ -383,18 +389,15 @@
     $('star-btn').setAttribute('aria-pressed', String(bookmarked()));
 
     const host = pageHost();
-    const shieldOn = state.shield.enabled && !(t && t.shieldPaused);
-    const hostMatches = (h, list) => {
-      if (!h) return false;
-      const hl = h.toLowerCase();
-      return (list || []).some((p) => {
-        const pl = String(p || '').toLowerCase();
-        if (!pl) return false;
-        if (pl.startsWith('*.')) { const b = pl.slice(2); return hl === b || hl.endsWith('.' + b); }
-        return hl === pl || hl.endsWith('.' + pl);
-      });
-    };
-    const darkOn = state.darkMode.effectiveOn && !hostMatches(host, state.darkMode.disabledHosts);
+    const shieldOn = (state.shield.active ?? state.shield.enabled) && !t?.shieldPending && !t?.shieldPaused && !t?.shieldNeedsReload && !t?.shieldFailed;
+    const warning = t?.shieldNeedsReload ? 'Reload to apply Shield changes' : t?.shieldFailed || state.shield.status === 'failed' ? 'Shield rules failed' : '';
+    for (const id of ['d-shield', 'ab-shield']) {
+      $(id).classList.toggle('attention', !!warning);
+      $(id).title = warning || (state.shield.status === 'pending' ? 'Preparing Shield rules…' : 'Ad & Tracker Shield');
+      $(id).setAttribute('aria-label', $(id).title);
+    }
+    $('ab-downloads').classList.toggle('attention', state.downloads.some((d) => d.needsSave));
+    const darkOn = state.darkMode.effectiveOn && !darkSiteOff();
     setDot('d-shield', shieldOn);
     $('d-shield').querySelector('.count').textContent = shieldOn && t && t.blockedCount ? (t.blockedCount > 99 ? '99+' : String(t.blockedCount)) : '';
     setDot('d-dark', darkOn);
@@ -443,6 +446,10 @@
     ui.dlPulseKind = '';
   }
   function toggleDownloads() {
+    if (state.mode === 'webapp') {
+      if (ui.modal === 'downloads') closeOverlays(); else openModal('downloads');
+      return;
+    }
     ui.downloadsOpen = !ui.downloadsOpen;
     if (!ui.downloadsOpen && $('dl-tray').contains(document.activeElement)) $('d-downloads').focus();
     renderDownloads();
@@ -883,19 +890,38 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
   function fill(box, ...kids) {
     const a = document.activeElement;
     const key = a && box.contains(a) ? a.dataset.key : null;
+    const caret = key === 'homepage' ? [a.selectionStart, a.selectionEnd] : null;
     const scroll = box.querySelector('.body');
     const top = scroll ? scroll.scrollTop : 0;
     box.replaceChildren(...kids);
     const next = box.querySelector('.body');
     if (next) next.scrollTop = top;
-    if (key) { const el = box.querySelector(`[data-key="${CSS.escape(key)}"]`); if (el) el.focus(); }
+    if (key) {
+      const el = box.querySelector(`[data-key="${CSS.escape(key)}"]`);
+      el?.focus();
+      if (caret) el?.setSelectionRange(...caret);
+    }
   }
 
+  function matchingExceptions(host, list) {
+    const name = String(host || '').toLowerCase().replace(/^www\./, '');
+    return (list || []).filter((rule) => {
+      const domain = String(rule).trim().toLowerCase().replace(/^\*\./, '').replace(/^www\./, '');
+      return domain && (name === domain || name.endsWith('.' + domain));
+    });
+  }
+  function darkSiteOff() {
+    return tab()?.darkModeSiteOff ?? !!matchingExceptions(pageHost(), state.darkMode.disabledHosts).length;
+  }
   function setDark(payload) {
     if (mirror) {
       const d = state.darkMode, host = pageHost();
       if (payload.op === 'setMode') d.mode = payload.mode;
-      else d.disabledHosts = d.disabledHosts.includes(host) ? d.disabledHosts.filter((x) => x !== host) : [...d.disabledHosts, host];
+      else {
+        const rules = matchingExceptions(host, d.disabledHosts);
+        d.disabledHosts = rules.length ? d.disabledHosts.filter((x) => !rules.includes(x)) : [...d.disabledHosts, host];
+        for (const t of state.tabs) t.darkModeSiteOff = !!matchingExceptions(t.host, d.disabledHosts).length;
+      }
       d.effectiveOn = d.mode === 'on' || (d.mode === 'auto' && d.systemDark);
       render(); return;
     }
@@ -965,20 +991,31 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
     },
     shield() {
       const s = state.shield, host = pageHost(), t = tab();
+      const rules = matchingExceptions(host, s.disabledHosts);
+      const status = t?.shieldFailed ? 'Page script failed' : t?.shieldPending || s.status === 'pending' ? 'Preparing…'
+        : s.status === 'failed' ? (s.active ? 'Failed · previous rules active' : 'Failed · unprotected')
+        : s.enabled ? 'Active' : 'Off';
       return ['Ad & Tracker Shield', [
-        toggle('Shield', s.enabled, () => setShield({ op: 'toggleGlobal' })),
+        toggle('Shield', s.desiredEnabled ?? s.enabled, () => setShield({ op: 'toggleGlobal' })),
         toggle(host ? 'On ' + bare(host) : 'On this site', s.enabled && !(t && t.shieldPaused), () => setShield({ op: 'toggleSite', host }), !host || !s.enabled),
+        rules.length ? line('Site exceptions', rules.join(', ')) : null,
+        line('Rules', status),
+        t?.shieldNeedsReload ? h('div', { class: 'shield-notice' },
+          h('p', null, 'Save your work before reloading to apply Shield changes.'),
+          button('secondary', 'Reload page', () => { closeOverlays(); ACTIONS.reload(); }, t.loading || t.shieldPending || s.status === 'pending')) : null,
         line('Blocked on this page', (t && t.blockedCount) || 0),
         line('Native rules', Number(s.ruleCount || 0).toLocaleString('en-US'))
       ]];
     },
     darkmode() {
       const d = state.darkMode, host = pageHost();
+      const rules = matchingExceptions(host, d.disabledHosts);
       return ['Smart Dark Mode', [
         h('div', { class: 'seg', role: 'group', 'aria-label': 'Mode' }, [['auto', 'Auto'], ['on', 'Always On'], ['off', 'Off']].map(([mode, label]) =>
           h('button', { type: 'button', 'aria-pressed': String(d.mode === mode), 'data-key': 'm' + mode, on: { click: () => setDark({ op: 'setMode', mode }) } }, label))),
         d.mode === 'auto' ? line('macOS', d.systemDark ? 'Dark' : 'Light') : null,
-        toggle(host ? 'On ' + bare(host) : 'On this site', !((d.disabledHosts || []).some((p) => { const hl = (host || '').toLowerCase(); const pl = String(p || '').toLowerCase(); return pl.startsWith('*.') ? (hl === pl.slice(2) || hl.endsWith(pl.slice(1))) : (hl === pl || hl.endsWith('.' + pl)); })), () => setDark({ op: 'toggleSite', host }), !host || d.mode === 'off')
+        rules.length ? line('Enabling removes', rules.join(', ')) : null,
+        toggle(host ? 'On ' + bare(host) : 'On this site', !darkSiteOff(), () => setDark({ op: 'toggleSite', host }), !host || d.mode === 'off')
       ]];
     },
     webapps() {
@@ -1021,8 +1058,9 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
     const t = tab() || {};
     const a = t.installableApp || {};
     ui.install = {
+      tabId: t.id, pageUrl: url,
       name: a.name || t.title || bare(t.host), url: a.url || url, iconUrl: a.iconUrl || favOf(url, t.favicon) || '',
-      themeColor: a.themeColor || '', addToDock: true, openAfter: true, busy: false
+      scope: a.scope || '', fallbackIcons: a.fallbackIcons || [], themeColor: a.themeColor || '', addToDock: true, openAfter: true, busy: false
     };
     openModal('install');
   }
@@ -1048,11 +1086,11 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
     const submit = form.querySelector('.primary');
     submit.disabled = true;
     submit.textContent = 'Installing…';
-    const res = await call('native.webapp', { op: 'install', name, url: d.url, iconUrl: d.iconUrl, themeColor: d.themeColor, addToDock: d.addToDock, openAfter: d.openAfter });
+    const res = await call('native.webapp', { op: 'install', name, url: d.url, scope: d.scope, fallbackIcons: d.fallbackIcons, iconUrl: d.iconUrl, themeColor: d.themeColor, addToDock: d.addToDock, openAfter: d.openAfter });
     if (res) {
       closeOverlays();
       const t = tab();
-      if (t && t.installableApp) t.installableApp.installed = true;
+      if (t?.installableApp?.url === d.url) t.installableApp.installed = true;
       apply(res);
       toast(name + ' installed', 'success');
     } else if (ui.install === d) {
@@ -1079,7 +1117,7 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
       const d = state.darkMode;
       return [
         toggle('Compact sidebar', state.compact, () => toggleSidebarInPlace()),
-        toggle('Ad & Tracker Shield', state.shield.enabled, () => setShield({ op: 'toggleGlobal' })),
+        toggle('Ad & Tracker Shield', state.shield.desiredEnabled ?? state.shield.enabled, () => setShield({ op: 'toggleGlobal' })),
         line('Smart Dark Mode', h('div', { class: 'seg' }, [['auto', 'Auto'], ['on', 'On'], ['off', 'Off']].map(([mode, label]) =>
           h('button', { type: 'button', 'aria-pressed': String(d.mode === mode), 'data-key': 'g' + mode, on: { click: () => setDark({ op: 'setMode', mode }) } }, label)))),
         (() => {
@@ -1102,10 +1140,14 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
         line('Local Touch ID Passkeys', ((state.passwords && state.passwords.passkeys) || 0) + ' saved'),
         line('Saved Passwords (Zero-PIN)', ((state.passwords && state.passwords.count) || 0) + ' logins'),
         h('label', { class: 'field' }, 'Startup Homepage (blank = Start Page)',
-          h('input', { id: 'set-homepage', type: 'text', value: state.homepage || '', placeholder: 'Start Page (default) or https://…', 'data-key': 'homepage', on: { keydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); act('native.data', { op: 'setHomepage', homepage: e.target.value }); toast('Homepage saved', 'success'); } } } })),
+          h('input', { id: 'set-homepage', type: 'text', value: ui.homeDraft ?? state.homepage ?? '',
+            placeholder: 'Start Page (default) or https://…', 'data-key': 'homepage', on: {
+              input: (e) => { ui.homeDraft = e.target.value; },
+              keydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); saveHomepage(e.target.value); } }
+            } })),
         h('div', { class: 'actions start' },
-          button('secondary', 'Save Homepage', () => { const el = $('set-homepage'); act('native.data', { op: 'setHomepage', homepage: el ? el.value : '' }); toast('Homepage saved', 'success'); }),
-          button('secondary', 'Use Start Page', () => { const el = $('set-homepage'); if (el) el.value = ''; act('native.data', { op: 'setHomepage', homepage: '' }); toast('Start Page set as default', 'success'); })),
+          button('secondary', 'Save Homepage', () => saveHomepage($('set-homepage').value)),
+          button('secondary', 'Use Start Page', () => saveHomepage(''))),
         line('Version', state.version || '—')
       ];
     },
@@ -1209,7 +1251,7 @@ bookmarks() {
           button('secondary', 'Remind Later', () => setUpdate({ op: 'later', version: u.latest }), u.installing),
           button('secondary', 'Skip Version', () => setUpdate({ op: 'skip', version: u.latest }), u.installing)
         ] : button('secondary', 'Check for Updates', () => setUpdate({ op: 'check' }), u.checking)),
-        toggle('Auto-update', u.autoUpdate, () => setUpdate({ op: 'setAuto', auto: !state.update.autoUpdate }))
+        toggle('Automatically check for updates', u.autoUpdate, () => setUpdate({ op: 'setAuto', auto: !state.update.autoUpdate }))
       ];
     }
   };
@@ -1219,8 +1261,22 @@ bookmarks() {
     call('native.data', { op: 'setCompact', compact: state.compact });
   }
 
+  async function saveHomepage(homepage) {
+    const res = await act('native.data', { op: 'setHomepage', homepage });
+    if (!res) return;
+    ui.homeDraft = null;
+    render();
+    toast(homepage ? 'Homepage saved' : 'Start Page set as default', 'success');
+  }
+
   function renderModal() {
     const box = $('modal');
+    if (ui.modal === 'downloads') {
+      box.setAttribute('aria-label', 'Downloads');
+      if (box.querySelector('.dl-settings')) syncSettingsDownloads(box.querySelector('.dl-toolbar'), box.querySelector('.dl-settings'));
+      else fill(box, header('Downloads'), h('div', { class: 'body' }, SETTINGS.downloads()));
+      return;
+    }
     if (ui.modal === 'install') {
       const d = ui.install;
       box.setAttribute('aria-label', 'Install Web App');
@@ -1549,7 +1605,7 @@ bookmarks() {
       ui.downloadsOpen = !!p.downloadsOpen;
       if (p.downloadsOpen && !p.downloads) {
         rest.downloads = [
-          { id: 'd1', filename: 'Clackium-0.5.2-macos-arm64.zip', state: 'active', receivedBytes: 620000, totalBytes: 1450000, progress: 0.43, path: '/Downloads/Clackium-0.5.2-macos-arm64.zip' },
+          { id: 'd1', filename: 'Clackium-0.5.3-macos-arm64.zip', state: 'active', receivedBytes: 620000, totalBytes: 1450000, progress: 0.43, path: '/Downloads/Clackium-0.5.3-macos-arm64.zip' },
           { id: 'd3', filename: 'report.json', state: 'failed', error: 'Cannot create file', url: 'https://example.org/report.json' },
           { id: 'd2', filename: 'Tools.dmg', state: 'done', receivedBytes: 18400000, totalBytes: 18400000, progress: 1, path: '/Downloads/Tools.dmg' }        ];
       }

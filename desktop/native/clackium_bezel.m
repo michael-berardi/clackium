@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <signal.h>
 #include "bezel_platform.h"
 
 NS_ASSUME_NONNULL_BEGIN
@@ -85,7 +86,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKFallbackVersion = @"0.5.2";
+static NSString *const CKFallbackVersion = @"0.5.3";
 static NSString *CKCurrentVersion(void) {
     static NSString *cached = nil;
     static dispatch_once_t onceToken;
@@ -152,6 +153,89 @@ static NSString *CKDataDir(void) {
     NSString *env = NSProcessInfo.processInfo.environment[@"CLACKIUM_DATA_DIR"];
     if (env.length) return env;
     return [NSHomeDirectory() stringByAppendingPathComponent:@".local/share/clackium"];
+}
+
+// Each window is a process. Lock a stable sibling (the JSON inode is replaced
+// on publication), then replay just this window's edits against the latest file.
+static void CKEditProfile(NSString *path, Class type, id (^edit)(id current)) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES
+                   attributes:@{NSFilePosixPermissions: @(0700)} error:nil];
+    int fd;
+    do { fd = open([path stringByAppendingPathExtension:@"lock"].fileSystemRepresentation,
+                   O_CREAT | O_RDWR | O_EXLOCK | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) { NSLog(@"Could not lock %@: %s", path, strerror(errno)); return; }
+    @try {
+        id current = CKReadJSONFile(path);
+        if ([current isKindOfClass:type] || (!current && ![fm fileExistsAtPath:path])) {
+            CKWriteJSONFile(path, edit(current ?: [type new]));
+        } else {
+            NSLog(@"Could not read %@; leaving it unchanged", path);
+        }
+    } @finally { close(fd); }
+}
+
+static NSArray *CKCanonicalHosts(id values) {
+    NSMutableOrderedSet *hosts = [NSMutableOrderedSet new];
+    if ([values isKindOfClass:NSArray.class]) {
+        for (id value in values) {
+            NSString *host = [value isKindOfClass:NSString.class] ? CKShieldNormalizeHost(value) : nil;
+            if (host.length) [hosts addObject:host];
+        }
+    }
+    return hosts.array;
+}
+
+static NSArray *CKMergeMembership(NSArray *current, NSArray *before, NSArray *after) {
+    NSMutableOrderedSet *merged = [NSMutableOrderedSet orderedSetWithArray:current ?: @[]];
+    for (id item in before) if (![after containsObject:item]) [merged removeObject:item];
+    for (id item in after) if (![before containsObject:item]) [merged addObject:item];
+    return merged.array;
+}
+
+static BOOL CKProtectedDownload(NSDictionary *row) {
+    return [row[@"state"] isEqual:@"active"] || [row[@"needsSave"] boolValue];
+}
+
+static NSArray *CKRetainedDownloads(NSArray *rows) {
+    NSUInteger completed = 0;
+    NSMutableArray *kept = [NSMutableArray new];
+    for (NSDictionary *row in rows) {
+        if (CKProtectedDownload(row) || completed++ < 40) [kept addObject:row];
+    }
+    return kept;
+}
+
+// Bookmarks are keyed by URL, transfers by UUID. Never reinsert a stale row
+// deleted by a peer, or replace a peer's fields on an unrelated edit.
+static NSDictionary *CKIndexRows(NSArray *rows, NSString *key) {
+    NSMutableDictionary *map = [NSMutableDictionary new];
+    for (id row in rows) {
+        if ([row isKindOfClass:NSDictionary.class] && [row[key] isKindOfClass:NSString.class]) map[row[key]] = row;
+    }
+    return map;
+}
+
+static NSArray *CKMergeRows(NSArray *current, NSArray *before, NSArray *after, NSString *key) {
+    NSDictionary *old = CKIndexRows(before, key), *next = CKIndexRows(after, key);
+    NSMutableArray *merged = [NSMutableArray new];
+    for (NSDictionary *row in after) if (row[key] && !old[row[key]]) [merged addObject:row];
+    for (NSDictionary *row in current) {
+        if (![row isKindOfClass:NSDictionary.class] || !row[key]) continue;
+        NSDictionary *a = old[row[key]], *b = next[row[key]];
+        if (!a) { if (!b) [merged addObject:row]; continue; }
+        if (!b) {
+            // A stale completed row may have become protected in a peer window.
+            if ([key isEqual:@"id"] && CKProtectedDownload(row) && !CKProtectedDownload(a)) [merged addObject:row];
+            continue;
+        }
+        if ([a isEqual:b]) { [merged addObject:row]; continue; }
+        NSMutableDictionary *updated = [row mutableCopy];
+        for (NSString *field in a) if (!b[field]) [updated removeObjectForKey:field];
+        for (NSString *field in b) if (![b[field] isEqual:a[field]]) updated[field] = b[field];
+        [merged addObject:updated];
+    }
+    return merged;
 }
 
 static NSString *CKJarPath(void) {
@@ -573,6 +657,13 @@ typedef NS_ENUM(NSInteger, CKTabLifecycleState) {
 @property(nonatomic) double progress;
 @property(nonatomic) NSInteger blockedCount;
 @property(nonatomic) NSUInteger navGen;
+@property(nonatomic) NSUInteger committedGen;
+@property(nonatomic, copy, nullable) NSString *documentToken;
+@property(nonatomic) BOOL edited;
+@property(nonatomic) BOOL shieldNeedsReload;
+@property(nonatomic) BOOL documentShield;
+@property(nonatomic) NSUInteger loadingPolicy;
+@property(nonatomic, strong, nullable) NSURL *waitingForShield;
 @property(nonatomic) BOOL pageReady;
 @property(nonatomic) BOOL darkVeiled;
 @property(nonatomic, strong, nullable) NSDictionary *installableApp;
@@ -632,6 +723,9 @@ typedef NS_ENUM(NSInteger, CKTabLifecycleState) {
 @property(nonatomic, strong) NSMutableSet<NSString *> *shieldDisabledHosts;
 @property(nonatomic, strong, nullable) WKUserScript *cachedShieldScript;
 @property(nonatomic) NSUInteger shieldCompileGen;
+@property(nonatomic) NSUInteger shieldPolicyGen;
+@property(nonatomic, copy, nullable) NSSet<NSString *> *pendingShieldHosts;
+@property(nonatomic) BOOL hintRefreshScheduled;
 @property(nonatomic) BOOL shieldLastCompileFailed;
 @property(nonatomic, copy) NSString *darkModeSetting; // "auto" | "on" | "off"
 @property(nonatomic, strong) NSMutableSet<NSString *> *darkDisabledHosts;
@@ -645,7 +739,6 @@ typedef NS_ENUM(NSInteger, CKTabLifecycleState) {
 @property(nonatomic) BOOL bootFinishLogged;
 @property(nonatomic, strong, nullable) id winBecomeObserver;
 @property(nonatomic, strong, nullable) id winUpdateObserver;
-@property(nonatomic, copy, nullable) void (^onShieldReady)(void);
 
 @property(nonatomic, strong) NSMutableArray<NSDictionary *> *bookmarks;
 @property(nonatomic, strong) NSMutableArray<NSString *> *bookmarkFolders;
@@ -675,7 +768,11 @@ typedef NS_ENUM(NSInteger, CKTabLifecycleState) {
 @property(nonatomic, copy, nullable) NSString *pendingOpenURL;
 @property(nonatomic) BOOL privateMode;
 @property(nonatomic, copy) NSString *homepage;
-@property(nonatomic) BOOL dataLoaded;
+@property(nonatomic, copy) NSDictionary *lastSettings;
+@property(nonatomic, copy) NSArray *lastBookmarks;
+@property(nonatomic, copy) NSArray *lastFolders;
+@property(nonatomic, copy) NSArray *lastDownloads;
+@property(nonatomic) BOOL historyCleared;
 @property(nonatomic, strong) dispatch_queue_t ioQueue;
 @property(nonatomic, strong, nullable) NSTimer *settingsDebounceTimer;
 @property(nonatomic) BOOL tabEmitScheduled;
@@ -793,7 +890,9 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
         @"error": @"",
         @"status": @""
     } mutableCopy];
+    _lastBookmarks = _lastFolders = _lastDownloads = @[];
     [self loadPersistedData];
+    _lastSettings = [self settingsPatchSnapshot];
     return self;
 }
 
@@ -808,6 +907,15 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
     fflush(stderr);
 }
 
+- (NSString *)downloadsPath {
+    NSString *name = @"downloads.json";
+    if (self.selfWebApp) {
+        NSString *app = [self.selfWebApp[@"id"] isKindOfClass:NSString.class] ? self.selfWebApp[@"id"] : NSBundle.mainBundle.bundleIdentifier;
+        name = [NSString stringWithFormat:@"downloads-%@.json", app.lastPathComponent ?: @"webapp"];
+    }
+    return [CKDataDir() stringByAppendingPathComponent:name];
+}
+
 - (void)loadPersistedData {
     NSString *dir = CKDataDir();
     id s = CKReadJSONFile([dir stringByAppendingPathComponent:@"settings.json"]);
@@ -815,7 +923,7 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
         if (s[@"compact"] != nil) self.compactMode = [s[@"compact"] boolValue];
         if (s[@"shieldEnabled"] != nil) self.shieldEnabled = [s[@"shieldEnabled"] boolValue];
         if ([s[@"shieldDisabledHosts"] isKindOfClass:NSArray.class]) {
-            [self.shieldDisabledHosts addObjectsFromArray:s[@"shieldDisabledHosts"]];
+            [self.shieldDisabledHosts addObjectsFromArray:CKCanonicalHosts(s[@"shieldDisabledHosts"])];
         }
         if ([s[@"darkMode"] isKindOfClass:NSString.class]) {
             NSString *dm = s[@"darkMode"];
@@ -824,10 +932,10 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
             }
         }
         if ([s[@"darkDisabledHosts"] isKindOfClass:NSArray.class]) {
-            [self.darkDisabledHosts addObjectsFromArray:s[@"darkDisabledHosts"]];
+            [self.darkDisabledHosts addObjectsFromArray:CKCanonicalHosts(s[@"darkDisabledHosts"])];
         }
         if ([s[@"nativeDarkHosts"] isKindOfClass:NSArray.class]) {
-            [self.nativeDarkHosts addObjectsFromArray:s[@"nativeDarkHosts"]];
+            [self.nativeDarkHosts addObjectsFromArray:CKCanonicalHosts(s[@"nativeDarkHosts"])];
         }
         if ([s[@"homepage"] isKindOfClass:NSString.class]) {
             self.homepage = s[@"homepage"];
@@ -846,14 +954,17 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
     NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:CKJarPath() error:nil];
     self.lastJarMtime = [attrs.fileModificationDate timeIntervalSince1970];
 
-    // Never block first-draw parsing bookmarks/history on the main thread.
-    if (!self.selfWebApp) {
+    // Serialize the initial read before early user edits. Web apps retain their
+    // own download journal without importing browser bookmarks or history.
+    if (!self.selfWebApp || !self.privateMode) {
+        BOOL browser = !self.selfWebApp;
+        NSString *downloadsPath = [self downloadsPath];
         __weak CKBezelController *wself = self;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            id bm = CKReadJSONFile([dir stringByAppendingPathComponent:@"bookmarks.json"]);
-            id bf = CKReadJSONFile([dir stringByAppendingPathComponent:@"bookmark_folders.json"]);
-            id hi = CKReadJSONFile([dir stringByAppendingPathComponent:@"history.json"]);
-            id dl = CKReadJSONFile([dir stringByAppendingPathComponent:@"downloads.json"]);
+        dispatch_async(self.ioQueue, ^{
+            id bm = browser ? CKReadJSONFile([dir stringByAppendingPathComponent:@"bookmarks.json"]) : nil;
+            id bf = browser ? CKReadJSONFile([dir stringByAppendingPathComponent:@"bookmark_folders.json"]) : nil;
+            id hi = browser ? CKReadJSONFile([dir stringByAppendingPathComponent:@"history.json"]) : nil;
+            id dl = CKReadJSONFile(downloadsPath);
             NSDictionary *favs = CKFaviconCacheSnapshot();
             dispatch_async(dispatch_get_main_queue(), ^{
                 CKBezelController *st = wself;
@@ -877,10 +988,11 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
                         }
                     }
                 }
-                if ([hi isKindOfClass:NSArray.class]) {
+                if (!st.historyCleared && [hi isKindOfClass:NSArray.class]) {
                     [st.history addObjectsFromArray:hi];
                     if (st.history.count > 1000) [st.history removeObjectsInRange:NSMakeRange(1000, st.history.count - 1000)];
                 }
+                NSMutableSet *interrupted = [NSMutableSet new];
                 if ([dl isKindOfClass:NSArray.class]) {
                     NSMutableSet *seenD = [NSMutableSet new];
                     for (NSDictionary *x in st.downloads) if (x[@"id"]) [seenD addObject:x[@"id"]];
@@ -888,12 +1000,37 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
                         if (![it isKindOfClass:NSDictionary.class]) continue;
                         if (it[@"id"] && [seenD containsObject:it[@"id"]]) continue;
                         NSMutableDictionary *d = [it mutableCopy];
-                        if ([d[@"state"] isEqualToString:@"active"]) { d[@"state"] = @"failed"; if (![d[@"error"] isKindOfClass:NSString.class] || ![(NSString *)d[@"error"] length]) d[@"error"] = @"Interrupted when Clackium closed"; }
+                        pid_t owner = [d[@"ownerPid"] intValue];
+                        if ([d[@"state"] isEqual:@"active"] && (owner <= 0 || (kill(owner, 0) && errno == ESRCH))) {
+                            if (d[@"id"]) [interrupted addObject:d[@"id"]];
+                            d[@"state"] = @"failed";
+                            d[@"error"] = @"Interrupted when Clackium closed";
+                        }
                         [st.downloads addObject:d];
                     }
                 }
-                st.dataLoaded = YES;
-                [st cleanupUnreferencedDownloadStaging];
+                st.lastBookmarks = [st.bookmarks copy];
+                st.lastFolders = [st.bookmarkFolders copy];
+                [st trimDownloadsHistory];
+                st.lastDownloads = [[NSArray alloc] initWithArray:st.downloads copyItems:YES];
+                if (interrupted.count && !st.privateMode) {
+                    dispatch_async(st.ioQueue, ^{
+                        CKEditProfile(downloadsPath, NSArray.class, ^id(NSArray *current) {
+                            NSMutableArray *rows = [current mutableCopy];
+                            for (NSUInteger i = 0; i < rows.count; i++) {
+                                NSDictionary *row = rows[i];
+                                if (![row isKindOfClass:NSDictionary.class] || ![row[@"state"] isEqual:@"active"] ||
+                                    ![interrupted containsObject:row[@"id"]]) continue;
+                                NSMutableDictionary *failed = [row mutableCopy];
+                                failed[@"state"] = @"failed";
+                                failed[@"error"] = @"Interrupted when Clackium closed";
+                                rows[i] = failed;
+                            }
+                            return CKRetainedDownloads(rows);
+                        });
+                    });
+                }
+                if ([dl isKindOfClass:NSArray.class] && !st.privateMode) [st cleanupUnreferencedDownloadStaging];
                 [st syncPinnedFaviconHosts];
                 if (st.readyForEvents) {
                     [st emitPartialState:@{
@@ -936,24 +1073,30 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
 }
 
 - (void)saveSettingsSync {
-    NSString *path = [CKDataDir() stringByAppendingPathComponent:@"settings.json"];
-    NSDictionary *patch = [self settingsPatchSnapshot];
-    dispatch_sync(self.ioQueue, ^{
-        id existing = CKReadJSONFile(path);
-        NSMutableDictionary *s = [existing isKindOfClass:NSDictionary.class] ? [existing mutableCopy] : [NSMutableDictionary new];
-        [s addEntriesFromDictionary:patch];
-        CKWriteJSONFile(path, s);
-    });
+    [self saveSettings];
+    dispatch_sync(self.ioQueue, ^{}); // drain pending edits, even if settings are unchanged
 }
 
 - (void)saveSettings {
+    NSDictionary *before = self.lastSettings, *patch = [self settingsPatchSnapshot];
+    if ([before isEqual:patch]) return;
+    self.lastSettings = patch;
     NSString *path = [CKDataDir() stringByAppendingPathComponent:@"settings.json"];
-    NSDictionary *patch = [self settingsPatchSnapshot];
     dispatch_async(self.ioQueue, ^{
-        id existing = CKReadJSONFile(path);
-        NSMutableDictionary *s = [existing isKindOfClass:NSDictionary.class] ? [existing mutableCopy] : [NSMutableDictionary new];
-        [s addEntriesFromDictionary:patch];
-        CKWriteJSONFile(path, s);
+        CKEditProfile(path, NSDictionary.class, ^id(NSDictionary *current) {
+            NSMutableDictionary *settings = [current mutableCopy];
+            for (NSString *key in patch) {
+                if ([patch[key] isEqual:before[key]]) continue;
+                if ([patch[key] isKindOfClass:NSArray.class]) {
+                    NSArray *disk = CKCanonicalHosts(current[key]);
+                    NSArray *merged = CKMergeMembership(disk, before[key], patch[key]);
+                    if ([key isEqual:@"nativeDarkHosts"] && merged.count > 256)
+                        merged = [merged subarrayWithRange:NSMakeRange(merged.count - 256, 256)];
+                    settings[key] = merged;
+                } else settings[key] = patch[key];
+            }
+            return settings;
+        });
     });
 }
 
@@ -1030,17 +1173,25 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
 }
 
 - (void)saveBookmarks {
-    if (self.selfWebApp || self.privateMode || !self.dataLoaded) return;
-    NSString *path = [CKDataDir() stringByAppendingPathComponent:@"bookmarks.json"];
-    NSArray *snap = [self.bookmarks copy];
-    dispatch_async(self.ioQueue, ^{ CKWriteJSONFile(path, snap); });
+    if (self.selfWebApp || self.privateMode) return;
+    NSArray *before = self.lastBookmarks, *after = [self.bookmarks copy];
+    self.lastBookmarks = after;
+    dispatch_async(self.ioQueue, ^{
+        CKEditProfile([CKDataDir() stringByAppendingPathComponent:@"bookmarks.json"], NSArray.class, ^id(NSArray *current) {
+            return CKMergeRows(current, before, after, @"url");
+        });
+    });
 }
 
 - (void)saveBookmarkFolders {
-    if (self.selfWebApp || self.privateMode || !self.dataLoaded) return;
-    NSString *path = [CKDataDir() stringByAppendingPathComponent:@"bookmark_folders.json"];
-    NSArray *snap = [self.bookmarkFolders copy];
-    dispatch_async(self.ioQueue, ^{ CKWriteJSONFile(path, snap); });
+    if (self.selfWebApp || self.privateMode) return;
+    NSArray *before = self.lastFolders, *after = [self.bookmarkFolders copy];
+    self.lastFolders = after;
+    dispatch_async(self.ioQueue, ^{
+        CKEditProfile([CKDataDir() stringByAppendingPathComponent:@"bookmark_folders.json"], NSArray.class, ^id(NSArray *current) {
+            return CKMergeMembership(current, before, after);
+        });
+    });
 }
 
 - (void)syncPinnedFaviconHosts {
@@ -1295,11 +1446,18 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
     }
 }
 
-- (void)saveHistory {
-    if (self.selfWebApp || self.privateMode || !self.dataLoaded) return;
-    NSString *path = [CKDataDir() stringByAppendingPathComponent:@"history.json"];
-    NSArray *trimmed = self.history.count > 1000 ? [self.history subarrayWithRange:NSMakeRange(0, 1000)] : [self.history copy];
-    dispatch_async(self.ioQueue, ^{ CKWriteJSONFile(path, trimmed); });
+- (void)recordHistoryEntry:(NSDictionary * _Nullable)entry {
+    if (!entry) self.historyCleared = YES;
+    if (self.selfWebApp || self.privateMode) return;
+    dispatch_async(self.ioQueue, ^{
+        CKEditProfile([CKDataDir() stringByAppendingPathComponent:@"history.json"], NSArray.class, ^id(NSArray *current) {
+            if (!entry) return @[]; // explicit Clear, not a snapshot of a stale window
+            NSMutableArray *history = [current mutableCopy];
+            [history insertObject:entry atIndex:0];
+            if (history.count > 1000) [history removeObjectsInRange:NSMakeRange(1000, history.count - 1000)];
+            return history;
+        });
+    });
 }
 
 - (void)cleanupUnreferencedDownloadStaging {
@@ -1318,26 +1476,20 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
 }
 
 - (void)trimDownloadsHistory {
-    // Preserve ALL active and needsSave entries; trim only oldest finished/clearable records beyond 40.
-    NSInteger keptClearable = 0;
-    NSInteger maxTotal = 40;
-    NSMutableArray<NSMutableDictionary *> *out = [NSMutableArray new];
-    for (NSMutableDictionary *d in self.downloads) {
-        BOOL protectedRec = ([d[@"state"] isEqualToString:@"active"] || [d[@"needsSave"] boolValue]);
-        if (protectedRec) {
-            [out addObject:d];
-        } else if (out.count < (NSUInteger)maxTotal || keptClearable < 10) {
-            if (keptClearable < maxTotal) { [out addObject:d]; keptClearable++; }
-        }
-    }
-    [self.downloads setArray:out];
+    [self.downloads setArray:CKRetainedDownloads(self.downloads)];
 }
 
 - (void)saveDownloads {
-    if (self.selfWebApp || self.privateMode || !self.dataLoaded) return;
-    NSString *path = [CKDataDir() stringByAppendingPathComponent:@"downloads.json"];
-    NSArray *trimmed = self.downloads.count > 40 ? [self.downloads subarrayWithRange:NSMakeRange(0, 40)] : [self.downloads copy];
-    dispatch_async(self.ioQueue, ^{ CKWriteJSONFile(path, trimmed); });
+    [self trimDownloadsHistory];
+    if (self.privateMode) return;
+    NSString *path = [self downloadsPath];
+    NSArray *before = self.lastDownloads, *after = [[NSArray alloc] initWithArray:self.downloads copyItems:YES];
+    self.lastDownloads = after;
+    dispatch_async(self.ioQueue, ^{
+        CKEditProfile(path, NSArray.class, ^id(NSArray *current) {
+            return CKRetainedDownloads(CKMergeRows(current, before, after, @"id"));
+        });
+    });
 }
 
 - (BOOL)effectiveDarkModeGlobal {
@@ -1994,65 +2146,97 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
 
 // ---- Shield & Dark Mode Compilation ----
 
-- (void)applyShieldToTabs {
-    NSHashTable<WKUserContentController *> *seen = [NSHashTable weakObjectsHashTable];
-    for (CKBezelTab *t in self.tabs) {
-        WKUserContentController *ucc = t.webView.configuration.userContentController;
-        if (!ucc || [seen containsObject:ucc]) continue;
-        [seen addObject:ucc];
-        [ucc removeAllContentRuleLists];
-        if (self.shieldEnabled && self.shieldRuleList) [ucc addContentRuleList:self.shieldRuleList];
-        [self installUserScriptsOnController:ucc];
-    }
+- (void)applyShieldPolicyEnabled:(BOOL)targetEnabled disabledHosts:(NSSet<NSString *> *)targetDisabled {
+    NSUInteger gen = ++self.shieldCompileGen;
+    NSSet *hosts = [targetDisabled copy];
+    self.pendingShieldHosts = hosts;
+    void (^publish)(WKContentRuleList * _Nullable, NSError * _Nullable) = ^(WKContentRuleList *list, NSError *error) {
+        if (gen != self.shieldCompileGen) return;
+        BOOL ok = !targetEnabled || list != nil;
+        self.pendingShieldHosts = nil;
+        self.shieldLastCompileFailed = !ok;
+        self.shieldLookupDone = YES;
+        if (ok) {
+            // Publish the complete generation together on main. Existing page
+            // observers cannot be removed by changing future user scripts.
+            for (CKBezelTab *tab in self.tabs) {
+                NSString *host = tab.webView.URL.host;
+                if (!host.length || tab.waitingForShield) continue;
+                BOOL nowOn = targetEnabled && ![self host:host matchesDisabledSet:hosts];
+                tab.shieldNeedsReload = tab.documentShield != nowOn;
+            }
+            self.shieldPolicyGen = gen;
+            self.shieldEnabled = targetEnabled;
+            self.shieldDisabledHosts = [hosts mutableCopy];
+            self.shieldRuleList = list;
+            self.cachedShieldScript = list ? CKShieldUserScriptWithDisabledHosts(hosts) : nil;
+            for (WKUserContentController *ucc in self.controllerUsers.keyEnumerator.allObjects) {
+                [ucc removeAllContentRuleLists];
+                if (list) [ucc addContentRuleList:list];
+                [self installUserScriptsOnController:ucc];
+            }
+            [self saveSettings];
+        } else {
+            NSLog(@"Clackium Shield compile error: %@", error);
+            [self emitToast:self.shieldRuleList ? @"Shield change failed; previous rules retained" : @"Shield unavailable: browsing without protection" kind:@"error"];
+        }
+        [self logBoot:@"shield_ready"];
+        for (CKBezelTab *tab in [self.tabs copy]) {
+            if (tab.waitingForShield) [self loadBrowserURL:tab.waitingForShield inTab:tab];
+        }
+        [self emitPartialState:@{@"shield": [self shieldSnapshot], @"tabs": [self tabsSnapshot]}];
+    };
+    if (!targetEnabled) { publish(nil, nil); return; }
+    CKShieldCompileRuleList([hosts.allObjects sortedArrayUsingSelector:@selector(compare:)], publish);
 }
 
-- (void)applyShieldPolicyEnabled:(BOOL)targetEnabled disabledHosts:(NSSet<NSString *> *)targetDisabled done:(void (^ _Nullable)(BOOL applied))done {
-    self.shieldCompileGen++;
-    NSUInteger gen = self.shieldCompileGen;
-    NSSet<NSString *> *disabledSnapshot = [targetDisabled copy] ?: [NSSet set];
-    if (!targetEnabled) {
-        self.shieldEnabled = NO;
-        self.shieldDisabledHosts = [disabledSnapshot mutableCopy];
-        self.shieldLastCompileFailed = NO;
-        self.shieldLookupDone = YES;
-        [self applyShieldToTabs];
-        void (^cb)(void) = self.onShieldReady;
-        self.onShieldReady = nil;
-        if (cb) cb();
-        if (done) done(YES);
+// Browser-originated requests are GETs. Never clean signed, authentication,
+// return-target or ambiguous referral URLs, even when restored or opened directly.
+static BOOL CKProtectedNavigation(NSURL *url) {
+    if (url.user.length || url.password.length) return YES;
+    static NSRegularExpression *sensitive;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sensitive = [NSRegularExpression regularExpressionWithPattern:
+            @"(^|[./_-])(accounts?|login|log-in|sign-in|signin|auth[0-9]*|authorize|authentication|oauth[0-9]*|sso|saml|openid|callback|redirect|return|idp|session)([./_-]|$)"
+            options:NSRegularExpressionCaseInsensitive error:nil];
+    });
+    NSString *route = [NSString stringWithFormat:@"%@%@", url.host ?: @"", url.path ?: @""];
+    if ([sensitive firstMatchInString:route options:0 range:NSMakeRange(0, route.length)]) return YES;
+    for (NSURLQueryItem *item in [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO].queryItems) {
+        NSString *name = item.name.lowercaseString;
+        if ([name containsString:@"signature"] || [name containsString:@"token"] || [name containsString:@"redirect"] ||
+            [name containsString:@"return"] || [name hasPrefix:@"oauth"] || [name hasPrefix:@"saml"] ||
+            [name hasSuffix:@"_sig"] || [name hasSuffix:@"-sig"] ||
+            [@[@"sig", @"sign", @"signed", @"hmac", @"hash", @"expires", @"policy", @"key-pair-id", @"auth", @"code", @"state",
+               @"nonce", @"client_id", @"continue", @"next", @"callback"] containsObject:name]) return YES;
+    }
+    return NO;
+}
+
+- (NSURL *)cleanBrowserURL:(NSURL *)url {
+    if (!self.shieldRuleList || [self isShieldPausedForHost:url.host] || !url.query.length || CKProtectedNavigation(url)) return url;
+    return CKShieldStripURL(url);
+}
+
+- (void)loadBrowserURL:(NSURL *)url inTab:(CKBezelTab *)tab {
+    if (url.host.length && self.shieldEnabled && !self.shieldLookupDone) {
+        tab.waitingForShield = url;
         return;
     }
-    NSArray<NSString *> *disabled = [disabledSnapshot.allObjects sortedArrayUsingSelector:@selector(compare:)];
-    self.cachedShieldScript = CKShieldUserScriptWithDisabledHosts(disabledSnapshot);
-    CKShieldCompileRuleList(disabled, ^(WKContentRuleList * _Nullable list, NSError * _Nullable err) {
-        if (gen != self.shieldCompileGen) return;
-        self.shieldLookupDone = YES;
-        [self logBoot:@"shield_ready"];
-        BOOL ok = (list != nil);
-        if (ok) {
-            self.shieldLastCompileFailed = NO;
-            self.shieldEnabled = YES;
-            self.shieldDisabledHosts = [disabledSnapshot mutableCopy];
-            self.shieldRuleList = list;
-            [self applyShieldToTabs];
-        } else {
-            // Restore the last applied policy, including tabs opened during compilation.
-            self.cachedShieldScript = CKShieldUserScriptWithDisabledHosts(self.shieldDisabledHosts);
-            [self applyShieldToTabs];
-            self.shieldLastCompileFailed = YES;
-            if (err) NSLog(@"Clackium Shield compile error: %@", err);
-        }
-        void (^cb)(void) = self.onShieldReady;
-        self.onShieldReady = nil;
-        if (cb) cb();
-        if (done) done(ok);
-    });
+    tab.waitingForShield = nil;
+    [tab.webView loadRequest:[NSURLRequest requestWithURL:[self cleanBrowserURL:url]]];
 }
 
-- (void)rebuildShieldRules:(void (^ _Nullable)(void))done {
-    [self applyShieldPolicyEnabled:self.shieldEnabled disabledHosts:self.shieldDisabledHosts done:^(__unused BOOL applied) {
-        if (done) done();
-    }];
+- (void)toggleException:(NSString *)host inSet:(NSMutableSet<NSString *> *)hosts {
+    BOOL matched = NO;
+    for (NSString *pattern in hosts.allObjects) {
+        if ([self host:host matchesDisabledSet:[NSSet setWithObject:pattern]]) {
+            [hosts removeObject:pattern];
+            matched = YES;
+        }
+    }
+    if (!matched) [hosts addObject:host];
 }
 
 - (CKBezelTab * _Nullable)tabForWebView:(WKWebView * _Nullable)wv {
@@ -2128,6 +2312,10 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     static dispatch_once_t ctxOnce;
     dispatch_once(&ctxOnce, ^{
         NSString *ctxJS = @"(function(){if(window.__ckCtx)return;window.__ckCtx=1;"
+            @"var dirty=false;var edit=function(e){if(dirty||!e.isTrusted)return;dirty=true;"
+            @"try{window.webkit.messageHandlers.clackiumCtx.postMessage({edited:true});}catch(_){}};"
+            @"['beforeinput','input','change','paste','cut','drop'].forEach(function(k){window.addEventListener(k,edit,true)});"
+            @"window.addEventListener('pageshow',function(e){if(e.persisted&&dirty){dirty=false;edit(e)}},true);"
             @"var pick=function(e){var path=(e&&e.composedPath)?e.composedPath():[];var els=path.slice();"
             @"if(e&&typeof e.clientX==='number'&&document.elementsFromPoint){try{var pt=document.elementsFromPoint(e.clientX,e.clientY)||[];for(var j=0;j<pt.length;j++){if(els.indexOf(pt[j])<0)els.push(pt[j]);}}catch(_){}}"
             @"var link='',img='',media='';"
@@ -2158,10 +2346,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     [ucc removeAllUserScripts];
     [ucc addUserScript:ctxScript];
     [ucc addUserScript:hoverScript];
-    if (self.shieldEnabled) {
-        if (!self.cachedShieldScript) self.cachedShieldScript = CKShieldUserScriptWithDisabledHosts(self.shieldDisabledHosts);
-        [ucc addUserScript:self.cachedShieldScript];
-    }
+    if (self.cachedShieldScript) [ucc addUserScript:self.cachedShieldScript];
     [ucc addUserScript:CKDarkModeUserScriptWithConfig([self effectiveDarkModeGlobal], self.darkDisabledHosts, self.nativeDarkHosts)];
     [ucc addUserScript:CKWebAppDetectorUserScript()];
     [ucc addUserScript:CKPasskeyUserScript()];
@@ -2336,8 +2521,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     }
 
     if (loadImmediately && u && ![urlStr isEqualToString:@"about:blank"]) {
-        NSURL *clean = (self.shieldEnabled && ![self isShieldPausedForHost:u.host]) ? CKShieldStripURL(u) : u;
-        [wv loadRequest:[NSURLRequest requestWithURL:clean]];
+        [self loadBrowserURL:u inTab:tab];
     }
     if (select || !self.activeTabId) {
         [self selectTab:tab.tabId];
@@ -2413,7 +2597,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
 }
 
 - (BOOL)isTabEligibleForColdOrDiscard:(CKBezelTab *)tab {
-    if (!tab || tab.loading || [tab.tabId isEqualToString:self.activeTabId]) return NO;
+    if (!tab || tab.edited || tab.loading || [tab.tabId isEqualToString:self.activeTabId]) return NO;
     if (self.selfWebApp) return NO;
     if (@available(macOS 12.0, *)) {
         if (tab.webView && (tab.webView.cameraCaptureState != WKMediaCaptureStateNone ||
@@ -2641,8 +2825,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         }
     }
     if (!restored && u && ![tab.url isEqualToString:@"about:blank"]) {
-        NSURL *clean = (self.shieldEnabled && ![self isShieldPausedForHost:u.host]) ? CKShieldStripURL(u) : u;
-        [wv loadRequest:[NSURLRequest requestWithURL:clean]];
+        [self loadBrowserURL:u inTab:tab];
     }
 }
 
@@ -2801,7 +2984,6 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
             if (![nu isEqualToString:tab.url]) {
                 tab.url = nu;
                 tab.installableApp = nil;
-                tab.blockedCount = 0;
                 tab.hasMediaCapture = NO;
             }
         } else if ([keyPath isEqualToString:@"estimatedProgress"]) {
@@ -2814,6 +2996,27 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         }
         [self scheduleDeltaEmitForTab:tab];
     }
+}
+
+- (void)acceptDarkReport:(id)state tab:(CKBezelTab *)tab {
+    if (!tab.committedGen || tab.committedGen != tab.navGen || ![state isKindOfClass:NSString.class] || [state isEqual:@"pending"]) return;
+    NSString *host = CKShieldNormalizeHost(tab.webView.URL.host ?: @"");
+    BOOL native = [state isEqual:@"native-dark"];
+    if (!self.privateMode && host.length && (native || [state isEqual:@"themed"]) &&
+        native != [self.nativeDarkHosts containsObject:host]) {
+        if (native) [self.nativeDarkHosts addObject:host];
+        else [self.nativeDarkHosts removeObject:host];
+        [self scheduleSettingsSave];
+        if (!self.hintRefreshScheduled) {
+            self.hintRefreshScheduled = YES;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.hintRefreshScheduled = NO;
+                for (WKUserContentController *controller in self.controllerUsers.keyEnumerator.allObjects)
+                    [self installUserScriptsOnController:controller];
+            });
+        }
+    }
+    [self revealWebView:tab.webView expectedGen:tab.committedGen force:NO];
 }
 
 - (void)userContentController:(WKUserContentController *)ucc didReceiveScriptMessage:(WKScriptMessage *)message {
@@ -2829,6 +3032,12 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         if ([message.body isKindOfClass:NSDictionary.class] && [message.webView isKindOfClass:CKWebView.class]) {
             CKWebView *cw = (CKWebView *)message.webView;
             NSDictionary *d = (NSDictionary *)message.body;
+            if ([d[@"edited"] isEqual:@YES]) {
+                CKBezelTab *tab = [self tabForWebView:cw];
+                tab.edited = YES;
+                if (tab) [self scheduleDeltaEmitForTab:tab];
+                return;
+            }
             cw.ctxLinkURL = [d[@"link"] isKindOfClass:NSString.class] ? d[@"link"] : @"";
             cw.ctxImageURL = [d[@"img"] isKindOfClass:NSString.class] ? d[@"img"] : @"";
             cw.ctxMediaURL = [d[@"media"] isKindOfClass:NSString.class] ? d[@"media"] : @"";
@@ -2850,24 +3059,12 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         return;
     }
     if ([message.name isEqualToString:@"clackiumDarkMode"]) {
-        if (!message.frameInfo || !message.frameInfo.isMainFrame) return;
-        if ([message.body isKindOfClass:NSDictionary.class]) {
-            NSString *st = message.body[@"state"];
-            NSString *h = CKShieldNormalizeHost(message.frameInfo.securityOrigin.host ?: @"");
-            if (!self.privateMode && h.length && [st isKindOfClass:NSString.class]) {
-                if ([st isEqualToString:@"native-dark"] && ![self.nativeDarkHosts containsObject:h]) {
-                    [self.nativeDarkHosts addObject:h];
-                    [self scheduleSettingsSave];
-                } else if ([st isEqualToString:@"themed"] && [self.nativeDarkHosts containsObject:h]) {
-                    [self.nativeDarkHosts removeObject:h];
-                    [self scheduleSettingsSave];
-                }
-            }
-            if ([st isKindOfClass:NSString.class] && ![st isEqualToString:@"pending"]) {
-                CKBezelTab *dt = [self tabForWebView:message.webView];
-                [self revealWebView:message.webView expectedGen:dt ? dt.navGen : 0 force:(dt == nil)];
-            }
-        }
+        if (!message.frameInfo.isMainFrame || ![message.body isKindOfClass:NSDictionary.class]) return;
+        CKBezelTab *tab = [self tabForWebView:message.webView];
+        NSString *host = CKShieldNormalizeHost(message.frameInfo.securityOrigin.host ?: @"");
+        if (!tab.documentToken || ![tab.documentToken isEqual:message.body[@"documentToken"]] ||
+            ![host isEqual:message.body[@"host"]] || ![host isEqual:CKShieldNormalizeHost(tab.webView.URL.host ?: @"")]) return;
+        [self acceptDarkReport:message.body[@"state"] tab:tab];
         return;
     }
 
@@ -2891,6 +3088,15 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         NSString *host = so.host.lowercaseString ?: @"";
         if (!host.length || !([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"])) return;
         NSDictionary *raw = (NSDictionary *)message.body;
+        if (![raw[@"currentUrl"] isEqual:tab.webView.URL.absoluteString] || ![host isEqual:tab.webView.URL.host.lowercaseString]) return;
+        NSMutableArray *fallbackIcons = [NSMutableArray new];
+        if ([raw[@"fallbackIcons"] isKindOfClass:NSArray.class]) {
+            for (id icon in raw[@"fallbackIcons"]) {
+                if ([icon isKindOfClass:NSString.class] && [icon length] <= 2048 &&
+                    ([icon hasPrefix:@"https://"] || [icon hasPrefix:@"http://"])) [fallbackIcons addObject:icon];
+                if (fallbackIcons.count >= 6) break;
+            }
+        }
         NSString *orig = [NSString stringWithFormat:@"%@://%@%@", scheme, host, (so.port > 0 && so.port != ([scheme isEqualToString:@"https"] ? 443 : 80)) ? [NSString stringWithFormat:@":%ld", (long)so.port] : @""];
         NSString *candUrl = [raw[@"url"] isKindOfClass:NSString.class] ? raw[@"url"] : @"";
         NSURL *cu = candUrl.length ? [NSURL URLWithString:candUrl] : nil;
@@ -2916,6 +3122,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
             @"scope": safeScope,
             @"host": host,
             @"iconUrl": iconCandidate,
+            @"fallbackIcons": fallbackIcons,
             @"themeColor": safeTheme,
             @"installable": @(installable),
             @"installed": @(alreadyInstalled)
@@ -3027,20 +3234,10 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         return;
     }
 
-    NSString *urlLow = u.absoluteString.lowercaseString ?: @"";
-    BOOL isAuthOrRedirect = ([urlLow containsString:@"accounts.google.com"] ||
-                             [urlLow containsString:@"appleid.apple.com"] ||
-                             [urlLow containsString:@"login.microsoftonline.com"] ||
-                             [urlLow containsString:@"://t.co/"] ||
-                             [urlLow containsString:@"/oauth"] ||
-                             [urlLow containsString:@"/login"] ||
-                             [urlLow containsString:@"/signin"] ||
-                             [urlLow containsString:@"/auth"]);
-
     // In Standalone Web App mode, route clicked non-auth external main-frame links to main Clackium;
     // let !action.targetFrame requests reach createWebViewWithConfiguration so OAuth & sized popups stay intact!
     BOOL waExternal = (self.selfWebApp && isWebScheme && ![self isSameWebAppFamily:u] &&
-                       action.targetFrame != nil && action.targetFrame.isMainFrame && action.navigationType == WKNavigationTypeLinkActivated && !isAuthOrRedirect);
+                       action.targetFrame != nil && action.targetFrame.isMainFrame && action.navigationType == WKNavigationTypeLinkActivated && !CKProtectedNavigation(u));
     if (waExternal) {
         decisionHandler(WKNavigationActionPolicyCancel);
         [self openURLInMainClackium:u.absoluteString];
@@ -3048,12 +3245,10 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     }
 
     // Strip tracking params ONLY on fresh GET main-frame navigations (never Back/Forward, Reload, POST, popups, or auth/redirect URLs)
-    NSString *method = action.request.HTTPMethod.uppercaseString ?: @"GET";
     BOOL isPopup = (webView.window && [self.popupWindows containsObject:webView.window]);
-    BOOL isBackOrReload = (action.navigationType == WKNavigationTypeBackForward || action.navigationType == WKNavigationTypeReload);
-    if (self.shieldEnabled && action.targetFrame.isMainFrame && isWebScheme && !isPopup && !isBackOrReload &&
-        [method isEqualToString:@"GET"] && !isAuthOrRedirect && ![self isShieldPausedForHost:u.host]) {
-        NSURL *clean = CKShieldStripURL(u);
+    if (action.targetFrame.isMainFrame && isWebScheme && !isPopup && action.navigationType == WKNavigationTypeLinkActivated &&
+        [action.request.HTTPMethod.uppercaseString isEqual:@"GET"]) {
+        NSURL *clean = [self cleanBrowserURL:u];
         if (clean && ![clean.absoluteString isEqualToString:u.absoluteString]) {
             NSMutableURLRequest *mut = [action.request mutableCopy];
             mut.URL = clean;
@@ -3088,6 +3283,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     if (webView == [self activeTab].webView) [self hideLinkPreviewAnimated:NO];
     // Drop opaque white backing immediately before WebKit swaps documents/processes so only the native gray glass shows.
     CKBezelTab *tab = [self tabForWebView:webView];
+    tab.loadingPolicy = self.shieldPolicyGen;
     BOOL fromBlank = (!tab || !tab.pageReady || !webView.URL || [webView.URL.absoluteString isEqualToString:@"about:blank"]);
     [self beginNavigationVeilForWebView:webView hideContent:fromBlank scheduleSafety:NO];
 }
@@ -3100,6 +3296,12 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     }
     CKBezelTab *commitTab = [self tabForWebView:webView];
     if (commitTab) {
+        commitTab.edited = NO;
+        commitTab.blockedCount = 0;
+        commitTab.installableApp = nil;
+        commitTab.shieldNeedsReload = webView.URL.host.length && commitTab.loadingPolicy != self.shieldPolicyGen;
+        commitTab.documentShield = self.shieldRuleList && ![self isShieldPausedForHost:webView.URL.host];
+        [self scheduleDeltaEmitForTab:commitTab];
         // URL KVO may already have replaced tab.url with the destination.
         NSString *host = CKFaviconNormalizeHost(webView.URL.host);
         NSString *cachedFav = host.length ? CKFaviconCachedForHost(host) : nil;
@@ -3110,7 +3312,19 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     }
     BOOL active = [self isDarkActiveForHost:webView.URL.host];
     [self beginNavigationVeilForWebView:webView hideContent:YES scheduleSafety:YES];
-    [webView evaluateJavaScript:CKDarkModeToggleJS(active) completionHandler:nil];
+    // Bind only a token read from the committed top document. Reports may
+    // precede the callback, so sample its current state in the same evaluation.
+    NSUInteger gen = commitTab.navGen;
+    commitTab.documentToken = nil;
+    NSString *script = [CKDarkModeToggleJS(active) stringByAppendingString:
+        @";[window.__clackiumDark?.documentToken, window.__clackiumDark?.state]"];
+    [webView evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
+        if (error || commitTab.webView != webView || commitTab.navGen != gen || ![result isKindOfClass:NSArray.class] ||
+            [result count] != 2 || ![result[0] isKindOfClass:NSString.class]) return;
+        commitTab.committedGen = gen;
+        commitTab.documentToken = result[0];
+        [self acceptDarkReport:result[1] tab:commitTab];
+    }];
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(null_unspecified WKNavigation *)navigation {
@@ -3149,7 +3363,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         };
         [self.history insertObject:histEntry atIndex:0];
         if (self.history.count > 1000) [self.history removeLastObject];
-        [self saveHistory];
+        [self recordHistoryEntry:histEntry];
     }
 
     if (u.host.length && ([u.scheme.lowercaseString isEqualToString:@"https"] || [u.scheme.lowercaseString isEqualToString:@"http"])) {
@@ -3791,6 +4005,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         @"saveAs": @(saveAsFlag),
         @"referer": refUrl,
         @"state": @"active",
+        @"ownerPid": @(getpid()),
         @"path": stagedPath,
         @"stagingDir": stagingDir,
         @"receivedBytes": @0,
@@ -3871,10 +4086,12 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         @"blockedCount": @(t.blockedCount),
         @"discarded": @(t.lifecycleState == CKTabStateDiscarded),
         @"shieldPaused": @([self isShieldPausedForHost:host]),
+        @"shieldNeedsReload": @(t.shieldNeedsReload),
+        @"edited": @(t.edited),
         @"darkModeActive": @([self isDarkActiveForHost:host]),
-        @"darkModeSiteOff": @(host.length && [self.darkDisabledHosts containsObject:CKShieldNormalizeHost(host) ?: @""])
+        @"darkModeSiteOff": @(host.length && [self host:host matchesDisabledSet:self.darkDisabledHosts])
     } mutableCopy];
-    if (t.installableApp) d[@"installableApp"] = t.installableApp;
+    d[@"installableApp"] = t.installableApp ?: NSNull.null;
     return d;
 }
 
@@ -3917,7 +4134,10 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
 - (NSDictionary *)shieldSnapshot {
     return @{
         @"enabled": @(self.shieldEnabled),
-        @"ruleCount": @(CKShieldRuleCount()),
+        @"desiredEnabled": @(self.pendingShieldHosts != nil || self.shieldEnabled),
+        @"active": @(self.shieldRuleList != nil),
+        @"status": self.pendingShieldHosts ? @"pending" : self.shieldLastCompileFailed ? @"failed" : self.shieldRuleList ? @"active" : @"off",
+        @"ruleCount": @(self.shieldRuleList ? CKShieldRuleCount() + self.shieldDisabledHosts.count : 0),
         @"disabledHosts": [self.shieldDisabledHosts.allObjects sortedArrayUsingSelector:@selector(compare:)]
     };
 }
@@ -4073,8 +4293,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         only.progress = 0.12;
         NSURL *u = [NSURL URLWithString:resolved];
         if (u) {
-            NSURL *clean = (self.shieldEnabled && ![self isShieldPausedForHost:u.host]) ? CKShieldStripURL(u) : u;
-            [only.webView loadRequest:[NSURLRequest requestWithURL:clean]];
+            [self loadBrowserURL:u inTab:only];
         }
         [self selectTab:only.tabId];
     } else {
@@ -4250,7 +4469,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
 - (void)prewarmShieldAndBoot {
     // Kick off shared Shield DFA lookup at t = 0 ms, in parallel with NSWindow & chrome WebView creation.
     if (self.shieldEnabled) {
-        [self rebuildShieldRules:nil];
+        [self applyShieldPolicyEnabled:YES disabledHosts:self.shieldDisabledHosts];
     } else {
         self.shieldLookupDone = YES;
     }
@@ -4304,21 +4523,11 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
                 [wself prefetchBookmarkFavicons];
             });
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                [wself runUpdateCheckForce:NO ticket:0];
+                if ([wself.updateState[@"autoUpdate"] boolValue]) [wself runUpdateCheckForce:NO ticket:0];
             });
         }
     };
-    void (^afterCookies)(void) = ^{
-        CKBezelController *st = wself;
-        if (!st) return;
-        if (st.shieldLookupDone) {
-            openInitial();
-        } else {
-            // Wait at most 25 ms for the already-in-flight shared DFA lookup; attach asynchronously if cold-compiling.
-            st.onShieldReady = openInitial;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_MSEC)), dispatch_get_main_queue(), openInitial);
-        }
-    };
+    // Chrome and blank pages need not wait. loadBrowserURL gates every cold remote load.
     if (jarNeedsImport && !isStartPage) {
         [self importCookiesForPriorityHost:host overwriting:YES done:^{
             CKBezelController *st = wself;
@@ -4336,10 +4545,10 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
                     }];
                 });
             }
-            afterCookies();
+            openInitial();
         }];
     } else {
-        afterCookies();
+        openInitial();
         if (jarNeedsImport && isStartPage) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 [wself importCookiesOverwriting:YES done:^{
@@ -4493,14 +4702,13 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
             BOOL fromBlank = (!t.url.length || [t.url isEqualToString:@"about:blank"] || !t.pageReady);
             t.url = resolved;
             t.installableApp = nil;
-            t.blockedCount = 0;
             NSURL *u = [NSURL URLWithString:resolved];
-            if (u && ![resolved isEqualToString:@"about:blank"]) {
+            if (u) {
+                if ([resolved isEqual:@"about:blank"]) t.title = @"New Tab";
                 t.loading = YES;
                 t.progress = 0.08;
                 [self beginNavigationVeilForWebView:t.webView hideContent:fromBlank scheduleSafety:NO];
-                NSURL *clean = (self.shieldEnabled && ![self isShieldPausedForHost:u.host]) ? CKShieldStripURL(u) : u;
-                [t.webView loadRequest:[NSURLRequest requestWithURL:clean]];
+                [self loadBrowserURL:u inTab:t];
             }
         } else if ([op isEqualToString:@"back"]) {
             if (t.webView.canGoBack) [t.webView goBack];
@@ -4509,6 +4717,11 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         } else if ([op isEqualToString:@"reload"]) {
             [t.webView reload];
         } else if ([op isEqualToString:@"stop"]) {
+            if (t.waitingForShield) {
+                t.waitingForShield = nil;
+                t.loading = NO;
+                t.url = t.webView.URL.absoluteString ?: @"about:blank";
+            }
             [t.webView stopLoading];
         }
         return CKDupJSON(@{@"tabs": [self tabsSnapshot], @"activeTabId": self.activeTabId ?: @""});
@@ -4516,47 +4729,16 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
 
     if ([cmd isEqualToString:@"native.shield"]) {
         NSString *op = p[@"op"] ?: @"";
-        if ([op isEqualToString:@"toggleGlobal"]) {
-            CKBezelTab *originTab = [self activeTab];
-            NSString *originTabId = originTab.tabId;
-            NSUInteger originGen = originTab ? originTab.navGen : 0;
-            BOOL nextEnabled = !self.shieldEnabled;
-            [self applyShieldPolicyEnabled:nextEnabled disabledHosts:self.shieldDisabledHosts done:^(BOOL applied) {
-                if (!applied) {
-                    [self emitToast:@"Could not apply Shield rules" kind:@"error"];
-                } else {
-                    [self saveSettings];
-                    CKBezelTab *tNow = [self tabWithId:originTabId];
-                    if (tNow && tNow.navGen == originGen && tNow.url.length && ![tNow.url isEqualToString:@"about:blank"]) [tNow.webView reload];
-                }
-                [self emitPartialState:@{@"shield": [self shieldSnapshot], @"tabs": [self tabsSnapshot]}];
-            }];
-        } else if ([op isEqualToString:@"toggleSite"]) {
-            CKBezelTab *originTab = [self activeTab];
-            NSString *originTabId = originTab.tabId;
-            NSUInteger originGen = originTab ? originTab.navGen : 0;
-            NSString *h = CKShieldNormalizeHost(p[@"host"] ?: [NSURL URLWithString:originTab.url ?: @""].host ?: @"");
+        NSSet *desired = self.pendingShieldHosts ?: self.shieldDisabledHosts;
+        BOOL enabled = self.pendingShieldHosts != nil || self.shieldEnabled;
+        if ([op isEqual:@"toggleGlobal"]) {
+            [self applyShieldPolicyEnabled:!enabled disabledHosts:desired];
+        } else if ([op isEqual:@"toggleSite"]) {
+            NSString *h = CKShieldNormalizeHost(p[@"host"] ?: [NSURL URLWithString:[self activeTab].url ?: @""].host ?: @"");
             if (h.length) {
-                NSMutableSet<NSString *> *nextHosts = [self.shieldDisabledHosts mutableCopy];
-                NSMutableArray<NSString *> *matching = [NSMutableArray array];
-                for (NSString *pat in nextHosts) {
-                    if ([self host:h matchesDisabledSet:[NSSet setWithObject:pat]]) [matching addObject:pat];
-                }
-                if (matching.count > 0) {
-                    for (NSString *pat in matching) [nextHosts removeObject:pat];
-                } else {
-                    [nextHosts addObject:h];
-                }
-                [self applyShieldPolicyEnabled:self.shieldEnabled disabledHosts:nextHosts done:^(BOOL applied) {
-                    if (!applied) {
-                        [self emitToast:@"Could not update site Shield policy" kind:@"error"];
-                    } else {
-                        [self saveSettings];
-                        CKBezelTab *tNow = [self tabWithId:originTabId];
-                        if (tNow && tNow.navGen == originGen) [tNow.webView reload];
-                    }
-                    [self emitPartialState:@{@"shield": [self shieldSnapshot], @"tabs": [self tabsSnapshot]}];
-                }];
+                NSMutableSet *hosts = [desired mutableCopy];
+                [self toggleException:h inSet:hosts];
+                [self applyShieldPolicyEnabled:enabled disabledHosts:hosts];
             }
         }
         return CKDupJSON(@{@"shield": [self shieldSnapshot], @"tabs": [self tabsSnapshot]});
@@ -4574,8 +4756,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         } else if ([op isEqualToString:@"toggleSite"]) {
             NSString *h = CKShieldNormalizeHost(p[@"host"] ?: [NSURL URLWithString:[self activeTab].url ?: @""].host ?: @"");
             if (h.length) {
-                if ([self.darkDisabledHosts containsObject:h]) [self.darkDisabledHosts removeObject:h];
-                else [self.darkDisabledHosts addObject:h];
+                [self toggleException:h inSet:self.darkDisabledHosts];
                 [self saveSettings];
                 [self refreshDarkModeAcrossTabs];
             }
@@ -4705,9 +4886,11 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
             uint64_t ticket = bezel_ipc_defer();
             NSMutableDictionary *opts = [p mutableCopy];
             CKBezelTab *t = [self activeTab];
+            NSUInteger installGen = t.navGen;
             if (![opts[@"url"] length] && t.url.length) opts[@"url"] = t.url;
             if (![opts[@"name"] length] && t.title.length) opts[@"name"] = t.title;
             if (![opts[@"iconUrl"] length] && t.installableApp[@"iconUrl"]) opts[@"iconUrl"] = t.installableApp[@"iconUrl"];
+            if (![opts[@"scope"] length] && t.installableApp[@"scope"]) opts[@"scope"] = t.installableApp[@"scope"];
             if (!opts[@"fallbackIcons"] && t.installableApp[@"fallbackIcons"]) opts[@"fallbackIcons"] = t.installableApp[@"fallbackIcons"];
             if (![opts[@"themeColor"] length] && t.installableApp[@"themeColor"]) opts[@"themeColor"] = t.installableApp[@"themeColor"];
 
@@ -4715,7 +4898,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
                 NSDictionary *res = CKWebAppInstallSync(opts);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if ([res[@"ok"] boolValue]) {
-                        if (t && t.installableApp) {
+                        if (t.navGen == installGen && [t.installableApp[@"url"] isEqual:opts[@"url"]]) {
                             NSMutableDictionary *upd = [t.installableApp mutableCopy];
                             upd[@"installed"] = @YES;
                             t.installableApp = upd;
@@ -4909,7 +5092,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         }
         if ([op isEqualToString:@"clearHistory"]) {
             [self.history removeAllObjects];
-            [self saveHistory];
+            [self recordHistoryEntry:nil];
             [self emitPartialState:@{@"history": @[]}];
             return CKDupJSON(@{@"ok": @YES});
         }
@@ -5096,8 +5279,6 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
                 CKBezelController *st = wself;
                 if (!st) return;
                 [st recordWindowFrame];
-                [st saveBookmarks];
-                [st saveHistory];
                 [st saveSettingsSync];
             }, ^(NSString *errMsg) {
                 CKBezelController *st = wself;
@@ -5146,6 +5327,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
             NSDictionary *st = CKPasskeyProvisioningStatus();
             if (![st[@"entitled"] boolValue]) {
                 [self createTabWithURL:@"https://developer.apple.com/contact/request/macos-browsers-passkeys/" select:YES];
+                [self emitPartialState:@{@"tabs": [self tabsSnapshot], @"activeTabId": self.activeTabId ?: @"", @"openedRequestForm": @YES}];
                 return CKDupJSON(@{@"ok": @YES, @"openedRequestForm": @YES, @"passwords": @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount()), @"icloud": st}});
             }
             if ([st[@"authState"] isEqualToString:@"denied"]) {
@@ -5275,16 +5457,19 @@ int bezel_app_start(void) {
         bezel_menu_add("File", "install-webapp", "Install Site as Web App...", "Cmd+Shift+A");
         bezel_menu_add("Bookmarks", "bookmark", "Bookmark This Page", "Cmd+D");
         bezel_menu_add("View", "toggle-sidebar", "Toggle Compact Sidebar", "Cmd+\\");
-        bezel_menu_add("View", "downloads", "Downloads", "Cmd+Shift+J");
         bezel_menu_add("View", "toggle-qa", "Headless QA Runner", "Cmd+Shift+Q");
     } else {
         bezel_menu_add("File", "close-window", "Close Window", "Cmd+W");
     }
+    bezel_menu_add("View", "downloads", "Downloads", "Cmd+Shift+J");
     bezel_menu_add("Edit", "find", "Find in Page...", "Cmd+F");
     bezel_menu_add("Edit", "autofill-icloud-passwords", "AutoFill from iCloud Passwords...", "Cmd+Shift+\\");
     CKSetPasskeyOpenURLHandler(^(NSString *url) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (gCtrl && !gCtrl.selfWebApp) [gCtrl createTabWithURL:url select:YES];
+            if (gCtrl && !gCtrl.selfWebApp) {
+                [gCtrl createTabWithURL:url select:YES];
+                [gCtrl emitPartialState:@{@"tabs": [gCtrl tabsSnapshot], @"activeTabId": gCtrl.activeTabId ?: @"", @"openedRequestForm": @YES}];
+            }
             else [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]];
         });
     });
@@ -5366,8 +5551,6 @@ void bezel_app_shutdown(void) {
         [gCtrl recordWindowFrame];
         [gCtrl.settingsDebounceTimer invalidate];
         gCtrl.settingsDebounceTimer = nil;
-        [gCtrl saveBookmarks];
-        [gCtrl saveHistory];
         [gCtrl saveSettingsSync];
         for (CKBezelTab *tab in [gCtrl.tabs copy]) {
             [gCtrl teardownWebViewForTab:tab];
