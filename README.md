@@ -12,7 +12,7 @@ Automated QA, site crawls, and AI agents normally burn 1.5 GB of disk and hundre
 
 Measured on Apple silicon (December 28, 2026) via `bench/run_bench.sh` against stock Google Chrome (`--headless=new`, local fixtures, median of 5 runs):
 
-| Workload | Clackium 0.5.0 | Headless Chrome | Advantage |
+| Workload | Clackium 0.5.1 | Headless Chrome | Advantage |
 |---|---:|---:|---:|
 | Size on disk | **2.6 MB** (1.4 MB CLI + 1.2 MB UI) | 1.5 GB | **575× smaller** |
 | Cold 1280×720 PNG (JS on) | **324 ms** (30.1 MiB) | 620 ms (64.3 MiB) | **1.9× faster, 53% less RAM** |

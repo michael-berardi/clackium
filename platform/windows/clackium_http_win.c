@@ -398,12 +398,12 @@ static BOOL CALLBACK winhttp_init_once(PINIT_ONCE once, PVOID param, PVOID *ctx)
     (void)once; (void)param; (void)ctx;
     InitializeCriticalSection(&g_pool_cs);
     memset(g_pool, 0, sizeof(g_pool));
-    g_session = WinHttpOpen(L"Clackium/0.5.0",
+    g_session = WinHttpOpen(L"Clackium/0.5.1",
                             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                             WINHTTP_NO_PROXY_NAME,
                             WINHTTP_NO_PROXY_BYPASS, 0);
     if (!g_session) {
-        g_session = WinHttpOpen(L"Clackium/0.5.0",
+        g_session = WinHttpOpen(L"Clackium/0.5.1",
                                 WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                 WINHTTP_NO_PROXY_NAME,
                                 WINHTTP_NO_PROXY_BYPASS, 0);

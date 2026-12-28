@@ -60,7 +60,7 @@
 
 #include "bezel_platform.h"
 
-#define CLACKIUM_VERSION "0.5.0"
+#define CLACKIUM_VERSION "0.5.1"
 #define CLACKIUM_DEFAULT_REPO "michael-berardi/clackium"
 #define CK_MAX_TABS 64
 #define CK_MAX_HOSTS 128

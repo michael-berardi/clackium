@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.1 — 2026-12-28
+
+Audited Smart Dark Mode and Ad Shield across 318 live websites and resolved rendering, contrast, ad-blocking, lifecycle, Metal, headless, and UI bugs across macOS and Windows.
+
+### Smart Dark Mode (macOS & Windows)
+- Fixed native-dark misclassification on bright sites (`yahoo.com`, `hubspot.com`, `tumblr.com` subdomains, and pages with full-viewport translucent cookie/modal backdrops or dark `theme-color` meta tags) while keeping genuine opaque dark app shells detected cleanly.
+- Fixed invisible dark-on-dark and white-on-white contrast failures (including `linkedin.com`, `linkedin.com/jobs/`, `linkedin.com/company/`, `linkedin.com/learning/`, `github.com`, `google.com`, `marketwatch.com`, `clerk.com`, `tomshardware.com`, and mixed light/dark gradients).
+- Fixed `planElement()` ordering, ancestor-first planning, deferred `needsRestore` restoration, mixed-gradient background recomputation, Shadow DOM variable scoping (dropped `:host *`), masked icon lifting, disabled SVG opacity preservation, `light-dark()` color parsing, and named light gradient colors.
+- Replaced permanent churn blacklisting with a 1.5 s cooldown, coalesced stylesheet `load` reclassification, prioritized newly mounted modals/cards ahead of full-document walks, increased steady-state/initial frame budgets (`8 ms` / `32 ms`), and completed teardown/LRU hygiene (`svgCache`, `mapped`, timers, dataset flags).
+- Windows parity: fixed disabled-host JSON serialization, replaced the 450-node cap with chunked `TreeWalker` traversal, enqueued MutationObserver descendants, added full teardown and theme reclassification, and ensured re-enabling Dark Mode clears `siteOff` immediately.
+
+### Ad Shield (macOS & Windows)
+- Eliminated all remaining visible ad containers in the 318-site audit (3 → 0 sites, adding `latimes.com` `.google-dfp-ad-wrapper`/`[data-ad-dynamic-height]` and `webmd.com` `#hp-ad-container`).
+- Fixed Reddit Shreddit `bundlename*="ad"` over-matching (preserving `thread`/`header`/`upload`/`download`/`badge`/`admin`/`award` loaders), removed UK insurer `admiral.com`, narrowed overbroad third-party script rules, and tightened LinkedIn SDUI `role="listitem"` / `[componentkey]` promoted-card detection to prevent false positives.
+- Added full 6-property unhide on recycled virtualized LinkedIn cards, `aria-label`/`data-urn` attribute observation, late-loading horizontal banner handling, CSS-hidden CMP scroll unlocking, X/Twitter overlay checks, guarded YouTube `JSON.parse`/`Response.prototype.json` pruning, `.ad-interrupting`/late-duration ad skip with mute restore, and 6-entry LRU content-rule cache retention (touching mtime on cache hits).
+- Windows parity: added first-party tracker guard, YouTube mute-state save/restore, strict-mode `canRunAds` setter, percent-decoded query param stripping, valid JSON serialization, and `rootMo` detachment while attached.
+
+### Rendering, Lifecycle, Metal, Headless & Desktop UI
+- Fixed retain cycles in `desktop/native/clackium_bezel.m` (removed all 7 script message handlers on tab teardown and shutdown; routed `CADisplayLink` through a weak-target proxy), isolated `clackiumCtx` in a dedicated `WKContentWorld`, added main-frame origin validation for `clackiumDarkMode`, rebuilt `cachedShieldScript` synchronously before rule compilation, protected actively loading tabs from cold/discard eviction, fixed anti-flash veil timing and hidden-tab dark toggle reveal, added crash-reload veil and same-host favicon preservation, and switched Metal compositing to dynamic `backingScaleFactor`.
+- Restricted Metal zero-swizzle fast path to sRGB (preventing Display P3 washout), added `CKMetalPurgeCaches()` memory-pressure hook (`desktop/native/clackium_metal.h/.m`), and fixed `sampleBox` zero-overlap edge weighting.
+- Fixed macOS headless tiled full-page screenshot clamping, `{behavior: 'instant'}` scrolling, fragment-navigation log preservation, `DOMContentLoaded` wait correctness, and clamped `CKSleep` deadlines.
+- Fixed desktop UI favicon freshness (`app.js`), hostless dark-mode toggle fallback, and CSS token/selector/specificity bugs (`styles.css`).
 ## 0.5.0 — 2026-12-28
 
 ### Custom Metal Compute Kernels & GPU/CPU/AV/Memory Efficiency (macOS)

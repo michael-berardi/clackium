@@ -549,17 +549,20 @@ static NSString *CKNavigate(CKSession *s, NSDictionary *req, NSDate *deadline) {
     NSURL *u = url.length ? [NSURL URLWithString:url] : [NSURL URLWithString:@"about:blank"];
     if (!u || (url.length && !u.scheme)) return [@"invalid url: " stringByAppendingString:url];
 
-    [s.console removeAllObjects];
-    [s.network removeAllObjects];
-    s.consoleBytes = 0;
-    s.networkBytes = 0;
+    // A same-document anchor can still produce a WKNavigation object.
+    BOOL fragmentOnly = NO;
+    if (!hasHtml && u.fragment != nil && s.web.URL) {
+        NSURLComponents *current = [NSURLComponents componentsWithURL:s.web.URL resolvingAgainstBaseURL:YES];
+        NSURLComponents *target = [NSURLComponents componentsWithURL:u resolvingAgainstBaseURL:YES];
+        current.fragment = nil;
+        target.fragment = nil;
+        fragmentOnly = [current.URL isEqual:target.URL];
+    }
     s.navDone = NO;
     s.navCommitted = NO;
     s.navError = nil;
-    s.status = 0;
     s.allowFileNav = u.fileURL;
     if (hasHtml) {
-        s.status = 200;
         s.pending = [s.web loadHTMLString:req[@"html"] baseURL:u];
     } else if (u.fileURL) {
         s.pending = [s.web loadFileURL:u allowingReadAccessToURL:u.URLByDeletingLastPathComponent];
@@ -570,8 +573,19 @@ static NSString *CKNavigate(CKSession *s, NSDictionary *req, NSDate *deadline) {
             for (NSString *k in headers) [r setValue:CKStr(headers, k) forHTTPHeaderField:k];
         s.pending = [s.web loadRequest:r];
     }
-    /* A fragment-only change yields no navigation object and no callbacks. */
     if (!s.pending) return nil;
+    if (fragmentOnly) {
+        // An anchor jump updates URL without didCommit/didFinish callbacks.
+        BOOL reached = CKPump(deadline, ^BOOL { return [s.web.URL isEqual:u] || s.navDone; });
+        s.pending = nil;
+        if (!reached) return @"timeout: navigation";
+        return s.navError ? [@"navigation: " stringByAppendingString:s.navError] : nil;
+    }
+    [s.console removeAllObjects];
+    [s.network removeAllObjects];
+    s.consoleBytes = 0;
+    s.networkBytes = 0;
+    s.status = hasHtml ? 200 : 0;
     BOOL dcl = [CKStr(req, @"wait_until").lowercaseString isEqualToString:@"domcontentloaded"];
     BOOL ok = NO;
     if (dcl) {
@@ -755,7 +769,7 @@ static CGImageRef CKCaptureCGImage(CKSession *s, NSRect rect, NSDate *deadline, 
 static CGImageRef CKTiledFullPageCGImage(CKSession *s, double fullHeight, double viewH, double *capturedOut, NSString **truncReasonOut, NSDate *deadline, NSString **err) CF_RETURNS_RETAINED {
     double maxFullH = CKMaxHeightForBudget(s.width, s.dpr, CKMaxFullPagePixels, CKMaxTiledPagePoints);
     double targetH = MIN(fullHeight, maxFullH);
-    if (targetH <= viewH) {
+    if (targetH <= viewH && targetH <= CKMaxHeightForBudget(s.width, CKEffectiveScale(s), CKMaxTilePixels, CKMaxPagePoints)) {
         *capturedOut = targetH;
         return CKCaptureCGImage(s, NSMakeRect(0, 0, s.width, targetH), deadline, err);
     }
@@ -787,7 +801,9 @@ static CGImageRef CKTiledFullPageCGImage(CKSession *s, double fullHeight, double
                     double viewY = MAX(0.0, docY - actualY);
                     if (viewY >= viewH) { stopLoop = YES; }
                     else {
-                        if (viewY + takeH > viewH) takeH = viewH - viewY;
+                        // Recheck after scrolling: the backing scale can change between tiles.
+                        double maxTileH = CKMaxHeightForBudget(s.width, CKEffectiveScale(s), CKMaxTilePixels, CKMaxPagePoints);
+                        takeH = MIN(takeH, MIN(viewH - viewY, maxTileH));
                         if (takeH < 1.0) { stopLoop = YES; }
                         else {
                             NSString *snapErr = nil;
@@ -907,7 +923,7 @@ static NSString *CKScreenshot(CKSession *s, NSDictionary *req, NSDate *deadline,
         }
     } else if (full) {
         scroll = CKEval(s, @"({x: scrollX, y: scrollY})", deadline, NULL);
-        CKEval(s, @"scrollTo(0, 0)", deadline, NULL);
+        CKEval(s, @"scrollTo({left: 0, top: 0, behavior: 'instant'})", deadline, NULL);
         CKWaitReadyToPaint(s, deadline);
         NSDictionary *size = CKHelper(s, @"size()", @{}, deadline, NULL);
         fullH = [size isKindOfClass:[NSDictionary class]] ? MAX(CKNum(size, @"h", s.height), s.height) : s.height;
@@ -953,7 +969,7 @@ static NSString *CKScreenshot(CKSession *s, NSDictionary *req, NSDate *deadline,
     }
     if (grown) CKResize(s, s.width, s.height);
     if ([scroll isKindOfClass:[NSDictionary class]])
-        CKEval(s, [NSString stringWithFormat:@"scrollTo(%f, %f)", CKNum(scroll, @"x", 0), CKNum(scroll, @"y", 0)], deadline, NULL);
+        CKEval(s, [NSString stringWithFormat:@"scrollTo({left: %f, top: %f, behavior: 'instant'})", CKNum(scroll, @"x", 0), CKNum(scroll, @"y", 0)], deadline, NULL);
     return error;
 }
 
@@ -1012,10 +1028,12 @@ static NSDictionary *CKRun(CKSession *s, NSDictionary *req) {
         if ([CKStr(req, @"wait_until") isEqualToString:@"networkidle"] && !CKWaitIdle(s, deadline)) error = @"timeout: networkidle";
         NSString *want = CKStr(req, @"wait_selector");
         if (!error && want.length && !CKWaitSelector(s, want, deadline)) error = [@"timeout: wait_selector " stringByAppendingString:want];
-        double pause = CKNum(req, @"wait_ms", 0);
-        if (!error && pause > 0) CKSleep(MIN(pause, 600000));
-        /* The explicit pause does not eat into the time left for the rest. */
-        deadline = [deadline dateByAddingTimeInterval:MAX(pause, 0) / 1000.0];
+        double pause = MIN(MAX(CKNum(req, @"wait_ms", 0), 0), 600000);
+        if (!error && pause > 0) {
+            CKSleep(pause);
+            /* The explicit pause does not eat into the time left for the rest. */
+            deadline = [deadline dateByAddingTimeInterval:pause / 1000.0];
+        }
     }
     NSArray *actions = req[@"actions"];
     if (!error && [actions isKindOfClass:[NSArray class]]) error = CKActions(s, actions, deadline, results);

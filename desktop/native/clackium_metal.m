@@ -108,11 +108,11 @@ static NSString *const CKMetalKernelSource = @""
 "    float wSum = 0.0f;\n"
 "    for (int y = iy0; y <= iy1; y += stepY) {\n"
 "        float wy = (stepY == 1) ? max(0.0f, min(cy1, float(y + 1)) - max(cy0, float(y))) : 1.0f;\n"
-"        if (wy <= 0.0f) wy = 1.0f;\n"
+"        if (wy <= 0.0f) continue;\n"
 "        uint rowOff = uint(y) * stridePx;\n"
 "        for (int x = ix0; x <= ix1; x += stepX) {\n"
 "            float wx = (stepX == 1) ? max(0.0f, min(cx1, float(x + 1)) - max(cx0, float(x))) : 1.0f;\n"
-"            if (wx <= 0.0f) wx = 1.0f;\n"
+"            if (wx <= 0.0f) continue;\n"
 "            float w = wx * wy;\n"
 "            acc += loadPx(src[rowOff + uint(x)], fmt) * w;\n"
 "            wSum += w;\n"
@@ -297,6 +297,13 @@ static id<MTLBuffer> _Nullable CKMetalScratchLocked(id<MTLBuffer> _Nullable __st
     return buf;
 }
 
+void CKMetalPurgeCaches(void) {
+    pthread_mutex_lock(&gMetalMutex);
+    gScratchSrc = nil;
+    gScratchAux = nil;
+    pthread_mutex_unlock(&gMetalMutex);
+}
+
 static CGColorSpaceRef CKMetalSRGBColorSpace(void) {
     static CGColorSpaceRef cs = NULL;
     static dispatch_once_t once;
@@ -307,7 +314,7 @@ static CGColorSpaceRef CKMetalSRGBColorSpace(void) {
     return cs;
 }
 
-// Fast direct-pixel path avoiding CGContextDrawImage CPU rasterization for standard 32bpp RGB/sRGB CGImages.
+// Fast direct-pixel path avoiding CGContextDrawImage CPU rasterization for standard 32bpp sRGB CGImages.
 static id<MTLBuffer> _Nullable CKMetalAcquireSourceLocked(CGImageRef img,
                                                           id<MTLBuffer> _Nullable __strong *slot,
                                                           CGColorSpaceRef cs,
@@ -324,10 +331,11 @@ static id<MTLBuffer> _Nullable CKMetalAcquireSourceLocked(CGImageRef img,
     CGImageAlphaInfo alpha = (CGImageAlphaInfo)(bi & kCGBitmapAlphaInfoMask);
     CGBitmapInfo order = (bi & kCGBitmapByteOrderMask);
     CGColorSpaceRef imgCS = CGImageGetColorSpace(img);
-    BOOL isRGBModel = (imgCS && CGColorSpaceGetModel(imgCS) == kCGColorSpaceModelRGB);
+    CFStringRef name = imgCS ? CGColorSpaceGetName(imgCS) : NULL;
+    BOOL isSRGB = name && CFEqual(name, kCGColorSpaceSRGB);
 
     int directFmt = -1;
-    if (bpc == 8 && bpp == 32 && (bpr % 4 == 0) && bpr >= w * 4 && isRGBModel) {
+    if (bpc == 8 && bpp == 32 && (bpr % 4 == 0) && bpr >= w * 4 && isSRGB) {
         if (order == kCGBitmapByteOrderDefault || order == kCGBitmapByteOrder32Big) {
             if (alpha == kCGImageAlphaPremultipliedLast) directFmt = 0;
             else if (alpha == kCGImageAlphaNoneSkipLast) directFmt = 2;

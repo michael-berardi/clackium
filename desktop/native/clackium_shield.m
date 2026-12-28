@@ -77,11 +77,11 @@ static NSArray<NSString *> *CKShieldAdHosts(void) {
         @"clickaine.com", @"monetag.com", @"richpush.co", @"galaksion.com", @"evadav.com",
         @"rollerads.com", @"mybid.io", @"acscdn.com", @"dtscout.com", @"bidgear.com", @"ymatuhin.ru",
         // Anti-Adblock Vendors
-        @"getadmiral.com", @"admiral.com", @"admiralcdn.com", @"functionalclam.com", @"succeedscene.com",
+        @"getadmiral.com", @"admiralcdn.com", @"functionalclam.com", @"succeedscene.com",
         @"blockthrough.com", @"pagefair.com", @"pagefair.net", @"uponit.com", @"cheqzone.com", @"clickcease.com",
         // Social & Platform Ad Endpoints
         @"ads-twitter.com", @"ads-api.twitter.com", @"ads-api.x.com", @"ads.twitter.com", @"ads.x.com",
-        @"analytics.twitter.com", @"analytics.x.com", @"ads.linkedin.com", @"px.ads.linkedin.com",
+        @"analytics.twitter.com", @"analytics.x.com", @"ads.linkedin.com", @"px.ads.linkedin.com", @"tr.linkedin.com",
         @"snap.licdn.com", @"analytics.pointdrive.linkedin.com", @"ads.pinterest.com", @"ct.pinterest.com",
         @"log.pinterest.com", @"trk.pinterest.com", @"ads.tiktok.com", @"ads-api.tiktok.com",
         @"ads-sg.tiktok.com", @"analytics.tiktok.com", @"analytics-sg.tiktok.com", @"business-api.tiktok.com",
@@ -93,8 +93,8 @@ static NSArray<NSString *> *CKShieldAdHosts(void) {
         @"adtech.yahooinc.com", @"ybp.yahoo.com", @"pclick.yahoo.com",
         @"an.yandex.ru", @"adfox.yandex.ru", @"adfstat.yandex.ru", @"appmetrica.yandex.ru",
         @"metrika.yandex.ru", @"mc.yandex.ru", @"mc.yandex.com", @"offerwall.yandex.net",
-        @"extmaps-api.yandex.net", @"pos.baidu.com", @"cpro.baidu.com", @"hm.baidu.com",
-        @"bat.bing.com", @"r.bing.com"
+        @"pos.baidu.com", @"cpro.baidu.com", @"hm.baidu.com",
+        @"bat.bing.com"
     ];
 }
 
@@ -191,8 +191,8 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
     // 2. Third-party ad/tracker CNAME & subdomain prefix patterns (WebKit DFA forbids `|`, so emit one clean rule per prefix).
     NSArray<NSString *> *subRes = @[ @"script", @"image", @"raw", @"popup", @"media" ];
     for (NSString *pfx in @[
-             @"ad", @"ads", @"adserver", @"adservice", @"adclick", @"adtrack", @"adsystem", @"adtech",
-             @"adx", @"prebid", @"bidder", @"smetrics", @"omtr", @"metrics-api", @"pixel", @"trk",
+             @"ads", @"adserver", @"adservice", @"adclick", @"adtrack", @"adsystem", @"adtech",
+             @"adx", @"prebid", @"bidder", @"smetrics", @"omtr", @"metrics-api", @"pixel",
              @"beacon", @"telemetry", @"analytics-api" ]) {
         block(@{
             @"url-filter": [NSString stringWithFormat:@"^[^:]+://+%@\\.[^/]+/", pfx],
@@ -205,6 +205,10 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
     for (NSString *filter in @[
              @"^[^:]+://+adservice\\.google\\.",
              @"^[^:]+://+connect\\.facebook\\.net/signals/",
+             @"^[^:]+://+connect\\.facebook\\.net/([a-z_]+/)?fbevents\\.js$",
+             @"^[^:]+://+connect\\.facebook\\.net/([a-z_]+/)?fbevents\\.js[?#]",
+             @"^[^:]+://+t\\.co/i/adsct$", @"^[^:]+://+t\\.co/i/adsct[?#]",
+             @"^[^:]+://+r\\.bing\\.com/fd/ls/",
              @"^[^:]+://+([^:/]+\\.)?facebook\\.com/tr[/?]",
              @"^[^:]+://+([^:/]+\\.)?sc-static\\.net/scevent",
              @"^[^:]+://+([^:/]+\\.)?yastatic\\.net/safeframe-bundles/"]) {
@@ -213,32 +217,28 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
 
     // 4. EasyList-grade ad script & banner filename patterns (scripts/images/raw only — never documents/CSS).
     NSArray<NSString *> *adRes = @[ @"script", @"image", @"raw", @"media" ];
+    void (^blockAdResource)(NSString *) = ^(NSString *filter) {
+        block(@{ @"url-filter": filter, @"load-type": @[ @"third-party" ], @"resource-type": adRes });
+    };
+    // WebKit's URL filters don't support alternation. Emit the end and query/fragment cases separately.
+    void (^blockAdFilename)(NSString *) = ^(NSString *filename) {
+        NSString *filter = [@"^[^:]+://+[^/?#]+/([^?#]*/)?" stringByAppendingString:filename];
+        blockAdResource([filter stringByAppendingString:@"$"]);
+        blockAdResource([filter stringByAppendingString:@"[?#]"]);
+    };
     for (NSString *name in @[ @"ads", @"pagead", @"adserver", @"popunder", @"prebid", @"gpt" ]) {
-        block(@{
-            @"url-filter": [NSString stringWithFormat:@"^[^:]+://+[^/]+/.*/%@\\.js$", name],
-            @"resource-type": adRes
-        });
-        block(@{
-            @"url-filter": [NSString stringWithFormat:@"^[^:]+://+[^/]+/.*/%@\\.js[?#]", name],
-            @"resource-type": adRes
-        });
+        blockAdFilename([name stringByAppendingString:@"\\.js"]);
     }
     for (NSString *path in @[
-             @"/ads/ads", @"/ads/pagead", @"/ads/banner",
-             @"/pagead/js/", @"/pagead/html/", @"/pagead/ads", @"/pagead/interaction/", @"/pagead/viewthroughconversion/",
-             @"/gampad/ads" ]) {
-        block(@{
-            @"url-filter": [@"^[^:]+://+[^/]+" stringByAppendingString:path],
-            @"resource-type": adRes
-        });
+             @"/ads/ads", @"/ads/pagead", @"/pagead/js/", @"/pagead/html/", @"/pagead/ads",
+             @"/pagead/interaction/", @"/pagead/viewthroughconversion/", @"/gampad/ads" ]) {
+        blockAdResource([@"^[^:]+://+[^/?#]+" stringByAppendingString:path]);
     }
+    blockAdFilename(@"ads/banner");
     for (NSString *banner in @[
-             @"pr_advertising_ads_banner", @"advertising_ads_banner", @"ads_banner", @"ad_banner",
+             @"ads/banner", @"pr_advertising_ads_banner", @"advertising_ads_banner", @"ads_banner", @"ad_banner",
              @"banner_ad", @"flash[_-]banner", @"gif[_-]banner", @"static[_-]banner" ]) {
-        block(@{
-            @"url-filter": [NSString stringWithFormat:@"^[^:]+://+[^/]+/.*%@\\.[a-z]+", banner],
-            @"resource-type": adRes
-        });
+        blockAdFilename([banner stringByAppendingString:@"\\.[a-z]+"]);
     }
 
     // 5. First-party ad & telemetry endpoints on major sites (carefully scoped so logins & playback stay 100% intact).
@@ -290,22 +290,20 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
         @".ad-leaderboard", @".ad-placeholder", @".ad-stickyhero", @".advertisement",
         @".dotcom-ad", @"[class*=\"AdSlot\"]", @"[class*=\"AdWrapper\"]",
         @"[class*=\"StickyHeroAdWrapper\"]", @"[class*=\"ad-banner-wrapper\"]",
-        @"[class*=\"ad-slot-container\"]", @".should-hold-space",
+        @"[class*=\"ad-slot-container\"]",
         // Standard EasyList banner/bait cosmetic selectors
         @".adbox", @".ad-box", @".adsbox", @".ad_box", @".banner-ad", @".banner_ad",
         @".ad-300x250", @".ad-728x90", @".text-ad", @".textAd", @"#ad-banner", @"#ad_banner",
         @"#ads-banner", @"#banner-ad", @"[data-ad=\"true\"]", @".ad-zone", @".ads-wrapper",
         @"img[src*=\"_ads_banner\"]", @"img[src*=\"/banners/pr_advertising\"]",
         // Intrusive consent, fundraiser, sign-in nag & anti-adblock overlays
-        @"[data-testid=\"engagement-banner\"]", @".site-message--epic", @".contributions-banner",
-        @"#sign-in-gate", @".fc-ab-root", @".fc-consent-root",
+        @".fc-ab-root", @".fc-consent-root",
         @"#onetrust-consent-sdk", @"#onetrust-banner-sdk", @"#onetrust-pc-sdk", @".onetrust-pc-dark-filter",
         @"[id^=\"sp_message_container_\"]", @".sp_choice_type_11",
         @"#didomi-host", @"#didomi-popup", @".qc-cmp2-container",
         @"#CybotCookiebotDialog", @"#CybotCookiebotDialogBodyUnderlay",
         @"#usercentrics-root", @".osano-cm-window", @"#iubenda-cs-banner",
-        @".truste_overlay", @".truste_box_overlay", @"#truste-consent-track", @"#ketch-banner",
-        @"[id^=\"admiral\"]", @"[class*=\"admiral\"]"
+        @".truste_overlay", @".truste_box_overlay", @"#truste-consent-track", @"#ketch-banner"
     ] componentsJoinedByString:@", "];
     [rules addObject:@{ @"trigger": @{ @"url-filter": @".*" },
                         @"action": @{ @"type": @"css-display-none", @"selector": selectors } }];
@@ -318,7 +316,7 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
     };
     hideOn(@"developer.mozilla.org", @[
         @"mdn-placement-top", @"mdn-placement-sidebar", @"mdn-placement-bottom", @".page-layout__banner",
-        @".top-banner", @".side-placement", @".placement-container"
+        @".side-placement", @".placement-container"
     ]);
     // Universal Google One Tap floating popup + legacy Flash ad banners
     [rules addObject:@{
@@ -347,8 +345,8 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
     ]);
     hideOn(@"npr.org", @[
         @".ad-wrap", @".ad-config", @"[id^=\"ad-standard\"]", @"[id^=\"ad-backstage\"]",
-        @".sponsor-message", @"[class*=\"sponsor-message\"]", @"[aria-label*=\"Sponsor\"]",
-        @"[class*=\"ad-wrap\"]", @"[class*=\"sponsorship-\"]"
+        @".sponsor-message", @"[class*=\"sponsor-message\"]", @"[aria-label=\"Sponsor Message\"]",
+        @"[class*=\"ad-wrap\"]"
     ]);
     hideOn(@"techcrunch.com", @[
         @".ad-unit", @".ad-unit__ad", @".ad-slot-container",
@@ -371,6 +369,7 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
         @".ad-rail", @"[data-test=\"top-ad\"]", @".ntv-ad", @".brandvoice-ad"
     ]);
     hideOn(@"theguardian.com", @[
+        @"[data-testid=\"engagement-banner\"]", @".site-message--epic", @".contributions-banner",
         @"gu-island[name=\"StickyBottomBanner\"]", @"aside:has(gu-island[name=\"StickyBottomBanner\"])",
         @"[data-testid=\"slot-body-end\"]", @"[data-spacefinder-type*=\"Ad\"]",
         @".top-banner-ad-container", @"[id^=\"dfp-ad--\"]", @".contributions__epic",
@@ -404,7 +403,10 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
     hideOn(@"dailymail.co.uk", @[ @".mol-ads", @".billboard-ad", @".top-ads-container", @".ad-wrapper" ]);
     hideOn(@"fandom.com", @[ @".fandom-sticky-header__ad", @".top-ads-container", @".gpt-ad", @".ad-slot-placeholder" ]);
     hideOn(@"reddit.com", @[
-        @"shreddit-ad-post", @"shreddit-comments-page-ad", @"shreddit-async-loader[bundlename*=\"ad\"]",
+        @"shreddit-ad-post", @"shreddit-comments-page-ad", @"shreddit-dynamic-ad-link", @"shreddit-comment-tree-ad",
+        @"shreddit-async-loader[bundlename^=\"ad_\"]", @"shreddit-async-loader[bundlename*=\"_ad_\"]",
+        @"shreddit-async-loader[bundlename$=\"_ad\"]", @"shreddit-async-loader[bundlename=\"ad-slot\"]",
+        @"shreddit-async-loader[bundlename=\"ad_events_tracker\"]",
         @".promotedlink", @"[data-testid=\"ad-post\"]", @"faceplate-tracker[source=\"ads\"]"
     ]);
     hideOn(@"youtube.com", @[
@@ -417,12 +419,14 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
         @".ytp-ad-overlay-container", @".ytp-ad-message-container",
         @"ytd-enforcement-message-view-model", @"tp-yt-paper-dialog:has(ytd-enforcement-message-view-model)"
     ]);
+    hideOn(@"latimes.com", @[@".google-dfp-ad-wrapper", @"[data-ad-dynamic-height=\"true\"]"]);
+    hideOn(@"webmd.com", @[@"#hp-ad-container"]);
     hideOn(@"google.com", @[
-        @"#tads", @"#tadsb", @"#rhs .commercial-unit-desktop-rhs", @"[data-text-ad]",
+        @"#tads", @"#tadsb", @"#tvcap", @"#bottomads", @".uEierd", @"#rhs .commercial-unit-desktop-rhs", @"[data-text-ad]",
         @".commercial-unit-desktop-top", @".pla-unit"
     ]);
     hideOn(@"amazon.com", @[
-        @"[data-component-type=\"sp-sponsored-result\"]", @".AdHolder",
+        @"[data-component-type=\"sp-sponsored-result\"]", @"[data-component-type=\"sbv-video-single-product\"]", @".AdHolder",
         @"[cel_widget_id^=\"MAIN-TOP_BANNER_CLOUD\"]", @"[id^=\"ape_\"]", @".s-widget-sponsored-product"
     ]);
     hideOn(@"adblock-tester.com", @[
@@ -584,61 +588,62 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
         "var under=function(h,d){return h===d||h.endsWith('.'+d)};"
         "var isBlockedHost=function(urlStr){try{var u=new URL(urlStr,document.baseURI);var h=u.hostname.toLowerCase();var d=matchT(h);"
         "if(d&&!under(location.hostname.toLowerCase(),d))return true;"
-        "if(!under(h,curH)&&/^(ad|ads|adserver|adservice|adclick|adtrack|smetrics|omtr|pixel|beacon|telemetry|analytics-api)\\./.test(h))return true;}catch(e){}return false;};"
+        "if(!under(h,curH)&&/^(ads|adserver|adservice|adclick|adtrack|adsystem|adtech|adx|prebid|bidder|smetrics|omtr|metrics-api|pixel|beacon|telemetry|analytics-api)\\./.test(h))return true;}catch(e){}return false;};"
         "var send=navigator.sendBeacon;"
         "if(typeof send==='function'){navigator.sendBeacon=function(url,data){"
             "try{if(!off()&&isBlockedHost(url)){count++;post();return true}}catch(e){}"
             "return send.apply(navigator,arguments)}};"
         // Strip hyperlink auditing `ping` attributes on click (privacy protection).
-        "try{document.addEventListener('click',function(ev){var a=ev.target&&ev.target.closest?ev.target.closest('a[ping]'):null;if(a)a.removeAttribute('ping');},true);}catch(e){}"
+        "try{document.addEventListener('click',function(ev){var a=ev.target&&ev.target.closest?ev.target.closest('a[ping]'):null;if(a&&!off())a.removeAttribute('ping');},true);}catch(e){}"
         // Count network-blocked ad/tracker script/img/iframe resources accurately for the Shield badge.
-        "try{window.addEventListener('error',function(ev){var t=ev&&ev.target;if(!t||t===window)return;"
+        "try{window.addEventListener('error',function(ev){var t=ev&&ev.target;if(off()||!t||t===window)return;"
         "var u=t.src||t.href||'';if(u&&isBlockedHost(u)){count++;post();}},true);}catch(e){}"
 
         // ---- 3. YouTube Surgical Ad Pruning & Auto-Skip (strictly scoped to youtube.com) ----
         "var isYT=/(^|\\.)youtube\\.com$/i.test(location.hostname);"
         "if(isYT){"
-            "var pruneYT=function(obj){if(!obj||typeof obj!=='object')return obj;"
-                "try{if('adPlacements' in obj)delete obj.adPlacements;if('playerAds' in obj)delete obj.playerAds;"
-                "if('adSlots' in obj)delete obj.adSlots;if('adBreakHeartbeatParams' in obj)delete obj.adBreakHeartbeatParams;"
-                "if(Array.isArray(obj.contents)){obj.contents=obj.contents.filter(function(x){"
-                    "if(!x||typeof x!=='object')return true;"
-                    "if(x.adSlotRenderer||x.promotedSparklesWebRenderer||x.displayAdRenderer||x.inFeedAdLayoutRenderer||x.brandVideoShelfRenderer)return false;"
-                    "var ri=x.richItemRenderer&&x.richItemRenderer.content;"
-                    "if(ri&&(ri.adSlotRenderer||ri.displayAdRenderer||ri.promotedSparklesWebRenderer))return false;"
-                    "return true;});}"
-                "}catch(e){}return obj;};"
+            "var ytAdKeys=['adPlacements','playerAds','adSlots','adBreakHeartbeatParams'];"
+            "var ytAdItem=function(x){if(!x)return false;var item=x.richItemRenderer?.content||x;"
+                "return !!(item.adSlotRenderer||item.promotedSparklesWebRenderer||item.displayAdRenderer||item.inFeedAdLayoutRenderer||item.brandVideoShelfRenderer);};"
+            "var pruneYT=function(v){if(off())return v;if(!v||typeof v!=='object')return v;"
+                "var removed=false;"
+                "var strip=function(obj){if(!obj||typeof obj!=='object')return;"
+                    "for(var i=0;i<ytAdKeys.length;i++){var key=ytAdKeys[i];if(Object.prototype.hasOwnProperty.call(obj,key)&&delete obj[key])removed=true;}"
+                    "if(Array.isArray(obj.contents)&&obj.contents.some(ytAdItem)){"
+                        "obj.contents=obj.contents.filter(function(x){return !ytAdItem(x);});removed=true;}};"
+                "try{strip(v);strip(v.playerResponse);}catch(e){}"
+                "if(removed){count++;post();}return v;};"
             "var origParse=JSON.parse;"
-            "JSON.parse=function(text,reviver){var v=origParse.call(JSON,text,reviver);"
-                "if(v&&typeof v==='object'&&('adPlacements' in v||'playerAds' in v||'adSlots' in v||'contents' in v)){pruneYT(v);count++;post();}"
-                "return v;};"
+            "JSON.parse=function(text,reviver){return pruneYT(origParse.call(JSON,text,reviver));};"
             "if(typeof Response!=='undefined'&&Response.prototype&&Response.prototype.json){"
                 "var origRJson=Response.prototype.json;"
-                "Response.prototype.json=function(){return origRJson.call(this).then(function(v){"
-                    "if(v&&typeof v==='object'&&('adPlacements' in v||'playerAds' in v||'adSlots' in v||'contents' in v)){pruneYT(v);count++;post();}"
-                    "return v;});};}"
+                "Response.prototype.json=function(){return origRJson.call(this).then(pruneYT);};}"
             "var ytPlayerObs=null,ytSkipObs=null,ytGridObs=null,ytBootObs=null,ytBoundPlayer=null,ytBoundGrid=null,ytMutedVideo=null,ytGridQueued=false,ytBootTimer=0;"
-            "var ytRestoreMute=function(){try{var restoreOne=function(rv){if(!rv||rv.dataset.ckPrevMuted===undefined)return;rv.muted=(rv.dataset.ckPrevMuted==='1');delete rv.dataset.ckPrevMuted;};if(ytMutedVideo){restoreOne(ytMutedVideo);ytMutedVideo=null;}var rv=document.querySelector('video[data-ck-prev-muted]');if(rv)restoreOne(rv);}catch(e){}};"
-            "var ytStopSkipObs=function(){if(ytSkipObs){try{ytSkipObs.disconnect();}catch(e){}ytSkipObs=null;}};"
+            "var ytIsAd=function(mp){return mp&&mp.isConnected&&(mp.classList.contains('ad-showing')||mp.classList.contains('ad-interrupting'));};"
+            "var ytRestoreMute=function(){var v=ytMutedVideo;if(!v)return;ytMutedVideo=null;"
+                "v.removeEventListener('loadedmetadata',ytSeek);v.removeEventListener('durationchange',ytSeek);"
+                "if(v.dataset.ckPrevMuted!==undefined){v.muted=v.dataset.ckPrevMuted==='1';delete v.dataset.ckPrevMuted;}};"
+            "var ytSeek=function(){var v=ytMutedVideo;if(!v)return;"
+                "if(off()||!ytIsAd(ytBoundPlayer)||!v.isConnected){ytRestoreMute();return;}"
+                "if(isFinite(v.duration)&&v.duration>0.5&&v.currentTime<v.duration-0.05){try{v.currentTime=Math.max(0,v.duration-0.05);}catch(e){}}};"
+            "var ytStopSkipObs=function(){if(ytSkipObs){ytSkipObs.disconnect();ytSkipObs=null;}ytRestoreMute();};"
             "var ytCheckPlayer=function(mp){try{"
-                "if(off()){ytStopSkipObs();ytRestoreMute();return;}"
-                "if(!mp||!mp.isConnected)mp=document.querySelector('#movie_player,.html5-video-player');"
-                "if(!mp){ytStopSkipObs();ytRestoreMute();return;}"
-                "if(mp.classList&&mp.classList.contains('ad-showing')){"
-                    "var v=mp.querySelector('video');"
-                    "if(v&&isFinite(v.duration)&&v.duration>0){if(v.dataset.ckPrevMuted===undefined)v.dataset.ckPrevMuted=v.muted?'1':'0';ytMutedVideo=v;v.muted=true;v.currentTime=v.duration;}"
-                    "var sk=mp.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern');if(sk)sk.click();"
-                    "count++;post();"
-                    "if(!ytSkipObs){ytSkipObs=new MutationObserver(function(){if(off()||!mp.isConnected||!mp.classList.contains('ad-showing')){ytStopSkipObs();ytRestoreMute();return;}var sb=mp.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern');if(sb){sb.click();count++;post();}});ytSkipObs.observe(mp,{childList:true,subtree:true});}"
-                "}else{ytStopSkipObs();ytRestoreMute();}"
+                "if(off()||!ytIsAd(mp)){ytStopSkipObs();return;}"
+                "if(!ytSkipObs){ytSkipObs=new MutationObserver(function(){ytCheckPlayer(mp);});"
+                    "ytSkipObs.observe(mp,{childList:true,subtree:true});count++;post();}"
+                "var v=mp.querySelector('video');"
+                "if(v!==ytMutedVideo){ytRestoreMute();if(v){"
+                    "if(v.dataset.ckPrevMuted===undefined)v.dataset.ckPrevMuted=v.muted?'1':'0';ytMutedVideo=v;v.muted=true;"
+                    "v.addEventListener('loadedmetadata',ytSeek);v.addEventListener('durationchange',ytSeek);ytSeek();}}"
+                "var sk=mp.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern');if(sk)sk.click();"
             "}catch(e){}};"
             "var ytCleanGrid=function(gridRoot){ytGridQueued=false;try{if(off()||document.hidden)return;"
                 "var scope=(gridRoot&&gridRoot.isConnected)?gridRoot:document;"
-                "var adIts=scope.querySelectorAll('ytd-rich-item-renderer');var toRemove=[];"
-                "for(var yi=0;yi<adIts.length;yi++){var it=adIts[yi];if(it.querySelector('ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-display-ad-renderer,ytd-promoted-sparkles-web-renderer'))toRemove.push(it);}"
+                "var adIts=scope.getElementsByTagName('ytd-rich-item-renderer');var toRemove=[];"
+                "for(var yi=0;yi<adIts.length&&yi<240;yi++){var it=adIts[yi];if(it.querySelector('ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-display-ad-renderer,ytd-promoted-sparkles-web-renderer'))toRemove.push(it);}"
                 "for(var ri=0;ri<toRemove.length;ri++){toRemove[ri].remove();count++;}"
                 "var f0=document.querySelector('ytd-rich-grid-renderer ytd-rich-item-renderer'),g=f0&&f0.parentElement;"
-                "if(g&&!g.querySelector('ytd-rich-grid-row')){var ks=Array.from(g.children),si=ks.findIndex(function(c){return c.tagName==='YTD-RICH-SECTION-RENDERER';});"
+                "if(g&&!g.querySelector('ytd-rich-grid-row')){var ks=Array.prototype.slice.call(g.children,0,120),si=ks.findIndex(function(c){return c.tagName==='YTD-RICH-SECTION-RENDERER';});"
                 "if(si>0){var cols=parseInt(getComputedStyle(g).getPropertyValue('--ytd-rich-grid-items-per-row')||'3',10)||3;"
                 "var pre=ks.slice(0,si).filter(function(c){return c.tagName==='YTD-RICH-ITEM-RENDERER'&&getComputedStyle(c).display!=='none';});"
                 "if(cols>=2&&pre.length>0&&pre.length%cols!==0){var need=cols-(pre.length%cols);"
@@ -649,14 +654,14 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
             "var ytQueueGrid=function(g){if(ytGridQueued)return;ytGridQueued=true;setTimeout(function(){ytCleanGrid(g);},80);};"
             "var ytBind=function(){try{if(off()){ytRestoreMute();return false;}"
                 "var mp=document.querySelector('#movie_player,.html5-video-player');"
-                "if(ytBoundPlayer&&!ytBoundPlayer.isConnected){ytStopSkipObs();if(ytPlayerObs){try{ytPlayerObs.disconnect();}catch(e){}ytPlayerObs=null;}ytBoundPlayer=null;ytRestoreMute();}"
+                "if(ytBoundPlayer&&!ytBoundPlayer.isConnected){ytStopSkipObs();if(ytPlayerObs){try{ytPlayerObs.disconnect();}catch(e){}ytPlayerObs=null;}ytBoundPlayer=null;}"
                 "if(mp&&mp!==ytBoundPlayer){"
                     "ytStopSkipObs();if(ytPlayerObs){try{ytPlayerObs.disconnect();}catch(e){}}"
                     "ytBoundPlayer=mp;"
                     "ytPlayerObs=new MutationObserver(function(){ytCheckPlayer(mp);});"
                     "ytPlayerObs.observe(mp,{attributes:true,attributeFilter:['class']});"
-                    "ytCheckPlayer(mp);"
                 "}"
+                "if(mp)ytCheckPlayer(mp);"
                 "var grid=document.querySelector('ytd-rich-grid-renderer #contents, ytd-rich-grid-renderer');"
                 "if(ytBoundGrid&&!ytBoundGrid.isConnected){if(ytGridObs){try{ytGridObs.disconnect();}catch(e){}ytGridObs=null;}ytBoundGrid=null;}"
                 "if(grid&&grid!==ytBoundGrid){"
@@ -669,16 +674,16 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
                 "return !!(ytBoundPlayer&&ytBoundPlayer.isConnected);"
             "}catch(e){return false;}};"
             "var ytStopBoot=function(){if(ytBootObs){try{ytBootObs.disconnect();}catch(e){}ytBootObs=null;}if(ytBootTimer){clearTimeout(ytBootTimer);ytBootTimer=0;}};"
-            "var ytStartBoot=function(){ytStopBoot();if(ytBind())return;"
+            "var ytStartBoot=function(){ytStopBoot();if(off()||ytBind())return;"
                 "try{if(document.documentElement){ytBootObs=new MutationObserver(function(){if(ytBind())ytStopBoot();});ytBootObs.observe(document.documentElement,{childList:true,subtree:true});}"
                 "ytBootTimer=setTimeout(function(){ytBind();ytStopBoot();},4000);}catch(e){}};"
-            "var ytTeardown=function(){ytStopBoot();ytStopSkipObs();if(ytPlayerObs){try{ytPlayerObs.disconnect();}catch(e){}ytPlayerObs=null;}if(ytGridObs){try{ytGridObs.disconnect();}catch(e){}ytGridObs=null;}ytBoundPlayer=null;ytBoundGrid=null;ytRestoreMute();};"
+            "var ytTeardown=function(){ytStopBoot();ytStopSkipObs();if(ytPlayerObs){try{ytPlayerObs.disconnect();}catch(e){}ytPlayerObs=null;}if(ytGridObs){try{ytGridObs.disconnect();}catch(e){}ytGridObs=null;}ytBoundPlayer=null;ytBoundGrid=null;};"
             "document.addEventListener('yt-navigate-start',ytRestoreMute,{passive:true});"
             "document.addEventListener('yt-navigate-finish',function(){ytRestoreMute();ytStartBoot();},{passive:true});"
             "window.addEventListener('popstate',function(){ytRestoreMute();ytStartBoot();},{passive:true});"
             "window.addEventListener('pagehide',ytTeardown,{passive:true});"
             "window.addEventListener('pageshow',function(){if(!off())ytStartBoot();},{passive:true});"
-            "document.addEventListener('visibilitychange',function(){if(off()){ytTeardown();return;}if(document.hidden){var mp=document.querySelector('#movie_player.ad-showing,.html5-video-player.ad-showing');if(!mp)ytRestoreMute();}else{ytCheckPlayer(ytBoundPlayer);}},{passive:true});"
+            "document.addEventListener('visibilitychange',function(){if(off()){ytTeardown();return;}if(document.hidden){if(!ytIsAd(ytBoundPlayer))ytRestoreMute();}else{ytStartBoot();}},{passive:true});"
             "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',ytStartBoot,{once:true});else ytStartBoot();"
         "}"
 
@@ -691,7 +696,7 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
         // ---- 5. Cosmetic Slot Removal, Container Collapse & UI Seam Healing ----
         "var S='ins.adsbygoogle,[id^=\"google_ads_iframe\"],[id^=\"div-gpt-ad\"],[data-ad-slot],[data-ad-unit],[data-testid=\"ad-unit\"],[data-testid=\"ad-slot\"],"
         ".OUTBRAIN,[id^=\"taboola-\"],.taboola-widget,[data-component=\"ad-slot\"],[class*=\"AdSlot\"],[class*=\"AdWrapper\"],[class*=\"StickyHeroAdWrapper\"],"
-        "[class*=\"cls-ad-\"],.ad-slot,.ad-unit,.ad-slot-container,.ad-slot-header,.duet--ad,.m-ad,.dotcom-ad,.advertisement,.should-hold-space,"
+        "[class*=\"cls-ad-\"],.ad-slot,.ad-unit,.ad-slot-container,.ad-slot-header,.duet--ad,.m-ad,.dotcom-ad,.advertisement,"
         "shreddit-ad-post,shreddit-comments-page-ad,fbs-ad,#fcac,iframe[id^=\"__clb-\"]';"
         "var W='[data-testid=\"ad-unit\"],[data-testid=\"ad-slot\"],[class*=\"AdSlot\"],[class*=\"AdWrapper\"],[class*=\"StickyHeroAdWrapper\"],"
         "[class*=\"OneNavRowGrid\"],[class*=\"OneNavRowContent\"],[class*=\"OneNavAreaContainer\"],[class*=\"cls-ad-\"],"
@@ -703,8 +708,12 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
         "var bare=function(e){return adTxt.test((e.textContent||'').trim())&&!e.matches(M)&&!e.querySelector(M)};"
         "var hideEl=function(e){e.style.setProperty('display','none','important');e.style.setProperty('height','0','important');"
         "e.style.setProperty('min-height','0','important');e.style.setProperty('margin','0','important');e.style.setProperty('padding','0','important');e.style.setProperty('border','0','important');};"
+        // Virtualized cards can be reused without replacing the element or its wrappers.
+        "var hiddenProps=['display','height','min-height','margin','padding','border'],liStyles=new WeakMap();"
+        "var unhideEl=function(el){var prev=liStyles.get(el);liStyles.delete(el);"
+            "hiddenProps.forEach(function(prop,i){el.style.removeProperty(prop);if(prev&&prev[i][0])el.style.setProperty(prop,prev[i][0],prev[i][1]);});};"
         // Batch geometry reads ahead of DOM writes in collapse()
-        "var collectCollapse=function(el){var out=[],cur=el;"
+        "var collectCollapse=function(el){var out=[],cur=el;if(isLI&&el.closest(LI_CARD_SEL))return out;"
             "for(var d=0;d<6;d++){var w=cur.parentElement;"
             "if(!w||w===document.body||w===document.documentElement||w.tagName==='MAIN'||w.tagName==='ARTICLE'||w.tagName==='NAV')break;"
             "var matched=w.matches&&w.matches(W);"
@@ -714,15 +723,20 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
             "if(!text||!Array.from(w.children).every(function(c){return c===cur||gone(c)||bare(c)}))break;"
             "out.push(w);cur=w;}return out;};"
         "var collapse=function(el){var list=collectCollapse(el);for(var i=0;i<list.length;i++)hideEl(list[i]);};"
-        "var seen=new WeakSet(),checkedO=new WeakSet(),checkedSp=new WeakSet(),pending=[],overflow=false,queued=false,didInit=false,lastScroll=0,lastFull=0,sweepTimer=0;"
+        "var seen=new WeakSet(),checkedO=new WeakSet(),checkedSp=new WeakSet(),pending=[],overflow=false,queued=false,didInit=false,lastScroll=0,lastFull=0,sweepTimer=0,startupTimer=0;"
         "var markScroll=function(){lastScroll=Date.now()};"
         "try{window.addEventListener('wheel',markScroll,{passive:true,capture:true});window.addEventListener('scroll',markScroll,{passive:true,capture:true});}catch(e){}"
+        "var cmpSel='#onetrust-consent-sdk,#onetrust-banner-sdk,#onetrust-pc-sdk,.onetrust-pc-dark-filter,[id^=\"sp_message_container_\"],"
+            "#CybotCookiebotDialog,#CybotCookiebotDialogBodyUnderlay,#didomi-host,#didomi-popup,.qc-cmp2-container,.fc-consent-root,"
+            "#usercentrics-root,.osano-cm-window,#iubenda-cs-banner,.truste_overlay,.truste_box_overlay,#truste-consent-track,#ketch-banner';"
+        "var unlockedCMP=false;"
         "var unlockScroll=function(){"
-            "var hasOpenDlg=!!Array.from(document.querySelectorAll('dialog[open],[role=\"dialog\"][aria-modal=\"true\"]')).find(function(d){return !seen.has(d)&&getComputedStyle(d).display!=='none';});"
+            "var hasOpenDlg=Array.from(document.querySelectorAll('dialog[open],[role=\"dialog\"][aria-modal=\"true\"]')).some(function(d){return !seen.has(d)&&d.getClientRects().length;});"
             "if(hasOpenDlg)return;"
-            "if(document.documentElement){document.documentElement.classList.remove('sp-message-open');}"
-            "if(document.body){document.body.classList.remove('sp-message-open');"
-            "if(getComputedStyle(document.body).overflow==='hidden'&&document.querySelector('[id*=\"sp_message\"],#onetrust-consent-sdk,#CybotCookiebotDialog,[id*=\"admiral\"]'))document.body.style.setProperty('overflow','auto','important');}};"
+            "var cmp=document.querySelector(cmpSel);"
+            "[document.documentElement,document.body].forEach(function(el){if(!el)return;el.classList.remove('sp-message-open');"
+                "if(cmp&&getComputedStyle(el).overflowY==='hidden')el.style.setProperty('overflow-y','auto','important');});"
+            "if(cmp)unlockedCMP=true;};"
         "var hideNag=function(el){el.style.setProperty('display','none','important');count++;unlockScroll();};"
 
         // X.com virtualizer-safe promoted tweet & promoted trend blocker (localized to mutated containers, cheap textContent before innerText)
@@ -777,7 +791,7 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
         // Low-cost overlay / consent / fundraiser / anti-adblock remover.
         // Cheaply scans direct body/root children + dialog/aside/known CMP containers with textContent pre-gate before layout reads.
         "var O='dialog,[role=\"dialog\"],[role=\"alertdialog\"],[aria-modal=\"true\"],body > div,body > aside,body > section,"
-        "[id*=\"consent\" i],[id*=\"cookie\" i],[id*=\"sp_message\" i],[id*=\"onetrust\" i],[id*=\"admiral\" i]';"
+        "[id*=\"consent\" i],[id*=\"cookie\" i],[id*=\"sp_message\" i],[id*=\"onetrust\" i]';"
         "var nagRe=/disabl(?:e|ing)\\s+(?:your\\s+)?ad\\s*block|powered by admiral|terms of use\\s*\\/\\s*your privacy rights|legal terms and privacy|we and our partners use cookies|your privacy choices|cookie preferences|manage privacy|year-end fundraiser|critical.*fundraiser|support the guardian/i;"
         "var hardNagRe=/disabl(?:e|ing)\\s+(?:your\\s+)?ad\\s*block|powered by admiral|year-end fundraiser|critical.*fundraiser|support the guardian/i;"
         "var checkOverlays=function(full,roots){"
@@ -790,7 +804,7 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
             "var roleAttr=(o.getAttribute('role')||'').toLowerCase();"
             "if(roleAttr==='menu'||roleAttr==='listbox'||roleAttr==='tooltip'||roleAttr==='combobox')continue;"
             "if(o.querySelector('main,article,nav,input[type=\"password\"],textarea,[contenteditable=\"true\"],[contenteditable=\"\"],[role=\"textbox\"]'))continue;"
-            "var cmpMark=/onetrust|cookielaw|sp_message|didomi|cookiebot|usercentrics|osano|admiral|quantcast|qc-cmp|truste|consent-banner|privacy-banner|cookie-banner/i.test((o.id||'')+' '+(typeof o.className==='string'?o.className:''));"
+            "var cmpMark=/onetrust|cookielaw|sp_message|didomi|cookiebot|usercentrics|osano|quantcast|qc-cmp|truste|consent-banner|privacy-banner|cookie-banner/i.test((o.id||'')+' '+(typeof o.className==='string'?o.className:''));"
             "var isDlg=(o.tagName==='DIALOG'||roleAttr==='dialog'||roleAttr==='alertdialog'||o.getAttribute('aria-modal')==='true');"
             "if(isDlg&&!cmpMark&&o.querySelector('form,input[type=\"checkbox\"],input[type=\"radio\"],input[type=\"text\"],input[type=\"email\"],select,[role=\"switch\"],button[type=\"submit\"]')){checkedO.add(o);continue;}"
             // Cheap textContent pre-gate BEFORE getComputedStyle/getBoundingClientRect/innerText
@@ -809,31 +823,16 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
         // UI Seam Healer: batches geometry reads ahead of DOM writes.
         "var healSeams=function(){"
             "if(isYT){try{"
-                "var adItems=document.querySelectorAll('ytd-rich-item-renderer'),ytRm=[];"
-                "for(var yi=0;yi<adItems.length;yi++){var it=adItems[yi];if(it.querySelector('ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-display-ad-renderer,ytd-promoted-sparkles-web-renderer'))ytRm.push(it);}"
-                "for(var yj=0;yj<ytRm.length;yj++){ytRm[yj].remove();count++;}"
-                "var firstIt=document.querySelector('ytd-rich-grid-renderer ytd-rich-item-renderer');var grid=firstIt?firstIt.parentElement:null;"
-                "if(grid&&!grid.querySelector('ytd-rich-grid-row')){"
-                "var kids=Array.from(grid.children),firstSec=kids.findIndex(function(c){return c.tagName==='YTD-RICH-SECTION-RENDERER';});"
-                "if(firstSec>0){var cols=parseInt(getComputedStyle(grid).getPropertyValue('--ytd-rich-grid-items-per-row')||'3',10)||3;"
-                "var pre=kids.slice(0,firstSec).filter(function(c){return c.tagName==='YTD-RICH-ITEM-RENDERER'&&getComputedStyle(c).display!=='none';});"
-                "if(cols>=2&&pre.length>0&&pre.length%cols!==0){var need=cols-(pre.length%cols);"
-                "var after=kids.slice(firstSec+1).filter(function(c){return c.tagName==='YTD-RICH-ITEM-RENDERER'&&getComputedStyle(c).display!=='none'&&!c.querySelector('ytd-ad-slot-renderer');});"
-                "for(var k=0;k<need&&k<after.length;k++){grid.insertBefore(after[k],kids[firstSec]);}}}}"
-                "var rows=Array.from(document.querySelectorAll('ytd-rich-grid-row'));"
+                "ytCleanGrid(ytBoundGrid);"
+                "var rows=Array.prototype.slice.call(document.getElementsByTagName('ytd-rich-grid-row'),0,32);"
                 "for(var ri=0;ri<rows.length-1;ri++){var rc=rows[ri].querySelector('#contents');if(!rc)continue;"
                 "var ipr=parseInt(rows[ri].style.getPropertyValue('--ytd-rich-grid-items-per-row')||'3',10)||3;"
-                "while(rc.querySelectorAll(':scope > ytd-rich-item-renderer').length<ipr){var moved=false;"
+                "while(rc.querySelectorAll(':scope > ytd-rich-item-renderer').length<Math.min(ipr,12)){var moved=false;"
                 "for(var nj=ri+1;nj<rows.length;nj++){var nrc=rows[nj].querySelector('#contents');var nxt=nrc&&nrc.querySelector(':scope > ytd-rich-item-renderer');"
                 "if(nxt){rc.appendChild(nxt);moved=true;break;}}if(!moved)break;}}"
             "}catch(e){}}"
-            "if(isLI){sweepLI([document.documentElement],true);}"
             "if(isForbes){"
                 "document.querySelectorAll('.adblock-detected,.adblock-on').forEach(function(e){e.classList.remove('adblock-detected','adblock-on');});"
-                "var fCards=[];"
-                "document.querySelectorAll('span,div').forEach(function(e){if(e.childElementCount===0&&/^sponsored\\s+by\\b/i.test((e.textContent||'').trim())){"
-                "var card=e.closest('section,article,aside,div[class]');if(card&&!card.querySelector('article,main,nav')&&card.getBoundingClientRect().height<260)fCards.push(card);}});"
-                "for(var fi=0;fi<fCards.length;fi++){hideEl(fCards[fi]);count++;}"
             "}"
             "if(isCNN){"
                 "document.querySelectorAll('.header__wrapper-outer,.header__wrapper-inner').forEach(function(h){"
@@ -845,8 +844,8 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
             "var topCands=document.querySelectorAll('body > div, body > section, body > div > div, body > div > div > div, #__next > div, #__next > div > div, #__next > div > div > div, header > div');"
             "var vw=window.innerWidth||1280,topHide=[];"
             // Read phase: measure all top-band candidates before mutating DOM
-            "for(var j=0;j<topCands.length;j++){var ts=topCands[j];if(seen.has(ts)||checkedSp.has(ts))continue;"
-            "if(ts.tagName==='NAV'||ts.tagName==='MAIN'||ts.tagName==='ARTICLE'||ts.closest('[role=\"dialog\"],dialog,[aria-modal=\"true\"]')||ts.querySelector('nav,main,article,header,h1,h2,h3,p,a,button,input,textarea,[contenteditable],[role=\"textbox\"],[role=\"dialog\"],dialog,video,canvas,img,picture,svg'))continue;"
+            "for(var j=0;j<topCands.length&&j<96&&topHide.length<12;j++){var ts=topCands[j];if(seen.has(ts)||checkedSp.has(ts))continue;"
+            "if(isLI&&ts.closest(LI_CARD_SEL))continue;if(ts.tagName==='NAV'||ts.tagName==='MAIN'||ts.tagName==='ARTICLE'||ts.closest('[role=\"dialog\"],dialog,[aria-modal=\"true\"]')||ts.querySelector('nav,main,article,header,h1,h2,h3,p,a,button,input,textarea,[contenteditable],[role=\"textbox\"],[role=\"dialog\"],dialog,video,canvas,img,picture,svg'))continue;"
             "var rawT=(ts.textContent||'').trim();"
             "if(rawT.length>120)continue;"
             "if(!hasAdHint(ts)&&!(rawT!==''&&adTxt.test(rawT)))continue;"
@@ -855,40 +854,57 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
             "if(tr.top<-20||tr.top>240||tr.width<vw*0.65||tr.height<70||tr.height>360)continue;"
             "if(rawT===''||adTxt.test(rawT)){topHide.push({el:ts,anc:collectCollapse(ts)});}}"
             // Read phase for orphan 'Advertisement' / 'Sponsored' labels
-            "var lbls=document.querySelectorAll('span,div,p,small'),lblHide=[];"
-            "for(var li=0;li<lbls.length&&li<600;li++){var lb=lbls[li];if(lb.childElementCount>0||seen.has(lb))continue;"
-            "var lt=(lb.textContent||'').trim();if(!lt||lt.length>32||!/^(advertisement|ad feedback|sponsored|continue reading below|article continues below|story continues below)$/i.test(lt))continue;"
-            "var lcs=getComputedStyle(lb);if(lcs.display==='none')continue;"
+            "var walk=document.createTreeWalker(document.body,NodeFilter.SHOW_ELEMENT),lblHide=[],fCards=[];"
+            "for(var li=0;li<800&&lblHide.length<24;li++){var lb=walk.nextNode();if(!lb)break;"
+            "if(lb.childElementCount||seen.has(lb)||!lb.matches('span,div,p,small'))continue;"
+            "var lt=(lb.textContent||'').trim();if(!lt)continue;"
+            "if(isForbes&&fCards.length<16&&/^sponsored\\s+by\\b/i.test(lt)){"
+                "var card=lb.closest('section,article,aside,div[class]');if(card&&!seen.has(card)&&!card.querySelector('article,main,nav')&&card.getBoundingClientRect().height<260)fCards.push(card);}"
+            "if(lt.length>32||!/^(advertisement|ad feedback|sponsored|continue reading below|article continues below|story continues below)$/i.test(lt))continue;"
+            "if((isLI&&lb.closest(LI_CARD_SEL))||gone(lb))continue;"
             "lblHide.push({el:lb,anc:collectCollapse(lb)});}"
+            "for(var fi=0;fi<fCards.length;fi++){if(!seen.has(fCards[fi])&&!gone(fCards[fi])){seen.add(fCards[fi]);hideEl(fCards[fi]);count++;}}"
             // Write phase: batch all DOM mutations after reads
             "for(var th=0;th<topHide.length;th++){var item=topHide[th];seen.add(item.el);hideEl(item.el);for(var ai=0;ai<item.anc.length;ai++)hideEl(item.anc[ai]);count++;}"
             "for(var lh=0;lh<lblHide.length;lh++){var litem=lblHide[lh];seen.add(litem.el);hideEl(litem.el);for(var la=0;la<litem.anc.length;la++)hideEl(litem.anc[la]);count++;}"
         "};"
 
-        "var liPromoRe=/^Promoted(?:[\\s\\u00a0]*[\\u00b7\\u2022|][\\s\\u00a0]*(?:[\\d,.]+[KMBkmb]?[\\s\\u00a0]*followers?|Ad))?$/i;"
-        "var liWatchedFr=new WeakMap(),liFrameCleanups=new Set();"
-        "var stopLIFrameWatch=function(fr){var rec=liWatchedFr.get(fr);if(!rec)return;liWatchedFr.delete(fr);liFrameCleanups.delete(rec);try{if(rec.mo)rec.mo.disconnect();}catch(e){}if(rec.t1)clearTimeout(rec.t1);if(rec.t2)clearTimeout(rec.t2);if(rec.t3)clearTimeout(rec.t3);};"
-        "var stopAllLIFrames=function(){liFrameCleanups.forEach(function(rec){try{if(rec.mo)rec.mo.disconnect();}catch(e){}if(rec.t1)clearTimeout(rec.t1);if(rec.t2)clearTimeout(rec.t2);if(rec.t3)clearTimeout(rec.t3);});liFrameCleanups.clear();};"
-        "try{window.addEventListener('pagehide',stopAllLIFrames,{passive:true});}catch(e){}"
-        "var checkLIFrame=function(fr){if(!fr||!fr.isConnected||off()){stopLIFrameWatch(fr);return;}if(seen.has(fr)||gone(fr)){stopLIFrameWatch(fr);return;}"
+        "var liPromoRe=/^(?:Promoted|Sponsored|Sponsorisé|Gesponsert|Promocionado|Patrocinado|Sponsorizzato|Gepromoot)(?:\\s*[\\u00b7\\u2022|]\\s*(?:[\\d,.]+[KMB]?\\s*followers?|Ad))?$/i;"
+        // Watch same-origin placeholder documents until they fill, detach, or navigate, not for a fixed delay.
+        "var liWatchedFr=new Map();"
+        "var stopLIFrameWatch=function(fr){var rec=liWatchedFr.get(fr);if(!rec)return;liWatchedFr.delete(fr);"
+            "rec.mo.disconnect();fr.removeEventListener('load',rec.load);};"
+        "var checkLIFrame=function(fr){if(!fr.isConnected||off()||seen.has(fr)||gone(fr)){stopLIFrameWatch(fr);return;}"
             "var src=String(fr.getAttribute('src')||'');var tit=String(fr.title||fr.getAttribute('aria-label')||'');"
-            "var r=fr.getBoundingClientRect();if(r.width<200||r.width>420||r.height<150||r.height>650)return;"
+            "var r=fr.getBoundingClientRect();"
+            "var rail=r.width>=200&&r.width<=420&&r.height>=150&&r.height<=650;"
+            "var banner=r.width>=280&&r.width<=1000&&r.height>=48&&r.height<=120;"
+            "if(!rail&&!banner)return;"
             "var isAd=/advertisement|promoted|sponsored/i.test(tit);"
             "var blankish=(!src||src==='about:blank'||/\\/ad\\b|doubleclick|googlesyndication/i.test(src));"
-            "if(!isAd&&blankish){try{var fd=fr.contentDocument;if(fd&&fd.body){"
-                "var rawF=(fd.body.textContent||'').trim();"
+            "if(!isAd&&blankish){try{var fd=fr.contentDocument;if(fd){"
+                "var rawF=fd.body?fd.body.textContent:'';"
                 "if(/\\bPromoted\\b|\\bAdvertisement\\b/i.test(rawF)||fd.querySelector('a[href*=\"/ad/\"],[data-ad],[class*=\"ad-banner\"]'))isAd=true;"
                 "else if(!liWatchedFr.has(fr)){"
-                    "var rec={mo:null,t1:0,t2:0,t3:0};liWatchedFr.set(fr,rec);liFrameCleanups.add(rec);"
-                    "fr.addEventListener('load',function(){checkLIFrame(fr);},{passive:true,once:true});"
-                    "try{rec.mo=new MutationObserver(function(){checkLIFrame(fr);});rec.mo.observe(fd.body,{childList:true,subtree:true,characterData:true});}catch(e2){}"
-                    "rec.t1=setTimeout(function(){checkLIFrame(fr);},1500);"
-                    "rec.t2=setTimeout(function(){checkLIFrame(fr);},3200);"
-                    "rec.t3=setTimeout(function(){stopLIFrameWatch(fr);},6000);"
-                "}"
+                    "var mo=new MutationObserver(function(){checkLIFrame(fr);});"
+                    "var load=function(){stopLIFrameWatch(fr);checkLIFrame(fr);};"
+                    "mo.observe(fd,{childList:true,subtree:true,characterData:true});"
+                    "fr.addEventListener('load',load);liWatchedFr.set(fr,{mo:mo,load:load});}"
             "}}catch(e){}}"
             "if(isAd){stopLIFrameWatch(fr);seen.add(fr);hideEl(fr);collapse(fr);count++;post();}};"
-        "var LI_CARD_SEL='.feed-shared-update-v2,.occludable-update,[data-view-name=\"feed-full-update\"],[data-urn*=\"urn:li:activity\"],[data-urn*=\"urn:li:sponsored\"]';"
+        "var LI_UPDATE_SEL='.feed-shared-update-v2,.occludable-update,[data-view-name=\"feed-full-update\"],[data-urn*=\"urn:li:activity\"],[data-urn*=\"urn:li:sponsored\"],"
+            ".jobs-search-results__list-item,.job-card-container,.job-card-list,[data-job-id],[data-occludable-job-id],[data-view-name=\"job-card\"]';"
+        "var LI_CARD_SEL=LI_UPDATE_SEL+',[role=\"listitem\"],[componentkey],[data-ck-li-ad]';"
+        "var liCardFor=function(el){return el.closest(LI_UPDATE_SEL)||el.closest('[role=\"listitem\"]')||el.closest('[componentkey]');};"
+        "var liIsPromoted=function(card){"
+            "var isKnown=card.matches&&card.matches(LI_UPDATE_SEL);"
+            "if(!isKnown&&!(card.querySelector('.update-components-actor__sub-description,.feed-shared-actor__sub-description,.job-card-container__footer-item,[data-urn*=\"urn:li:sponsored\"],a[href*=\"/company/\"],a[href*=\"/in/\"],a[href*=\"/jobs/view/\"]')))return false;"
+            "var nodes=card.querySelectorAll('.update-components-actor__sub-description,.feed-shared-actor__sub-description,.job-card-container__footer-item,header span,span,p,[aria-label]');"
+            "for(var i=0;i<nodes.length;i++){var el=nodes[i];"
+                "var al=(el.getAttribute('aria-label')||'').trim(),tx=(el.textContent||'').trim();"
+                "if(!(liPromoRe.test(al)||liPromoRe.test(tx)))continue;"
+                "if(el.closest('button,[role=\"button\"],.feed-shared-update-v2__description,.update-components-text,[contenteditable],dialog,[role=\"dialog\"]'))continue;"
+                "if(liCardFor(el)===card)return true;}return false;};"
         "var sweepLI=function(roots,full){try{"
             "if(full){document.querySelectorAll('iframe').forEach(checkLIFrame);}"
             "else{for(var rf=0;rf<roots.length;rf++){var rfr=roots[rf];if(!rfr||rfr.nodeType!==1||!rfr.isConnected)continue;if(rfr.tagName==='IFRAME')checkLIFrame(rfr);else if(rfr.querySelectorAll)rfr.querySelectorAll('iframe').forEach(checkLIFrame);}}"
@@ -897,33 +913,30 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
                 "if(!gone(m)){hideNag(m);}});}"
             "var liPath=(location.pathname||'').toLowerCase();"
             "if(/^\\/(notifications|messaging|mypreferences|psettings|settings)(\\/|$)/.test(liPath))return;"
-            "var main=document.querySelector('main,[role=\"main\"]');"
-            "var cardSet=new Set();"
+            "var main=document.querySelector('main,[role=\"main\"]'),cardSet=new Set();"
             "for(var r0=0;r0<roots.length;r0++){var root=roots[r0];if(!root||root.nodeType!==1||!root.isConnected)continue;"
-            "if(root.closest&&root.closest('header,nav,[role=\"navigation\"],[role=\"menu\"],[role=\"dialog\"],dialog,[aria-modal=\"true\"]'))continue;"
-            "var near=root.closest?root.closest(LI_CARD_SEL):null;"
-            "if(near){cardSet.add(near);continue;}"
-            "var scope=root===document.documentElement?(main||root):root;"
-            "if(main&&scope!==main&&!main.contains(scope)&&!scope.contains(main))continue;"
-            "if(scope.querySelectorAll){var fq=scope.querySelectorAll(LI_CARD_SEL);for(var fi=0;fi<fq.length&&cardSet.size<200;fi++)cardSet.add(fq[fi]);}}"
-            "cardSet.forEach(function(card){if(card.closest('header,nav,[role=\"dialog\"],dialog,[aria-modal=\"true\"]'))return;"
-            "var isPromo=false;"
-            "var sub=card.querySelector('.update-components-actor__sub-description,.feed-shared-actor__sub-description');"
-            "if(sub&&/\\bPromoted\\b/i.test(sub.textContent||''))isPromo=true;"
-            "else{var rawC=card.textContent||'';if(/Promoted/i.test(rawC)){var nodes=card.querySelectorAll('span,p');"
-            "for(var i=0;i<nodes.length&&i<80;i++){var el=nodes[i];if(el.childElementCount>2)continue;"
-            "var tx=(el.textContent||'').trim();var al=(el.getAttribute('aria-label')||'').trim();"
-            "if((tx.length>=8&&tx.length<=48&&liPromoRe.test(tx))||(al.length>=8&&al.length<=48&&liPromoRe.test(al))){isPromo=true;break;}}}}"
-            "if(isPromo){if(card.dataset.ckLiAd!=='1'){card.dataset.ckLiAd='1';hideEl(card);collapse(card);if(!seen.has(card)){seen.add(card);count++;}}}"
-            "else if(card.dataset.ckLiAd==='1'){card.style.removeProperty('display');delete card.dataset.ckLiAd;}});"
+                "var near=liCardFor(root);if(near)cardSet.add(near);"
+                "var hidden=root.closest('[data-ck-li-ad]');if(hidden)cardSet.add(hidden);"
+                "if(root.matches(LI_CARD_SEL))cardSet.add(root);"
+                "var fq=root.querySelectorAll(LI_CARD_SEL);for(var fi=0;fi<fq.length;fi++)cardSet.add(fq[fi]);}"
+            "cardSet.forEach(function(card){"
+                "if(main&&!card.closest('main,[role=\"main\"],aside,[role=\"complementary\"]'))return;"
+                "if(card.closest('header,nav,[role=\"navigation\"],[role=\"menu\"],[role=\"dialog\"],dialog,[aria-modal=\"true\"],[contenteditable]'))return;"
+                "if(liIsPromoted(card)){if(card.dataset.ckLiAd!=='1'){"
+                    "liStyles.set(card,hiddenProps.map(function(prop){return [card.style.getPropertyValue(prop),card.style.getPropertyPriority(prop)];}));"
+                    "card.dataset.ckLiAd='1';hideEl(card);if(!seen.has(card)){seen.add(card);count++;}}}"
+                "else if(card.dataset.ckLiAd==='1'){unhideEl(card);delete card.dataset.ckLiAd;seen.delete(card);}});"
         "}catch(e){}};"
         "var sweep=function(){queued=false;sweepTimer=0;try{if(off()||document.hidden)return;var n=count;var now=Date.now();"
-            "var full=!didInit||(overflow&&(now-lastFull>1200));if(full)lastFull=now;didInit=true;overflow=false;"
-            "var roots=full?[document.documentElement]:pending.splice(0,pending.length);"
+            "if(now-lastScroll<140){queue(150);return;}"
+            "var full=!didInit||(overflow&&now-lastFull>1200);"
+            "if(full){lastFull=now;didInit=true;overflow=false;pending.length=0;}"
+            "var roots=full?[document.documentElement]:pending.splice(0);"
+            "if(overflow)queue(Math.max(40,1220-(now-lastFull)));"
             "if(!roots.length)return;"
-            // Active-scroll deferral BEFORE X, LinkedIn, and generic cosmetic scans
-            "if(didInit&&Date.now()-lastScroll<140){if(full){overflow=true;lastFull=0;}else for(var pi=0;pi<roots.length&&pending.length<96;pi++)pending.push(roots[pi]);queue(150);return;}"
-            "if(isX){sweepX(roots,full);if(count!==n)post();return;}"
+            // Native CSS can hide consent dialogs before checkOverlays ever sees a visible one.
+            "if(!unlockedCMP&&(full||roots.some(function(rt){return rt.matches(cmpSel)||rt.querySelector(cmpSel);}))&&document.querySelector(cmpSel))unlockScroll();"
+            "if(isX){sweepX(roots,full);checkOverlays(full,roots);if(count!==n)post();return;}"
             "if(isLI){sweepLI(roots,full);}"
             "for(var r0=0;r0<roots.length;r0++){var root=roots[r0];if(!root||root.nodeType!==1||!root.isConnected)continue;"
             "var slots=[];if(root.matches&&root.matches(S))slots.push(root);"
@@ -937,10 +950,27 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
             "if(full)healSeams();"
             "if(count!==n)post();}catch(e){}};"
         "var queue=function(delay){if(queued)return;queued=true;var ms=typeof delay==='number'?delay:(isX?60:140);sweepTimer=setTimeout(sweep,ms)};"
-        "var onMut=function(list){for(var mi=0;mi<list.length;mi++){var an=list[mi].addedNodes;for(var ni=0;ni<an.length;ni++){var nd=an[ni];if(nd&&nd.nodeType===1){if(pending.length<96)pending.push(nd);else overflow=true;}}}if(pending.length||overflow)queue();};"
+        "var addPending=function(nd){if(!nd||nd.nodeType!==1||!nd.isConnected||pending.includes(nd))return;"
+            "if(pending.length<96)pending.push(nd);else overflow=true;};"
+        "var onMut=function(list){if(off())return;"
+            "if(isLI)liWatchedFr.forEach(function(rec,fr){if(!fr.isConnected)stopLIFrameWatch(fr);});"
+            "for(var mi=0;mi<list.length&&!overflow;mi++){var m=list[mi],an=m.addedNodes;"
+                "if(isLI){var target=m.type==='characterData'?m.target.parentElement:m.target;"
+                    "if(target&&target.closest&&target.closest(LI_CARD_SEL))addPending(target);}"
+                "for(var ni=0;ni<an.length&&!overflow;ni++)addPending(an[ni]);}"
+            "if(pending.length||overflow)queue();};"
         "var mainMutObs=null;"
-        "var attachMainObs=function(){if(mainMutObs||!document.documentElement)return;try{mainMutObs=new MutationObserver(onMut);mainMutObs.observe(document.documentElement,{childList:true,subtree:true});}catch(e){}};"
-        "var start=function(){try{attachMainObs();window.addEventListener('pagehide',function(){if(mainMutObs){try{mainMutObs.disconnect();}catch(e){}mainMutObs=null;}if(sweepTimer){clearTimeout(sweepTimer);sweepTimer=0;}queued=false;},{passive:true});window.addEventListener('pageshow',function(){if(!off()){attachMainObs();overflow=true;queue(40);}},{passive:true});document.addEventListener(\x27visibilitychange\x27,function(){if(!document.hidden){attachMainObs();overflow=true;queue(40);}});sweep();setTimeout(function(){overflow=true;sweep();},1350);}catch(e){}};"
+        "var attachMainObs=function(){if(off()||mainMutObs||!document.documentElement)return;try{mainMutObs=new MutationObserver(onMut);"
+            "mainMutObs.observe(document.documentElement,isLI?{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['aria-label','data-urn']}:{childList:true,subtree:true});}catch(e){}};"
+        "var start=function(){try{attachMainObs();"
+            "window.addEventListener('pagehide',function(){"
+                "if(mainMutObs){mainMutObs.disconnect();mainMutObs=null;}"
+                "liWatchedFr.forEach(function(rec,fr){stopLIFrameWatch(fr);});"
+                "clearTimeout(sweepTimer);clearTimeout(startupTimer);sweepTimer=startupTimer=0;"
+                "pending.length=0;queued=overflow=didInit=unlockedCMP=false;},{passive:true});"
+            "window.addEventListener('pageshow',function(){if(!off()&&!didInit){attachMainObs();queue(40);}},{passive:true});"
+            "document.addEventListener('visibilitychange',function(){if(!document.hidden&&!off()){attachMainObs();didInit=false;queue(40);}});"
+            "sweep();startupTimer=setTimeout(function(){overflow=true;queue(0);},1350);}catch(e){}};"
         "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});else start();"
         "}catch(e){}})();";
 
@@ -972,26 +1002,48 @@ void CKShieldCompileRuleList(NSArray<NSString *> *disabledHosts,
     NSString *sharedDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/dev.clackium.browser/ShieldRules"];
     [NSFileManager.defaultManager createDirectoryAtPath:sharedDir withIntermediateDirectories:YES attributes:nil error:nil];
     WKContentRuleListStore *store = [WKContentRuleListStore storeWithURL:[NSURL fileURLWithPath:sharedDir]] ?: WKContentRuleListStore.defaultStore;
-    // Deliver rule list immediately; clean up older rule hashes asynchronously afterwards.
+    // Deliver the rule list before trimming the shared cache. Other allowlists may be in use.
     void (^finish)(WKContentRuleList * _Nullable, NSError * _Nullable) = ^(WKContentRuleList * _Nullable list, NSError * _Nullable err) {
         if (done) done(list, err);
-        if (list) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [store getAvailableContentRuleListIdentifiers:^(NSArray<NSString *> *ids) {
-                    for (NSString *old in ids) {
-                        if (([old hasPrefix:CKShieldIdentifierPrefix] || [old hasPrefix:@"clackium-shield-"]) && ![old isEqualToString:identifier]) {
-                            [store removeContentRuleListForIdentifier:old completionHandler:^(NSError *e) {
-                                if (e) NSLog(@"Clackium Shield: could not remove stale rule list %@: %@", old, e);
-                            }];
-                        }
-                    }
+        if (!list) return;
+        [store getAvailableContentRuleListIdentifiers:^(NSArray<NSString *> *ids) {
+            const NSUInteger keep = 6;
+            if (ids.count <= keep) return;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                // The store doesn't promise an identifier order. Skip unknown storage formats
+                // and concurrent removals rather than treating missing metadata as stale.
+                NSMutableDictionary<NSString *, NSDate *> *dates = [NSMutableDictionary dictionary];
+                for (NSString *key in ids) {
+                    if (![key hasPrefix:@"clackium-shield-"]) continue;
+                    NSString *file = [@"ContentRuleList-" stringByAppendingString:key];
+                    NSString *path = [sharedDir stringByAppendingPathComponent:file];
+                    NSDate *date = [NSFileManager.defaultManager attributesOfItemAtPath:path error:NULL].fileModificationDate;
+                    if (date) dates[key] = date;
+                }
+                if (dates.count <= keep) return;
+                NSArray<NSString *> *newest = [dates keysSortedByValueUsingComparator:^NSComparisonResult(NSDate *a, NSDate *b) {
+                    return [b compare:a];
                 }];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    for (NSUInteger i = keep; i < newest.count; i++) {
+                        NSString *old = newest[i];
+                        if ([old isEqualToString:identifier]) continue;
+                        [store removeContentRuleListForIdentifier:old completionHandler:^(NSError *e) {
+                            if (e) NSLog(@"Clackium Shield: could not remove stale rule list %@: %@", old, e);
+                        }];
+                    }
+                });
             });
-        }
+        }];
     };
     [store lookUpContentRuleListForIdentifier:identifier completionHandler:^(WKContentRuleList *cached, NSError *lookupErr) {
         (void)lookupErr; // A miss is expected; compile reports real failures.
-        if (cached) { finish(cached, nil); return; }
+        if (cached) {
+            NSString *hitPath = [sharedDir stringByAppendingPathComponent:[@"ContentRuleList-" stringByAppendingString:identifier]];
+            [NSFileManager.defaultManager setAttributes:@{NSFileModificationDate: [NSDate date]} ofItemAtPath:hitPath error:NULL];
+            finish(cached, nil);
+            return;
+        }
         [store compileContentRuleListForIdentifier:identifier encodedContentRuleList:json completionHandler:finish];
     }];
 }

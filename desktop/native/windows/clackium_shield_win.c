@@ -124,6 +124,7 @@ static const char *const k_shield_hosts[] = {
     "taboola.com",
     "tapad.com",
     "teads.tv",
+    "tr.linkedin.com",
     "triplelift.com",
     "turn.com",
     "yieldmo.com",
@@ -172,9 +173,17 @@ static int ck_host_matches_entry(const char *host, const char *pattern)
     return 0;
 }
 
+static const char *const k_ad_paths[] = {
+    "/pagead/", "/adserver/", "/gpt/pubads", "/gampad/ads",
+    "/api/stats/ads", "/ptracking?", "/collect?v=", "/pixel.gif"
+};
+
+#define CK_AD_PATH_COUNT ((int)(sizeof(k_ad_paths) / sizeof(k_ad_paths[0])))
+
 int ck_shield_rule_count(void)
 {
-    return CK_SHIELD_HOST_COUNT + CK_TRACKING_PARAM_COUNT + 18;
+    /* Count the actual host, parameter and path tables, not a script estimate. */
+    return CK_SHIELD_HOST_COUNT + CK_TRACKING_PARAM_COUNT + CK_AD_PATH_COUNT;
 }
 
 int ck_shield_host_in_list(const char *host, char **list, int count)
@@ -214,11 +223,8 @@ static int ck_url_has_ad_path(const char *url)
     path = strstr(url, "://");
     path = path ? strchr(path + 3, '/') : url;
     if (!path) return 0;
-    if (strstr(path, "/pagead/") || strstr(path, "/adserver/") ||
-        strstr(path, "/gpt/pubads") || strstr(path, "/gampad/ads") ||
-        strstr(path, "/api/stats/ads") || strstr(path, "/ptracking?") ||
-        strstr(path, "/collect?v=") || strstr(path, "/pixel.gif")) {
-        return 1;
+    for (int i = 0; i < CK_AD_PATH_COUNT; i++) {
+        if (strstr(path, k_ad_paths[i])) return 1;
     }
     return 0;
 }
@@ -242,10 +248,10 @@ int ck_shield_is_blocked_url(const char *req_url, const char *page_host,
     ck_normalize_host(req_host, norm_req, sizeof(norm_req));
     if (!norm_req[0]) return 0;
 
+    /* Both the tracker table and path heuristics are third-party rules. */
+    if (norm_page[0] && ck_host_matches_entry(norm_req, norm_page)) return 0;
     if (ck_host_is_tracker(norm_req)) return 1;
-    /* Never block same-origin page navigations on path heuristics alone. */
-    if (norm_page[0] && strcmp(norm_req, norm_page) != 0 && ck_url_has_ad_path(req_url))
-        return 1;
+    if (norm_page[0] && ck_url_has_ad_path(req_url)) return 1;
     return 0;
 }
 
@@ -272,6 +278,14 @@ static int ck_is_tracking_param(const char *name, const char *norm_host)
     return 0;
 }
 
+static int ck_hex_digit(unsigned char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
 int ck_shield_strip_url(const char *url, char *out, size_t cap)
 {
     const char *q, *frag, *p, *end;
@@ -288,7 +302,7 @@ int ck_shield_strip_url(const char *url, char *out, size_t cap)
         return 0;
     }
     q = strchr(url, '?');
-    if (!q) {
+    if (!q || memchr(url, '#', (size_t)(q - url))) {
         snprintf(out, cap, "%s", url);
         return 0;
     }
@@ -311,7 +325,18 @@ int ck_shield_strip_url(const char *url, char *out, size_t cap)
         size_t i, out_i = 0;
 
         for (i = 0; i < nlen && out_i + 1 < sizeof(pname); i++) {
-            pname[out_i++] = (char)tolower((unsigned char)p[i]);
+            /* Decode names only; copy kept pairs directly from the encoded URL. */
+            unsigned char c = (unsigned char)p[i];
+            if (c == '%' && i + 2 < nlen) {
+                int hi = ck_hex_digit((unsigned char)p[i + 1]);
+                int lo = ck_hex_digit((unsigned char)p[i + 2]);
+                if (hi >= 0 && lo >= 0) {
+                    c = (unsigned char)((hi << 4) | lo);
+                    i += 2;
+                }
+            }
+            /* A decoded NUL must not truncate a longer name to a tracker key. */
+            pname[out_i++] = c ? (char)tolower(c) : '%';
         }
         pname[out_i] = '\0';
 
@@ -339,7 +364,7 @@ int ck_shield_strip_url(const char *url, char *out, size_t cap)
 WCHAR *ck_shield_build_user_script_w(char **disabled_hosts, int disabled_count)
 {
     CKBuf b;
-    int i;
+    int i, emitted = 0;
     WCHAR *wide;
 
     ck_buf_init(&b);
@@ -347,9 +372,9 @@ WCHAR *ck_shield_build_user_script_w(char **disabled_hosts, int disabled_count)
         "(function(){'use strict';try{"
         "if(window.__ckShieldInstalled)return;window.__ckShieldInstalled=true;"
         "var D=[");
-    for (i = 0; i < disabled_count; i++) {
+    for (i = 0; disabled_hosts && i < disabled_count; i++) {
         if (!disabled_hosts[i] || !*disabled_hosts[i]) continue;
-        if (i > 0) ck_buf_append_char(&b, ',');
+        if (emitted++) ck_buf_append_char(&b, ',');
         ck_buf_append_json_str(&b, disabled_hosts[i]);
     }
     ck_buf_append(&b,
@@ -357,8 +382,8 @@ WCHAR *ck_shield_build_user_script_w(char **disabled_hosts, int disabled_count)
         "var h=(location.hostname||'').toLowerCase().replace(/^www\\./,'');"
         "for(var i=0;i<D.length;i++){if(h===D[i]||h.endsWith('.'+D[i]))return;}"
         /* Anti-adblock benign stubs */
-        "try{Object.defineProperty(window,'canRunAds',{get:function(){return true;},configurable:true});}catch(_){}"
-        "try{Object.defineProperty(window,'isAdBlockActive',{get:function(){return false;},configurable:true});}catch(_){}"
+        "try{Object.defineProperty(window,'canRunAds',{get:function(){return true;},set:function(){},configurable:true});}catch(_){}"
+        "try{Object.defineProperty(window,'isAdBlockActive',{get:function(){return false;},set:function(){},configurable:true});}catch(_){}"
         /* Cosmetic CSS injection */
         "var css='ins.adsbygoogle,[id^=\"google_ads_\"],iframe[src*=\"doubleclick.net\"],"
         "iframe[src*=\"googlesyndication.com\"],.taboola,.outbrain,[data-ad-slot],"
@@ -372,34 +397,38 @@ WCHAR *ck_shield_build_user_script_w(char **disabled_hosts, int disabled_count)
         "if(document.documentElement)injectCss();else document.addEventListener('DOMContentLoaded',injectCss,{once:true});"
         /* Event-driven YouTube ad observer (ZERO setInterval / polling!) */
         "if(h==='youtube.com'||h.endsWith('.youtube.com')){"
+        "var attachedPlayer=null,mutedVideo=null;"
+        "var restoreMute=function(){var v=mutedVideo;if(!v)return;mutedVideo=null;"
+            "if(v.dataset.ckPrevMuted!==undefined){v.muted=v.dataset.ckPrevMuted==='1';delete v.dataset.ckPrevMuted;}};"
         "var handleAd=function(){"
-        "var player=document.querySelector('.html5-video-player');"
-        "if(!player||!player.classList.contains('ad-showing'))return;"
-        "var skip=player.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern');"
-        "if(skip){try{skip.click();}catch(_){}}"
-        "var v=player.querySelector('video');"
-        "if(v){v.muted=true;if(isFinite(v.duration)&&v.duration>0.5)try{v.currentTime=v.duration-0.05;}catch(_){}}"
+            "var player=attachedPlayer;"
+            "if(!player||!player.isConnected||(!player.classList.contains('ad-showing')&&!player.classList.contains('ad-interrupting'))){restoreMute();return;}"
+            "var v=player.querySelector('video');"
+            "if(v!==mutedVideo)restoreMute();"
+            "if(v){if(v.dataset.ckPrevMuted===undefined)v.dataset.ckPrevMuted=v.muted?'1':'0';"
+                "mutedVideo=v;v.muted=true;"
+                "if(isFinite(v.duration)&&v.duration>0.5&&v.currentTime<v.duration-0.05)try{v.currentTime=v.duration-0.05;}catch(_){}}"
+            "var skip=player.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern');"
+            "if(skip){try{skip.click();}catch(_){}}"
         "};"
-        "var attachedPlayer=null,attachedVideo=null,playerMo=null;"
-        "var bindPlayer=function(){"
-        "var player=document.querySelector('.html5-video-player');"
-        "if(player&&player!==attachedPlayer){"
-        "attachedPlayer=player;"
-        "if(playerMo)playerMo.disconnect();"
-        "playerMo=new MutationObserver(handleAd);"
-        "playerMo.observe(player,{attributes:true,attributeFilter:['class'],childList:true,subtree:true});"
-        "handleAd();}"
-        "var v=player?player.querySelector('video'):null;"
-        "if(v&&v!==attachedVideo){"
-        "attachedVideo=v;"
-        "v.addEventListener('playing',handleAd,true);"
-        "v.addEventListener('loadedmetadata',handleAd,true);"
-        "v.addEventListener('durationchange',handleAd,true);"
-        "}};"
+        "var playerMo=new MutationObserver(handleAd);"
         "var rootMo=new MutationObserver(function(){if(!attachedPlayer||!attachedPlayer.isConnected)bindPlayer();});"
-        "var startYt=function(){bindPlayer();if(document.body)rootMo.observe(document.body,{childList:true,subtree:true});};"
-        "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',startYt,{once:true});else startYt();"
-        "window.addEventListener('yt-navigate-finish',bindPlayer,true);"
+        "var unbind=function(){playerMo.disconnect();rootMo.disconnect();restoreMute();attachedPlayer=null;};"
+        "var bindPlayer=function(){"
+            "var player=document.querySelector('.html5-video-player');"
+            "if(player!==attachedPlayer)unbind();"
+            "if(!player){rootMo.observe(document.body||document.documentElement,{childList:true,subtree:true});return;}"
+            "rootMo.disconnect();attachedPlayer=player;"
+            "playerMo.observe(player,{attributes:true,attributeFilter:['class'],childList:true,subtree:true});"
+            "handleAd();};"
+        /* Capture media events even when a player or its video is replaced. */
+        "var onMedia=function(e){if(!attachedPlayer||!attachedPlayer.isConnected)bindPlayer();else if(attachedPlayer.contains(e.target))handleAd();};"
+        "document.addEventListener('playing',onMedia,true);"
+        "document.addEventListener('loadedmetadata',onMedia,true);"
+        "document.addEventListener('durationchange',onMedia,true);"
+        "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',bindPlayer,{once:true});else bindPlayer();"
+        "window.addEventListener('yt-navigate-finish',function(){restoreMute();bindPlayer();},true);"
+        "window.addEventListener('pagehide',unbind);window.addEventListener('pageshow',bindPlayer);"
         "}"
         "}catch(_){}})();");
 

@@ -148,7 +148,7 @@ static char *ck_winhttp_get_text(const char *url, DWORD *out_status)
     uc.dwUrlPathLength = 1024;
     if (!WinHttpCrackUrl(wurl, 0, 0, &uc)) goto fail;
 
-    hSession = WinHttpOpen(L"Clackium/0.5.0 (Windows)",
+    hSession = WinHttpOpen(L"Clackium/0.5.1 (Windows)",
                            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) goto fail;
@@ -221,7 +221,7 @@ static int ck_winhttp_download_file_w(const char *url, const WCHAR *dst_path)
     uc.dwUrlPathLength = 1024;
     if (!WinHttpCrackUrl(wurl, 0, 0, &uc)) goto done;
 
-    hSession = WinHttpOpen(L"Clackium/0.5.0 (Windows)",
+    hSession = WinHttpOpen(L"Clackium/0.5.1 (Windows)",
                            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) goto done;

@@ -180,7 +180,15 @@ int main(void) {
             id tab2 = [ctrl createTabWithURL:@"https://example.com/two" select:NO];
             id tab3 = [ctrl createTabWithURL:@"https://example.com/meet" select:NO];
             [tab3 setValue:@YES forKey:@"hasMediaCapture"];
-            spin(0.3);
+            [tab2 setValue:@YES forKey:@"loading"];
+            [ctrl transitionTabToColdIfIdle:tab2];
+            [ctrl discardTabIfEligible:tab2];
+            check([tab2 valueForKey:@"webView"] != nil && [[tab2 valueForKey:@"lifecycleState"] integerValue] == 1,
+                  "tab-lifecycle-loading-tab-protected", @"loading tab kept warm");
+            NSDate *loadWait = [NSDate dateWithTimeIntervalSinceNow:2.0];
+            while ([[tab2 valueForKey:@"loading"] boolValue] && [loadWait timeIntervalSinceNow] > 0) spin(0.05);
+            [tab2 setValue:@NO forKey:@"loading"];
+            spin(0.15);
 
             // Transition tab2 to Cold
             [ctrl transitionTabToColdIfIdle:tab2];

@@ -32,4 +32,7 @@ CGImageRef _Nullable CKMetalCompositeLayers(CGImageRef _Nullable pageImg,
                                             BOOL darkBackdrop,
                                             BOOL chromeOnTop);
 
+// Releases cached Metal scratch textures under system memory pressure.
+void CKMetalPurgeCaches(void);
+
 NS_ASSUME_NONNULL_END

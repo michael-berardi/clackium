@@ -9,7 +9,7 @@
     shield: { enabled: false, ruleCount: 0, disabledHosts: [] },
     darkMode: { mode: 'auto', systemDark: true, effectiveOn: false, disabledHosts: [] },
     bridge: { connected: false, hostInstalled: false, cookieCount: 0, syncing: false, lastError: '' },
-    tabs: [], activeTabId: '', bookmarks: [], bookmarkFolders: [], favicons: {}, history: [], downloads: [], webapps: [],
+    tabs: [], activeTabId: '', bookmarks: [], bookmarkFolders: [], favicons: Object.create(null), history: [], downloads: [], webapps: [],
     update: { available: false, latest: '', notes: '', autoUpdate: false, checking: false, installing: false, status: '' },
     passwords: { count: 0, passkeys: 0 }
   };
@@ -55,15 +55,18 @@
     if (cc.has(last2)) return parts.length >= 4 ? parts.slice(-3).join('.') : '';
     return last2;
   };
-  let favRev = 0;
   const favRevByHost = new Map();
-  const favHostKey = (urlOrHost) => { const nh = normHost(urlOrHost); if (!nh) return ""; return (favRevByHost.get(nh) || 0) + ":" + (favRevByHost.get(apexHost(nh)) || 0) + ":" + favRev; };
-  const favOf = (urlOrHost, explicit) => {
-    if (explicit) return explicit;
+  const favHostKey = (urlOrHost) => {
     const nh = normHost(urlOrHost);
-    if (!nh) return '';
-    const m = state.favicons || {};
+    const host = state.favicons[nh] ? nh : apexHost(nh);
+    return host + ':' + (favRevByHost.get(host) || 0);
+  };
+  const favOf = (urlOrHost, explicit) => {
+    const nh = normHost(urlOrHost);
+    if (!nh) return explicit || '';
+    const m = state.favicons;
     if (m[nh]) return m[nh];
+    if (explicit) return explicit;
     const ap = apexHost(nh);
     if (ap && m[ap]) return m[ap];
     const t = state.tabs.find((x) => normHost(x.url || x.host) === nh && x.favicon);
@@ -126,10 +129,13 @@
     if (patch.historyAdd && patch.historyAdd.url) {
       state.history = [patch.historyAdd, ...(state.history || [])].slice(0, 80);
     }
-    if (patch.favicons && typeof patch.favicons === 'object') { state.favicons = { ...state.favicons, ...patch.favicons }; favRev++; }
-    if (patch.faviconDelta && typeof patch.faviconDelta === 'object') {
-      state.favicons = { ...state.favicons, ...patch.faviconDelta };
-      for (const hKey of Object.keys(patch.faviconDelta)) { favRevByHost.set(hKey, (favRevByHost.get(hKey) || 0) + 1); }
+    for (const icons of [patch.favicons, patch.faviconDelta]) {
+      if (!icons || typeof icons !== 'object') continue;
+      for (const [host, src] of Object.entries(icons)) {
+        if (state.favicons[host] === src) continue;
+        state.favicons[host] = src;
+        favRevByHost.set(host, (favRevByHost.get(host) || 0) + 1);
+      }
     }
     for (const k of MERGED) if (patch[k]) state[k] = { ...state[k], ...patch[k] };
     if (patch.bookmarkFeedback && mirror) showBookmarkPill(!!patch.bookmarkFeedback.added, patch.bookmarkFeedback.title || '');
@@ -629,7 +635,7 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
       $('nt-marks-wrap').hidden = !hasFavSection;
       const markKey = [
         ...folders.map((f) => ['F', f, state.bookmarks.filter((b) => b.folder === f).length]),
-        ...topMarks.map((m) => ['B', m.url, m.title, favOf(m.url, m.favicon) ? favRev : 0])
+        ...topMarks.map((m) => ['B', m.url, m.title, favOf(m.url, m.favicon) ? favHostKey(m.url) : ''])
       ];
       keyed($('nt-marks'), markKey, () => [
         ...folders.map((f) => {
@@ -1287,7 +1293,12 @@ bookmarks() {
     qa: toggleQa,
     settings: () => { if (ui.modal === 'settings') closeOverlays(); else openModal('settings'); },
     spotlight: () => openSpot('go'),
-    darktoggle: () => setDark(state.darkMode.mode === 'off' ? { op: 'setMode', mode: 'on' } : { op: 'toggleSite', host: pageHost() }),
+    darktoggle: () => {
+      const host = pageHost();
+      setDark(!host || !state.darkMode.effectiveOn
+        ? { op: 'setMode', mode: state.darkMode.effectiveOn ? 'off' : 'on' }
+        : { op: 'toggleSite', host });
+    },
     copylink: copyLink,
     openext: () => act('native.nav', { op: 'openExternal', url: pageUrl() }),
     findprev: () => find(true),
