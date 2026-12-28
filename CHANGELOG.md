@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.6 — 2026-12-28
+
+- Rebuilt macOS (Apple Silicon) desktop/headless binaries and Windows x86_64 desktop/headless archives on Bezel 0.7.8 and Clack 0.10.10.
+
 ## 0.5.5 — 2026-12-28
 
 - Rebuilt macOS (Apple Silicon) desktop/headless binaries and Windows x86_64 desktop/headless archives cleanly on Bezel 0.7.7 and Clack 0.10.9.
