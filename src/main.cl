@@ -21,7 +21,7 @@ mod webapp;
 
 use serde_json::{json, Value};
 
-const VERSION: &str = "0.5.3";
+const VERSION: &str = "0.5.4";
 
 fn print_help() {
     println!("Clackium {} — fast native browser in Clack (desktop + headless QA/agent engine)", VERSION);
@@ -43,7 +43,7 @@ fn print_help() {
     println!("  meta <URL>                 Extract page metadata, OpenGraph, Twitter, JSON-LD");
     println!("  tables <URL>               Extract data tables (--csv or JSON)");
     println!("  extract <URL> --spec JSON  Structured selector JSON extraction");
-    println!("  crawl <URL>                Concurrent multi-page crawl (--max-pages, --depth, --concurrency)");
+    println!("  crawl <URL>                Concurrent multi-page crawl (--max-pages, --depth, --concurrency; default format: links)");
     println!("");
     println!("HEADLESS RENDER, QA & INTERACTION (offscreen WebKit, zero visible windows):");
     println!("  screenshot <URL> -o <OUT>  Take PNG/JPEG screenshot (--full-page, --width, --height, --selector)");
@@ -52,6 +52,7 @@ fn print_help() {
     println!("  snapshot <URL>             Live accessibility tree with @e1..@eN refs (--js)");
     println!("  audit <URL>                QA + WCAG 2.1 AA accessibility & responsive audit (--mobile, --wide)");
     println!("  run <URL> --actions JSON   Run an array of click/fill/type/select/check/hover/press/scroll/wait steps; -o saves a final screenshot");
+    println!("  hover                      Simulates JS pointer/mouse events; does not activate CSS :hover");
     if cfg!(target_os = "macos") {
         println!("  macOS screenshot step:     {{\"op\":\"screenshot\",\"path\":\"step.png\"}} (optional target selector)");
     }
@@ -78,7 +79,7 @@ fn normalize_url(raw: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
-    if s.starts_with("http://") || s.starts_with("https://") || s.starts_with("file://") || s.starts_with("about:") || s.starts_with("data:") {
+    if s.split_once("://").map_or(false, |(scheme, _)| scheme.chars().all(|c| c.is_ascii_alphabetic())) || s.starts_with("about:") || s.starts_with("data:") {
         return s.to_string();
     }
     if s.starts_with("localhost") || s.starts_with("127.0.0.1") || s.starts_with("[::1]") {
@@ -91,6 +92,7 @@ fn get_flag_val(args: &[String], long: &str, short: &str) -> Option<String> {
     let mut i: usize = 0;
     while i < args.len() {
         let a = &args[i];
+        if a == "--" { break; }
         if a == long || (!short.is_empty() && a == short) {
             if i + 1 < args.len() {
                 return Some(args[i + 1].clone());
@@ -100,13 +102,17 @@ fn get_flag_val(args: &[String], long: &str, short: &str) -> Option<String> {
         if a.starts_with(&eq_prefix) {
             return Some(a[eq_prefix.len()..].to_string());
         }
-        i += 1;
+        i += if takes_value(a) { 2 } else { 1 };
     }
     None
 }
 
 fn has_flag(args: &[String], long: &str, short: &str) -> bool {
+    let mut skip = false;
     for a in args {
+        if skip { skip = false; continue; }
+        if a == "--" { break; }
+        skip = takes_value(a);
         if a == long || (!short.is_empty() && a == short) {
             return true;
         }
@@ -114,7 +120,7 @@ fn has_flag(args: &[String], long: &str, short: &str) -> bool {
     false
 }
 
-fn first_positional(args: &[String]) -> Option<String> {
+fn takes_value(a: &str) -> bool {
     let value_flags = [
         "-o", "-e", "-s", "-n", "-d", "-c", "-v", "-p", "-f", "-b",
         "--output", "--spec", "--script", "--width", "--height", "--dpr",
@@ -125,27 +131,29 @@ fn first_positional(args: &[String]) -> Option<String> {
         "--max-pages", "--depth", "--concurrency", "--actions", "--http",
         "--name", "--value", "--path", "--file", "--input", "--seconds",
     ];
-    let mut i: usize = 0;
+    value_flags.contains(&a)
+}
+
+fn positionals(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut options = true;
     while i < args.len() {
         let a = &args[i];
-        if a.starts_with('-') {
-            let mut takes_val = false;
-            for vf in &value_flags {
-                if a == *vf {
-                    takes_val = true;
-                    break;
-                }
-            }
-            if takes_val {
-                i += 2;
-                continue;
-            }
+        if options && a == "--" {
+            options = false;
+        } else if options && takes_value(a) {
             i += 1;
-            continue;
+        } else if !options || !a.starts_with('-') {
+            out.push(a.clone());
         }
-        return Some(a.clone());
+        i += 1;
     }
-    None
+    out
+}
+
+fn first_positional(args: &[String]) -> Option<String> {
+    positionals(args).into_iter().next()
 }
 
 fn jar_path_from_args(args: &[String]) -> String {
@@ -158,7 +166,7 @@ fn jar_path_from_args(args: &[String]) -> String {
     cookies::CookieJar::default_path()
 }
 
-fn load_page_html(url: &str, use_js: bool, args: &[String], jar: &mut cookies::CookieJar) -> Result<(String, String), String> {
+fn load_page_html(url: &str, use_js: bool, composed: bool, args: &[String], jar: &mut cookies::CookieJar) -> Result<(String, String), String> {
     let timeout_ms: i64 = get_flag_val(args, "--timeout", "")
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(15000);
@@ -175,6 +183,10 @@ fn load_page_html(url: &str, use_js: bool, args: &[String], jar: &mut cookies::C
             } else {
                 resp.error
             });
+        }
+        let kind = resp.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if (!kind.is_empty() && !kind.starts_with("text/") && !kind.ends_with("json") && !kind.ends_with("xml") && kind != "application/javascript") || resp.body.starts_with("%PDF-") {
+            return Err(format!("unsupported binary content type for extraction: {}", kind));
         }
         let final_u = if resp.final_url.is_empty() { url.to_string() } else { resp.final_url };
         return Ok((final_u, resp.body));
@@ -194,6 +206,8 @@ fn load_page_html(url: &str, use_js: bool, args: &[String], jar: &mut cookies::C
         "wait_selector": wait_selector,
         "timeout_ms": timeout_ms,
         "cookies": url_cookies,
+        "user_agent": get_flag_val(args, "--user-agent", "").unwrap_or_default(),
+        "composed_html": composed,
         "want_html": true,
         "want_cookies": true
     });
@@ -205,6 +219,9 @@ fn load_page_html(url: &str, use_js: bool, args: &[String], jar: &mut cookies::C
             }
         }
     }
+    warn_partial(&resp);
+    let status = resp["status"].as_i64().unwrap_or(0);
+    if status >= 400 { return Err(format!("HTTP fetch failed with status {}", status)); }
     let html_str = match resp.get("html").and_then(|v| v.as_str()) {
         Some(text) if !text.is_empty() => text.to_string(),
         _ => return Err("render: missing HTML output".to_string()),
@@ -241,7 +258,7 @@ fn cmd_extract_family(cmd: &str, args: &[String]) -> i32 {
         let _ = chrome_bridge::pull_cookies("auto", "", "Default", "", "", &mut jar);
     }
 
-    let (final_url, body) = match load_page_html(&url, use_js, args, &mut jar) {
+    let (final_url, body) = match load_page_html(&url, use_js, matches!(cmd, "text" | "markdown"), args, &mut jar) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {}", e);
@@ -327,6 +344,12 @@ fn parse_actions(text: &str) -> Result<Value, String> {
     Ok(actions)
 }
 
+fn warn_partial(resp: &Value) {
+    if resp["timed_out"].as_bool() == Some(true) {
+        eprintln!("warning: navigation timed out before load finished; result is partial");
+    }
+}
+
 fn cmd_render_family(cmd: &str, args: &[String]) -> i32 {
     if cmd == "eval" && has_flag(args, "--jsc", "") {
         let script = match get_flag_val(args, "--script", "-e").or_else(|| first_positional(args)) {
@@ -363,7 +386,7 @@ fn cmd_render_family(cmd: &str, args: &[String]) -> i32 {
     }
 
     if cmd == "snapshot" && !has_flag(args, "--js", "") && has_flag(args, "--fast", "") {
-        let (final_url, body) = match load_page_html(&url, false, args, &mut jar) {
+        let (final_url, body) = match load_page_html(&url, false, false, args, &mut jar) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("error: {}", e);
@@ -408,9 +431,10 @@ fn cmd_render_family(cmd: &str, args: &[String]) -> i32 {
 
     if cmd == "screenshot" {
         let out_path = get_flag_val(args, "--output", "-o").unwrap_or_else(|| "screenshot.png".to_string());
-        let fmt = get_flag_val(args, "--format", "").unwrap_or_else(|| {
-            if out_path.ends_with(".jpg") || out_path.ends_with(".jpeg") { "jpeg".to_string() } else { "png".to_string() }
-        });
+        let fmt = match mcp::screenshot_format(&out_path, &get_flag_val(args, "--format", "").unwrap_or_default()) {
+            Ok(fmt) => fmt,
+            Err(e) => { eprintln!("error: {}", e); return 2; }
+        };
         let quality: i64 = get_flag_val(args, "--quality", "").and_then(|s| s.parse::<i64>().ok()).unwrap_or(85);
         req["screenshot"] = json!(out_path);
         req["full_page"] = json!(has_flag(args, "--full-page", "") || has_flag(args, "--full", ""));
@@ -465,7 +489,7 @@ fn cmd_render_family(cmd: &str, args: &[String]) -> i32 {
         req["want_console"] = json!(true);
     }
 
-    let resp = match render::navigate_and_run(&req) {
+    let mut resp = match render::navigate_and_run(&req) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {}", e);
@@ -490,6 +514,12 @@ fn cmd_render_family(cmd: &str, args: &[String]) -> i32 {
         }
     }
 
+    // The cookie snapshot is private jar transport, never CLI output.
+    if let Some(fields) = resp.as_object_mut() {
+        fields.remove("cookies");
+        fields.remove("cookies_complete");
+    }
+    warn_partial(&resp);
     if cmd == "screenshot" {
         if has_flag(args, "--json", "") {
             println!("{}", serde_json::to_string(&resp).unwrap_or_default());
@@ -515,9 +545,6 @@ fn cmd_render_family(cmd: &str, args: &[String]) -> i32 {
             println!("saved {} ({} ms)", p, ms);
         }
     } else if cmd == "eval" {
-        if resp.get("timed_out").and_then(|v| v.as_bool()).unwrap_or(false) {
-            eprintln!("warning: navigation timed out before load finished; result is partial");
-        }
         if let Some(val) = resp.get("eval_result") {
             if let Some(s) = val.as_str() {
                 println!("{}", s);
@@ -526,10 +553,10 @@ fn cmd_render_family(cmd: &str, args: &[String]) -> i32 {
             }
         }
     } else if cmd == "snapshot" {
-        let out = resp.get("snapshot").unwrap_or(&resp);
-        println!("{}", serde_json::to_string_pretty(out).unwrap_or_default());
-    } else if cmd == "audit" {
-        println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+        let mut out = resp["snapshot"].clone();
+        out["status"] = resp["status"].clone();
+        if resp["timed_out"].as_bool() == Some(true) { out["timed_out"] = json!(true); }
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     } else {
         println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
     }
@@ -562,7 +589,7 @@ fn cmd_crawl(args: &[String]) -> i32 {
     };
     let out = http_client::crawl(&url, &opts, Some(&jar));
     println!("{}", out);
-    0
+    reply_code(&out)
 }
 
 fn cmd_cookies(args: &[String]) -> i32 {
@@ -874,10 +901,9 @@ fn cmd_session(args: &[String]) -> i32 {
         "hover" => json!({"op": "hover", "target": first_positional(rest).unwrap_or_default()}),
         "check" => json!({"op": "check", "target": first_positional(rest).unwrap_or_default()}),
         "fill" | "type" | "select" => {
-            let pos1 = first_positional(rest).unwrap_or_default();
-            let val = get_flag_val(rest, "--value", "-v").unwrap_or_else(|| {
-                if rest.len() >= 2 && !rest[1].starts_with('-') { rest[1].clone() } else { String::new() }
-            });
+            let mut pos = positionals(rest).into_iter();
+            let pos1 = pos.next().unwrap_or_default();
+            let val = get_flag_val(rest, "--value", "-v").or_else(|| pos.next()).unwrap_or_default();
             json!({"op": sub, "target": pos1, "value": val})
         }
         "press" => json!({"op": "press", "value": first_positional(rest).unwrap_or_default()}),
@@ -886,6 +912,7 @@ fn cmd_session(args: &[String]) -> i32 {
         "screenshot" => json!({
             "op": "screenshot",
             "path": get_flag_val(rest, "--output", "-o").or_else(|| first_positional(rest)).unwrap_or_else(|| "session.png".to_string()),
+            "format": get_flag_val(rest, "--format", "").unwrap_or_default(),
             "full_page": has_flag(rest, "--full-page", "")
         }),
         "pdf" => json!({
@@ -1002,10 +1029,19 @@ fn main() {
         return;
     }
 
-    if args.contains(&"--sound".to_string()) {
-        args.retain(|a| a != "--sound");
-        std::env::set_var("CLACKIUM_SOUND", "1");
-    }
+    // Do not consume a literal --sound after -- or as an option value.
+    let mut options = true;
+    let mut skip = false;
+    args.retain(|a| {
+        if skip { skip = false; return true; }
+        if a == "--" { options = false; }
+        if options && a == "--sound" {
+            std::env::set_var("CLACKIUM_SOUND", "1");
+            return false;
+        }
+        skip = options && takes_value(a);
+        true
+    });
     if args.is_empty() {
         print_help();
         return;
@@ -1108,4 +1144,15 @@ fn short_value_flags_before_url_parse_positionally() {
     assert_eq!(first_positional(&a), Some("https://example.com".to_string()));
     let b: Vec<String> = vec!["-o", "out.png", "-v", "val", "-s", "qa", "https://example.org"].into_iter().map(|s| s.to_string()).collect();
     assert_eq!(first_positional(&b), Some("https://example.org".to_string()));
+}
+
+#[test]
+fn session_positionals_ignore_option_values() {
+    for args in [["--session", "foo", "#q", "Hello"], ["#q", "--session", "foo", "Hello"], ["#q", "Hello", "-s", "foo"]] {
+        let a: Vec<String> = args.iter().map(|x| x.to_string()).collect();
+        assert_eq!(positionals(&a), vec!["#q".to_string(), "Hello".to_string()]);
+    }
+    let a = vec!["--value=".to_string(), "--".to_string(), "--value".to_string(), "text".to_string()];
+    assert_eq!(get_flag_val(&a, "--value", "-v"), Some(String::new()));
+    assert_eq!(first_positional(&a), Some("--value".to_string()));
 }

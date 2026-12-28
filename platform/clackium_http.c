@@ -152,6 +152,64 @@ static const char *transcode(Buf *body, const char *label, Buf *out) {
     return NULL;
 }
 
+/* Only inspect real meta attributes. Skip comments and quoted attribute
+ * values, including embedded markup on unrelated tags. */
+static int html_charset(const char *s, size_t n, char *label, size_t cap) {
+    static const char *const raw_tags[] = {
+        "script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", NULL
+    };
+    const char *raw = NULL;
+    size_t raw_len = 0;
+    for (size_t i = 0; i < n;) {
+        if (s[i++] != '<') continue;
+        if (raw) {
+            if (i + 1 + raw_len >= n || s[i] != '/' || strncasecmp(s + i + 1, raw, raw_len)) continue;
+            unsigned char end = s[i + 1 + raw_len];
+            if (end != '>' && end != '/' && !isspace(end)) continue;
+            raw = NULL;
+        }
+        if (i + 3 <= n && !memcmp(s + i, "!--", 3)) {
+            i += 3;
+            while (i + 3 <= n && memcmp(s + i, "-->", 3)) i++;
+            i += 3;
+            continue;
+        }
+        if (i >= n || (!isalpha((unsigned char)s[i]) && !strchr("!/?", s[i]))) continue;
+        size_t tag = i;
+        while (i < n && !isspace((unsigned char)s[i]) && s[i] != '>' && s[i] != '/') i++;
+        for (size_t k = 0; raw_tags[k]; k++) {
+            if (i - tag == strlen(raw_tags[k]) && !strncasecmp(s + tag, raw_tags[k], i - tag)) {
+                raw = raw_tags[k];
+                raw_len = i - tag;
+                break;
+            }
+        }
+        int meta = i - tag == 4 && !strncasecmp(s + tag, "meta", 4);
+        int pragma = 0, content = 0;
+        while (i < n && s[i] != '>') {
+            if (isspace((unsigned char)s[i]) || s[i] == '/') { i++; continue; }
+            size_t key = i;
+            while (i < n && !isspace((unsigned char)s[i]) && s[i] != '=' && s[i] != '>' && s[i] != '/') i++;
+            size_t len = i - key;
+            while (i < n && isspace((unsigned char)s[i])) i++;
+            if (i >= n || s[i] != '=') continue;
+            i++;
+            while (i < n && isspace((unsigned char)s[i])) i++;
+            char quote = i < n && (s[i] == '\'' || s[i] == '"') ? s[i++] : 0;
+            size_t val = i;
+            while (i < n && (quote ? s[i] != quote : !isspace((unsigned char)s[i]) && s[i] != '>')) i++;
+            size_t size = i - val;
+            if (quote && i < n) i++;
+            if (!meta) continue;
+            if (len == 7 && !strncasecmp(s + key, "charset", 7)) return declared_charset(s + key, i - key, label, cap);
+            if (len == 10 && !strncasecmp(s + key, "http-equiv", 10)) pragma = size == 12 && !strncasecmp(s + val, "content-type", 12);
+            if (len == 7 && !strncasecmp(s + key, "content", 7)) content = declared_charset(s + val, size, label, cap);
+        }
+        if (pragma && content) return content;
+    }
+    return 0;
+}
+
 /* HTTP charset outranks the early HTML meta declaration. Never serialize a
  * failed conversion through buf_json's replacement-character fallback. */
 static const char *decode_body(Buf *body, const char *ctype) {
@@ -160,11 +218,7 @@ static const char *decode_body(Buf *body, const char *ctype) {
     int found = ctype ? declared_charset(ctype, strlen(ctype), label, sizeof label) : 0;
     if (!found && (!ctype || !strncasecmp(ctype, "text/html", 9) || !strncasecmp(ctype, "application/xhtml+xml", 21))) {
         size_t head = body->n < 4096 ? body->n : 4096;
-        for (size_t i = 0; !found && i + 5 < head; i++) {
-            if (strncasecmp(body->p + i, "<meta", 5) || !isspace((unsigned char)body->p[i+5])) continue;
-            const char *end = memchr(body->p + i, '>', head - i);
-            if (end) found = declared_charset(body->p + i, (size_t)(end - body->p) - i, label, sizeof label);
-        }
+        found = html_charset(body->p, head, label, sizeof label);
     }
     if (!found) return NULL;
     if (found < 0) return "unsupported_charset";

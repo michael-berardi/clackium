@@ -268,6 +268,7 @@ WKUserScript *CKWebAppDetectorUserScript(void) {
         @"  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => setTimeout(detect, 180));\n"
         @"  else setTimeout(detect, 180);\n"
         @"  window.addEventListener('load', () => setTimeout(detect, 300));\n"
+        @"  window.addEventListener('pageshow', e => { if (e.persisted) { lastSent = ''; setTimeout(detect, 0); } });\n"
         @"  const origReplace = history.replaceState;\n"
         @"  if (origReplace) history.replaceState = function() { const r = origReplace.apply(this, arguments); setTimeout(detect, 350); return r; };\n"
         @"  window.addEventListener('hashchange', () => setTimeout(detect, 350));\n"

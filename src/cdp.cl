@@ -7,8 +7,8 @@ pub struct Target {
     pub url: String,
     pub title: String,
     pub loader: i64,
+    // Default execution context; isolated worlds occupy consecutive IDs after it.
     pub context: i64,
-    pub init_scripts: Vec<String>,
     pub worlds: Vec<String>,
 }
 
@@ -41,7 +41,7 @@ fn new_target(st: &mut CdpState, url: &str, context_id: &str) -> usize {
     let b = crate::mcp::new_browser(st.jar_path.as_str());
     st.targets.push(Target {
         id: id, context_id: context_id.to_string(), browser: b, url: "about:blank".to_string(), title: String::new(),
-        loader: 1, context: 1, init_scripts: Vec::new(), worlds: Vec::new(),
+        loader: 1, context: 1, worlds: Vec::new(),
     });
     let at = st.targets.len() - 1;
     if url != "about:blank" && !url.is_empty() && crate::mcp::url_allowed(url) {
@@ -170,28 +170,32 @@ pub fn handle_http(st: &mut CdpState, req: &crate::server::HttpRequest) -> crate
     crate::server::error_reply(404, "not found")
 }
 
-fn navigate(t: &mut Target, url: &str) -> Result<(), String> {
+fn navigate(t: &mut Target, url: &str) -> Result<bool, String> {
     let resp = t.browser.run(&serde_json::json!({ "url": url, "wait_until": "load" }))?;
     t.url = resp["url"].as_str().unwrap_or(url).to_string();
     t.title = resp["title"].as_str().unwrap_or("").to_string();
-    t.loader += 1;
-    for script in t.init_scripts.clone() {
-        let _ = t.browser.eval(script.as_str());
-    }
-    Ok(())
+    let same = resp["same_document"].as_bool() == Some(true);
+    if !same { t.loader += 1; }
+    Ok(same)
 }
 
 // In-page object registry backing remote object ids, DOM node ids and WebDriver elements.
-pub const REGISTRY_JS: &str = "var R=window.__ck||(window.__ck={n:0,o:{},ids:new Map()});var keep=function(v){var i=R.ids.get(v);if(!i){i=++R.n;R.o[i]=v;R.ids.set(v,i)}return i};";
+// Pack the document generation into safe integer node IDs for CDP. The
+// generation comes from the committed navigation, including BFCache restores.
+pub const REGISTRY_JS: &str = "var R=window.__ck;
+var gen=typeof __ckGeneration==='number'?__ckGeneration:(R?R.g:Math.floor(Math.random()*4294967296));
+if(!R||R.g!==gen)R=window.__ck={g:gen,n:0,o:{},ids:new Map()};
+var keep=function(v){var i=R.ids.get(v);if(!i){if(++R.n>=2097152)throw Error('node limit');i=R.g*2097152+R.n;R.o[i]=v;R.ids.set(v,i)}return i};
+var lookup=function(i){if(!(i in R.o))throw Error('unknown or stale object');return R.o[i]};";
 
-const DESCRIBE_JS: &str = "var desc=function(v,byValue){if(v===undefined)return{type:'undefined'};if(v===null)return{type:'object',subtype:'null',value:null};var t=typeof v;if(t==='number'||t==='string'||t==='boolean')return{type:t,value:v,description:String(v)};if(byValue)return{type:t,value:JSON.parse(JSON.stringify(v))};var i=keep(v);var r={type:t,objectId:'ck-'+i,className:(v&&v.constructor&&v.constructor.name)||'Object'};if(Array.isArray(v)){r.subtype='array';r.description='Array('+v.length+')'}else if(typeof Node!=='undefined'&&v instanceof Node){r.subtype='node';r.description=v.nodeName.toLowerCase()}else if(t==='function'){r.description=String(v).slice(0,200)}else{r.description=r.className}return r};";
+const DESCRIBE_JS: &str = "var desc=function(v,byValue){if(v===undefined)return{type:'undefined'};if(v===null)return{type:'object',subtype:'null',value:null};var t=typeof v;if(t==='number'||t==='string'||t==='boolean')return{type:t,value:v,description:String(v)};if(byValue)return{type:t,value:JSON.parse(JSON.stringify(v))};var i=keep(v);var r={type:t,objectId:'ck-'+prefix+i,className:(v&&v.constructor&&v.constructor.name)||'Object'};if(Array.isArray(v)){r.subtype='array';r.description='Array('+v.length+')'}else if(typeof Node!=='undefined'&&v instanceof Node){r.subtype='node';r.description=v.nodeName.toLowerCase()}else if(t==='function'){r.description=String(v).slice(0,200)}else{r.description=r.className}return r};";
 
 /// Script that runs `body` (which assigns `v`) and returns a CDP remote object.
 /// The engine awaits the script's value, so an async wrapper is enough to await promises.
-pub fn remote_script(body: &str, by_value: bool, await_promise: bool) -> String {
+fn remote_script(body: &str, by_value: bool, await_promise: bool, context: i64) -> String {
     let mut s = String::from(if await_promise { "(async function(){" } else { "(function(){" });
     s.push_str(REGISTRY_JS);
-    s.push_str(DESCRIBE_JS);
+    s.push_str(describe_script(context).as_str());
     s.push_str(format!("try{{var v;{};", body).as_str());
     if await_promise {
         s.push_str("v=await v;");
@@ -213,16 +217,36 @@ fn deferred_start(script: &str, key: &str) -> String {
     format!("(function(){{var S=window.__ckp||(window.__ckp={{}});S['{}']=null;{}.then(function(r){{S['{}']=r}},function(e){{S['{}']={{result:{{type:'object',subtype:'error',description:String(e)}},exceptionDetails:{{text:String(e),exceptionId:1,lineNumber:0,columnNumber:0}}}}}});return true}})()", key, script, key, key)
 }
 
-fn run_remote(t: &mut Target, body: &str, by_value: bool, await_promise: bool) -> Result<serde_json::Value, String> {
-    let script = remote_script(body, by_value, await_promise);
+fn describe_script(context: i64) -> String {
+    let prefix = if context == 0 { String::new() } else { format!("{}:", context) };
+    format!("var prefix='{}';{}", prefix, DESCRIBE_JS)
+}
+
+fn world_name(t: &Target, context: i64) -> Result<String, String> {
+    if context == 0 || context == t.context { return Ok(String::new()); }
+    if context > t.context {
+        if let Some(name) = t.worlds.get((context - t.context - 1) as usize) { return Ok(name.clone()); }
+    }
+    Err("Unknown or stale execution context".to_string())
+}
+
+fn eval_context(t: &mut Target, context: i64, script: &str) -> Result<serde_json::Value, String> {
+    let world = world_name(t, context)?;
+    if world.is_empty() { return t.browser.eval(script); }
+    let resp = t.browser.run(&serde_json::json!({ "eval": script, "eval_world": world }))?;
+    Ok(resp["eval_result"].clone())
+}
+
+fn run_remote(t: &mut Target, context: i64, body: &str, by_value: bool, await_promise: bool) -> Result<serde_json::Value, String> {
+    let script = remote_script(body, by_value, await_promise, context);
     if !await_promise {
-        return t.browser.eval(script.as_str());
+        return eval_context(t, context, script.as_str());
     }
     let key = crate::mcp::random_id();
-    t.browser.eval(deferred_start(script.as_str(), key.as_str()).as_str())?;
+    eval_context(t, context, deferred_start(script.as_str(), key.as_str()).as_str())?;
     let poll = format!("(function(){{var S=window.__ckp;if(!S||!('{}' in S))return false;var r=S['{}'];if(r)delete S['{}'];return r}})()", key, key, key);
     for _ in 0..3000 {
-        let r = t.browser.eval(poll.as_str())?;
+        let r = eval_context(t, context, poll.as_str())?;
         if r.as_bool() == Some(false) {
             return Err("Execution context was destroyed.".to_string());
         }
@@ -236,8 +260,8 @@ fn run_remote(t: &mut Target, body: &str, by_value: bool, await_promise: bool) -
 
 /// An expression runs inline. Statements do not parse that way, so they go through
 /// `eval` for their completion value, or run inline without one where `eval` is forbidden.
-fn evaluate(t: &mut Target, expression: &str, by_value: bool, await_promise: bool) -> Result<serde_json::Value, String> {
-    match run_remote(t, inline_body(expression).as_str(), by_value, await_promise) {
+fn evaluate(t: &mut Target, context: i64, expression: &str, by_value: bool, await_promise: bool) -> Result<serde_json::Value, String> {
+    match run_remote(t, context, inline_body(expression).as_str(), by_value, await_promise) {
         Ok(v) => return Ok(v),
         Err(e) => {
             if !e.contains("SyntaxError") {
@@ -246,9 +270,9 @@ fn evaluate(t: &mut Target, expression: &str, by_value: bool, await_promise: boo
         }
     }
     let through_eval = format!("v=(0,eval)({})", js_string(expression));
-    let out = run_remote(t, through_eval.as_str(), by_value, await_promise)?;
+    let out = run_remote(t, context, through_eval.as_str(), by_value, await_promise)?;
     if out["exceptionDetails"]["text"].as_str().unwrap_or("").contains("unsafe-eval") {
-        return run_remote(t, format!("v=undefined;\n{}\n", expression).as_str(), by_value, await_promise);
+        return run_remote(t, context, format!("v=undefined;\n{}\n", expression).as_str(), by_value, await_promise);
     }
     Ok(out)
 }
@@ -258,15 +282,33 @@ pub fn js_string(s: &str) -> String {
 }
 
 fn object_number(id: &str) -> i64 {
-    if id.starts_with("ck-") { id[3..].parse::<i64>().unwrap_or(0) } else { 0 }
+    if !id.starts_with("ck-") { return 0; }
+    id[3..].split(':').last().unwrap_or("").parse::<i64>().unwrap_or(0)
 }
 
-fn call_args(args: &serde_json::Value) -> String {
+fn object_context(id: &str) -> i64 {
+    if let Some((prefix, _)) = id.split_once(':') { return object_number(prefix); }
+    0
+}
+
+fn runtime_context(t: &Target, p: &serde_json::Value, key: &str) -> Result<i64, String> {
+    if p.get("uniqueContextId").is_some() { return Err("uniqueContextId unsupported".to_string()); }
+    let context = if let Some(value) = p.get(key) {
+        let id = value.as_i64().unwrap_or(0);
+        if id <= 0 { return Err("Invalid execution context".to_string()); }
+        id
+    } else { object_context(p["objectId"].as_str().unwrap_or("")) };
+    world_name(t, context)?;
+    Ok(if context == t.context { 0 } else { context })
+}
+
+fn call_args(args: &serde_json::Value, context: i64) -> Result<String, String> {
     let mut out: Vec<String> = Vec::new();
     if let Some(list) = args.as_array() {
         for a in list {
             if let Some(id) = a["objectId"].as_str() {
-                out.push(format!("window.__ck.o[{}]", object_number(id)));
+                if object_context(id) != context { return Err("Argument belongs to a different execution context".to_string()); }
+                out.push(format!("lookup({})", object_number(id)));
             } else if let Some(u) = a["unserializableValue"].as_str() {
                 let known = u == "NaN" || u == "Infinity" || u == "-Infinity" || u == "-0";
                 out.push(if known { u.to_string() } else { "undefined".to_string() });
@@ -277,7 +319,7 @@ fn call_args(args: &serde_json::Value) -> String {
             }
         }
     }
-    out.join(",")
+    Ok(out.join(","))
 }
 
 fn node_number_script(expr: &str) -> String {
@@ -285,7 +327,7 @@ fn node_number_script(expr: &str) -> String {
 }
 
 fn dom_node(id: i64) -> serde_json::Value {
-    serde_json::json!({ "nodeId": 1, "backendNodeId": id, "nodeType": 9, "nodeName": "#document", "localName": "", "nodeValue": "" })
+    serde_json::json!({ "nodeId": id, "backendNodeId": id, "nodeType": 9, "nodeName": "#document", "localName": "", "nodeValue": "" })
 }
 
 fn context_event(t: &Target, id: i64, name: &str, is_default: bool, session: &str) -> String {
@@ -311,20 +353,26 @@ fn frame_json(t: &Target) -> serde_json::Value {
     })
 }
 
-fn navigation_events(t: &mut Target, session: &str) -> Vec<String> {
+fn context_events(t: &Target, session: &str) -> Vec<String> {
+    let mut out = vec![context_event(t, t.context, "", true, session)];
+    for (i, w) in t.worlds.iter().enumerate() {
+        out.push(context_event(t, t.context + 1 + i as i64, w.as_str(), false, session));
+    }
+    out
+}
+
+fn navigation_events(t: &mut Target, session: &str, same: bool) -> Vec<String> {
+    if same {
+        return vec![event("Page.navigatedWithinDocument", serde_json::json!({ "frameId": t.id.clone(), "url": t.url.clone() }), session)];
+    }
     let mut out: Vec<String> = Vec::new();
     let loader = format!("L{}", t.loader);
     let frame = t.id.clone();
     out.push(event("Page.frameStartedLoading", serde_json::json!({ "frameId": frame.clone() }), session));
     out.push(event("Runtime.executionContextsCleared", serde_json::json!({}), session));
     out.push(event("Page.frameNavigated", serde_json::json!({ "frame": frame_json(t), "type": "Navigation" }), session));
-    t.context += 1;
-    out.push(context_event(t, t.context, "", true, session));
-    let worlds = t.worlds.clone();
-    for w in worlds.iter() {
-        t.context += 1;
-        out.push(context_event(t, t.context, w.as_str(), false, session));
-    }
+    t.context += 1 + t.worlds.len() as i64;
+    out.extend(context_events(t, session));
     for name in ["init", "DOMContentLoaded", "load", "networkAlmostIdle", "networkIdle"] {
         out.push(event("Page.lifecycleEvent", serde_json::json!({ "frameId": frame.clone(), "loaderId": loader.clone(), "name": name, "timestamp": t.loader }), session));
     }
@@ -520,40 +568,61 @@ fn page_method(t: &mut Target, session: &str, method: &str, p: &serde_json::Valu
             if !crate::mcp::url_allowed(url.as_str()) {
                 return Ok(done(serde_json::json!({ "frameId": t.id.clone(), "errorText": "net::ERR_ACCESS_DENIED" })));
             }
-            navigate(t, url.as_str())?;
-            let mut out = done(serde_json::json!({ "frameId": t.id.clone(), "loaderId": format!("L{}", t.loader) }));
-            out.after = navigation_events(t, session);
+            let same = navigate(t, url.as_str())?;
+            let mut out = done(serde_json::json!({ "frameId": t.id.clone() }));
+            if !same { out.result["loaderId"] = serde_json::json!(format!("L{}", t.loader)); }
+            out.after = navigation_events(t, session, same);
             Ok(out)
         }
         "Page.reload" | "Page.navigateToHistoryEntry" => {
-            let url = t.url.clone();
-            navigate(t, url.as_str())?;
+            let op = if method == "Page.reload" { "refresh" } else { "entry" };
+            let resp = t.browser.run(&serde_json::json!({ "navigation": op, "entry_id": p["entryId"].clone() }))?;
+            if resp["navigation_handled"].as_bool() != Some(true) { return Err("navigation operation unsupported".to_string()); }
+            t.url = resp["url"].as_str().unwrap_or("").to_string();
+            t.title = resp["title"].as_str().unwrap_or("").to_string();
+            let same = resp["same_document"].as_bool() == Some(true);
+            if !same { t.loader += 1; }
             let mut out = done(serde_json::json!({}));
-            out.after = navigation_events(t, session);
+            out.after = navigation_events(t, session, same);
             Ok(out)
         }
-        "Page.getNavigationHistory" => Ok(done(serde_json::json!({ "currentIndex": 0, "entries": [{ "id": 0, "url": t.url.clone(), "userTypedURL": t.url.clone(), "title": t.title.clone(), "transitionType": "typed" }] }))),
+        "Page.getNavigationHistory" => {
+            let resp = t.browser.run(&serde_json::json!({ "want_history": true }))?;
+            if !resp["history"].is_object() { return Err("navigation history unsupported".to_string()); }
+            Ok(done(resp["history"].clone()))
+        }
         "Page.getFrameTree" => Ok(done(serde_json::json!({ "frameTree": { "frame": frame_json(t) } }))),
-        "Page.addScriptToEvaluateOnNewDocument" => {
-            t.init_scripts.push(p["source"].as_str().unwrap_or("").to_string());
-            Ok(done(serde_json::json!({ "identifier": format!("{}", t.init_scripts.len()) })))
+        "Page.addScriptToEvaluateOnNewDocument" | "Page.removeScriptToEvaluateOnNewDocument" => {
+            let add = method == "Page.addScriptToEvaluateOnNewDocument";
+            if add && p["runImmediately"].as_bool() == Some(true) { return Err("runImmediately unsupported".to_string()); }
+            let resp = t.browser.run(&serde_json::json!({ "document_script": p.clone(), "install_script": add }))?;
+            if !resp["script_result"].is_object() { return Err("document-start scripts unsupported".to_string()); }
+            Ok(done(resp["script_result"].clone()))
         }
         "Page.createIsolatedWorld" => {
+            if !cfg!(target_os = "macos") { return Err("isolated worlds unsupported".to_string()); }
             let name = p["worldName"].as_str().unwrap_or("").to_string();
-            if !t.worlds.contains(&name) {
-                t.worlds.push(name.clone());
+            let world = if name.is_empty() { crate::mcp::random_id() } else { name.clone() };
+            if let Some(i) = t.worlds.iter().position(|w| w == &world) {
+                return Ok(done(serde_json::json!({ "executionContextId": t.context + 1 + i as i64 })));
             }
-            t.context += 1;
-            let id = t.context;
+            t.worlds.push(world);
+            let id = t.context + t.worlds.len() as i64;
             let mut out = done(serde_json::json!({ "executionContextId": id }));
             out.before.push(context_event(t, id, name.as_str(), false, session));
             Ok(out)
         }
         "Page.close" => Ok(done(serde_json::json!({}))),
         "Page.getLayoutMetrics" => {
-            let view = serde_json::json!({ "pageX": 0, "pageY": 0, "clientWidth": t.browser.width, "clientHeight": t.browser.height });
-            let size = serde_json::json!({ "x": 0, "y": 0, "width": t.browser.width, "height": t.browser.height });
-            Ok(done(serde_json::json!({ "layoutViewport": view.clone(), "visualViewport": { "offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0, "clientWidth": t.browser.width, "clientHeight": t.browser.height, "scale": 1 }, "contentSize": size.clone(), "cssLayoutViewport": view.clone(), "cssVisualViewport": { "offsetX": 0, "offsetY": 0, "pageX": 0, "pageY": 0, "clientWidth": t.browser.width, "clientHeight": t.browser.height, "scale": 1 }, "cssContentSize": size })))
+            let metrics = t.browser.eval("(() => {
+              const d = document.documentElement, b = document.body || d, v = visualViewport;
+              const viewport = document.compatMode === 'BackCompat' ? b : d;
+              const layout = {pageX: scrollX, pageY: scrollY, clientWidth: viewport.clientWidth, clientHeight: viewport.clientHeight};
+              const visual = {offsetX: v.offsetLeft, offsetY: v.offsetTop, pageX: v.pageLeft, pageY: v.pageTop, clientWidth: v.width, clientHeight: v.height, scale: v.scale};
+              const size = {x: 0, y: 0, width: Math.max(d.scrollWidth, b.scrollWidth), height: Math.max(d.scrollHeight, b.scrollHeight)};
+              return {layoutViewport: layout, visualViewport: visual, contentSize: size, cssLayoutViewport: layout, cssVisualViewport: visual, cssContentSize: size};
+            })()")?;
+            Ok(done(metrics))
         }
         "Page.captureScreenshot" => {
             let format = if p["format"].as_str() == Some("jpeg") { "jpeg" } else { "png" };
@@ -566,28 +635,33 @@ fn page_method(t: &mut Target, session: &str, method: &str, p: &serde_json::Valu
         }
         "Runtime.enable" => {
             let mut out = done(serde_json::json!({}));
-            out.before.push(context_event(t, t.context, "", true, session));
+            out.before = context_events(t, session);
             Ok(out)
         }
         "Runtime.evaluate" => {
             let expression = p["expression"].as_str().unwrap_or("").to_string();
             let by_value = p["returnByValue"].as_bool().unwrap_or(false);
-            Ok(done(evaluate(t, expression.as_str(), by_value, p["awaitPromise"].as_bool().unwrap_or(false))?))
+            let context = runtime_context(t, p, "contextId")?;
+            Ok(done(evaluate(t, context, expression.as_str(), by_value, p["awaitPromise"].as_bool().unwrap_or(false))?))
         }
         "Runtime.callFunctionOn" => {
-            let this_ref = match p["objectId"].as_str() { Some(id) => format!("window.__ck.o[{}]", object_number(id)), None => "globalThis".to_string() };
-            let body = format!("v=({}).apply({},[{}])", p["functionDeclaration"].as_str().unwrap_or("function(){}"), this_ref, call_args(&p["arguments"]));
+            if p.get("executionContextId").is_some() && p.get("objectId").is_some() { return Err("Specify either executionContextId or objectId".to_string()); }
+            let context = runtime_context(t, p, "executionContextId")?;
+            let this_ref = match p["objectId"].as_str() { Some(id) => format!("lookup({})", object_number(id)), None => "globalThis".to_string() };
+            let body = format!("v=({}).apply({},[{}])", p["functionDeclaration"].as_str().unwrap_or("function(){}"), this_ref, call_args(&p["arguments"], context)?);
             let by_value = p["returnByValue"].as_bool().unwrap_or(false);
-            Ok(done(run_remote(t, body.as_str(), by_value, p["awaitPromise"].as_bool().unwrap_or(false))?))
+            Ok(done(run_remote(t, context, body.as_str(), by_value, p["awaitPromise"].as_bool().unwrap_or(false))?))
         }
         "Runtime.getProperties" => {
+            let context = object_context(p["objectId"].as_str().unwrap_or(""));
             let n = object_number(p["objectId"].as_str().unwrap_or(""));
-            let script = format!("(function(){{{}{}var o=R.o[{}];if(o==null)return[];return Object.keys(o).map(function(k){{return{{name:k,value:desc(o[k],false),enumerable:true,configurable:true,writable:true,isOwn:true}}}})}})()", REGISTRY_JS, DESCRIBE_JS, n);
-            Ok(done(serde_json::json!({ "result": t.browser.eval(script.as_str())? })))
+            let script = format!("(function(){{{}{}var o=lookup({});return Object.keys(o).map(function(k){{return{{name:k,value:desc(o[k],false),enumerable:true,configurable:true,writable:true,isOwn:true}}}})}})()", REGISTRY_JS, describe_script(context), n);
+            Ok(done(serde_json::json!({ "result": eval_context(t, context, script.as_str())? })))
         }
         "Runtime.releaseObject" => {
             let n = object_number(p["objectId"].as_str().unwrap_or(""));
-            let _ = t.browser.eval(format!("(function(){{var R=window.__ck;if(R){{R.ids.delete(R.o[{}]);delete R.o[{}]}}}})()", n, n).as_str())?;
+            let context = object_context(p["objectId"].as_str().unwrap_or(""));
+            let _ = eval_context(t, context, format!("(function(){{var R=window.__ck;if(R){{R.ids.delete(R.o[{}]);delete R.o[{}]}}}})()", n, n).as_str())?;
             Ok(done(serde_json::json!({})))
         }
         "DOM.getDocument" => {
@@ -595,8 +669,7 @@ fn page_method(t: &mut Target, session: &str, method: &str, p: &serde_json::Valu
             Ok(done(serde_json::json!({ "root": dom_node(id.as_i64().unwrap_or(1)) })))
         }
         "DOM.querySelector" | "DOM.querySelectorAll" => {
-            let n = p["nodeId"].as_i64().unwrap_or(1);
-            let base = if n <= 1 { "document".to_string() } else { format!("window.__ck.o[{}]", n) };
+            let base = match p["nodeId"].as_i64() { Some(n) => format!("lookup({})", n), None => "document".to_string() };
             let sel = js_string(p["selector"].as_str().unwrap_or(""));
             if method == "DOM.querySelector" {
                 let id = t.browser.eval(node_number_script(format!("{}.querySelector({})", base, sel).as_str()).as_str())?;
@@ -607,9 +680,10 @@ fn page_method(t: &mut Target, session: &str, method: &str, p: &serde_json::Valu
             }
         }
         "DOM.getOuterHTML" => {
+            let context = object_context(p["objectId"].as_str().unwrap_or(""));
             let n = match p["nodeId"].as_i64() { Some(x) => x, None => match p["backendNodeId"].as_i64() { Some(x) => x, None => object_number(p["objectId"].as_str().unwrap_or("")) } };
-            let script = format!("(function(){{var e=window.__ck&&window.__ck.o[{}];if(!e||e.nodeType===9)e=document.documentElement;return e.outerHTML}})()", n);
-            Ok(done(serde_json::json!({ "outerHTML": t.browser.eval(script.as_str())? })))
+            let script = format!("(function(){{{}var e=lookup({});if(e.nodeType===9)e=document.documentElement;return e.outerHTML}})()", REGISTRY_JS, n);
+            Ok(done(serde_json::json!({ "outerHTML": eval_context(t, context, script.as_str())? })))
         }
         "Network.getCookies" | "Network.getAllCookies" | "Storage.getCookies" => {
             let mut list: Vec<serde_json::Value> = Vec::new();
@@ -633,14 +707,24 @@ fn page_method(t: &mut Target, session: &str, method: &str, p: &serde_json::Valu
             Ok(done(serde_json::json!({ "success": true })))
         }
         "Network.clearBrowserCookies" | "Storage.clearCookies" => {
-            let _ = t.browser.clear_cookies("");
-            t.browser.close();
+            t.browser.clear_cookies("")?;
             Ok(done(serde_json::json!({})))
         }
         "Network.deleteCookies" => {
-            let _ = t.browser.jar.remove(p["name"].as_str().unwrap_or(""), p["domain"].as_str().unwrap_or(""), p["path"].as_str().unwrap_or("/"));
-            t.browser.save_jar();
-            t.browser.close();
+            t.browser.run(&serde_json::json!({}))?;
+            let url = p["url"].as_str().unwrap_or("");
+            let mut kept = t.browser.jar.clone();
+            let name = p["name"].as_str().unwrap_or("");
+            let path = p["path"].as_str().unwrap_or("");
+            if url.is_empty() {
+                kept.remove(name, p["domain"].as_str().unwrap_or(""), path);
+            } else {
+                for c in t.browser.jar.for_url(url) {
+                    if c.name == name && (path.is_empty() || c.path == path) { kept.remove(name, &c.domain, &c.path); }
+                }
+            }
+            let removed = crate::cookies::gone_cookies(&t.browser.jar.cookies, &kept.cookies);
+            t.browser.delete_cookies(&removed)?;
             Ok(done(serde_json::json!({})))
         }
         "Network.setExtraHTTPHeaders" => {
@@ -784,8 +868,25 @@ fn unknown_methods_and_cookie_shapes() {
 
 #[test]
 fn expressions_are_inlined_without_eval() {
-    let script = remote_script(inline_body("document.title;").as_str(), true, false);
+    let script = remote_script(inline_body("document.title;").as_str(), true, false, 0);
     assert!(script.contains("v=(\ndocument.title\n)"));
     assert!(!script.contains("eval"));
-    assert!(!deferred_start(remote_script(inline_body("fetch('/')").as_str(), true, true).as_str(), "k").contains("eval"));
+    assert!(!deferred_start(remote_script(inline_body("fetch('/')").as_str(), true, true, 0).as_str(), "k").contains("eval"));
+}
+
+#[test]
+fn execution_contexts_survive_only_same_document_moves() {
+    let mut st = test_state();
+    ensure_default_target(&mut st);
+    let t = &mut st.targets[0];
+    t.worlds.push("probe".to_string());
+    let id = t.context + 1;
+    assert_eq!(world_name(t, id).unwrap(), "probe");
+    assert_eq!(object_context("ck-2:7"), id);
+    assert_eq!(object_number("ck-2:7"), 7);
+    let _ = navigation_events(t, "", true);
+    assert_eq!(world_name(t, id).unwrap(), "probe");
+    let _ = navigation_events(t, "", false);
+    assert!(world_name(t, id).is_err());
+    assert_eq!(world_name(t, t.context + 1).unwrap(), "probe");
 }

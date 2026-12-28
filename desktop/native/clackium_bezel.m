@@ -55,6 +55,7 @@ extern BOOL CKTriggerSystemICloudPasswords(WKWebView * _Nullable webView);
 extern void CKUpdaterCheckLatest(NSString *repo, NSString *currentVersion, BOOL force, void (^completion)(NSDictionary *result));
 extern void CKUpdaterSkipVersion(NSString *version);
 extern NSString * _Nullable CKFaviconNormalizeHost(NSString * _Nullable raw);
+extern NSString * _Nullable CKFaviconCachedExactForHost(NSString * _Nullable host);
 extern NSString * _Nullable CKFaviconCachedForHost(NSString * _Nullable host);
 extern NSString * _Nullable CKFaviconCachedForURL(NSString * _Nullable urlStr);
 extern void CKFaviconResolveForHost(NSString * _Nullable rawHost, NSString * _Nullable originURL, NSArray<NSString *> * _Nullable pageCandidates, BOOL forceRefresh, void (^completion)(NSString * _Nullable dataUrl));
@@ -86,7 +87,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKFallbackVersion = @"0.5.3";
+static NSString *const CKFallbackVersion = @"0.5.4";
 static NSString *CKCurrentVersion(void) {
     static NSString *cached = nil;
     static dispatch_once_t onceToken;
@@ -654,6 +655,7 @@ typedef NS_ENUM(NSInteger, CKTabLifecycleState) {
 @property(nonatomic, copy) NSString *favicon;
 @property(nonatomic, copy, nullable) NSString *faviconHost;
 @property(nonatomic) BOOL loading;
+@property(nonatomic) BOOL isStartPage;
 @property(nonatomic) double progress;
 @property(nonatomic) NSInteger blockedCount;
 @property(nonatomic) NSUInteger navGen;
@@ -715,7 +717,6 @@ typedef NS_ENUM(NSInteger, CKTabLifecycleState) {
 @property(nonatomic) BOOL inFullScreen;
 @property(nonatomic, strong, nullable) NSToolbar *unifiedToolbar;
 @property(nonatomic, strong) NSMutableArray<NSWindow *> *popupWindows;
-@property(nonatomic, strong) NSMutableArray<WKWebView *> *redirectWebViews;
 @property(nonatomic, strong, nullable) NSDictionary *savedWindowFrame;
 @property(nonatomic) NSTimeInterval lastImportedJarMtime;
 
@@ -834,7 +835,6 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
     if (!self) return nil;
     _tabs = [NSMutableArray new];
     _popupWindows = [NSMutableArray new];
-    _redirectWebViews = [NSMutableArray new];
     _controllerUsers = [NSMapTable weakToStrongObjectsMapTable];
     _nextTabSeq = 1;
     _canvasVisible = YES;
@@ -2220,6 +2220,11 @@ static BOOL CKProtectedNavigation(NSURL *url) {
 }
 
 - (void)loadBrowserURL:(NSURL *)url inTab:(CKBezelTab *)tab {
+    if (tab.isStartPage && tab == [self activeTab]) {
+        self.canvasVisible = YES;
+        [self applyContainerLayout];
+    }
+    tab.isStartPage = NO;
     if (url.host.length && self.shieldEnabled && !self.shieldLookupDone) {
         tab.waitingForShield = url;
         return;
@@ -2492,10 +2497,12 @@ static BOOL CKProtectedNavigation(NSURL *url) {
     tab.tabId = [NSString stringWithFormat:@"t%ld", (long)self.nextTabSeq++];
     tab.webView = wv;
     tab.url = urlStr;
-    tab.title = self.selfWebApp ? (self.selfWebApp[@"name"] ?: @"Web App") : ([urlStr isEqualToString:@"about:blank"] ? @"New Tab" : (u.host ?: urlStr));
+    BOOL empty = [urlStr isEqualToString:@"about:blank"];
+    tab.isStartPage = loadImmediately && !existingCfg && empty;
+    tab.title = self.selfWebApp ? (self.selfWebApp[@"name"] ?: @"Web App") : (tab.isStartPage ? @"New Tab" : (u.host ?: urlStr));
     tab.faviconHost = CKFaviconNormalizeHost(u.host);
     tab.favicon = (u.host.length ? CKFaviconCachedForHost(u.host) : nil) ?: @"";
-    tab.loading = (!loadImmediately || ![urlStr isEqualToString:@"about:blank"]);
+    tab.loading = !empty;
     tab.progress = tab.loading ? 0.12 : 1.0;
     tab.pageReady = !tab.loading;
 
@@ -2520,7 +2527,7 @@ static BOOL CKProtectedNavigation(NSURL *url) {
         [self.pageContainer addSubview:wv];
     }
 
-    if (loadImmediately && u && ![urlStr isEqualToString:@"about:blank"]) {
+    if (loadImmediately && u && !empty) {
         [self loadBrowserURL:u inTab:tab];
     }
     if (select || !self.activeTabId) {
@@ -2869,8 +2876,7 @@ static BOOL CKProtectedNavigation(NSURL *url) {
         }
         target.lifecycleState = CKTabStateForeground;
     }
-    BOOL isBlank = (!target.url.length || [target.url isEqualToString:@"about:blank"]) && !target.loading;
-    self.canvasVisible = !isBlank;
+    self.canvasVisible = !target.isStartPage;
     [self applyContainerLayout];
     NSURL *tu = target.webView.URL ?: [NSURL URLWithString:target.url ?: @""];
     BOOL darkOn = [self isDarkActiveForHost:tu.host];
@@ -2898,7 +2904,7 @@ static BOOL CKProtectedNavigation(NSURL *url) {
         if (!self.selfWebApp) {
             self.bezelWindow.title = target.title.length ? [NSString stringWithFormat:@"%@ — Clackium", target.title] : @"Clackium";
         }
-        if (!self.overlayOpen && !isBlank && target.webView && !target.webView.hidden) {
+        if (!self.overlayOpen && !target.isStartPage && target.webView && !target.webView.hidden) {
             [self.bezelWindow makeFirstResponder:target.webView];
         }
     }
@@ -3131,7 +3137,7 @@ static BOOL CKProtectedNavigation(NSURL *url) {
         if (cachedFav.length) tab.favicon = cachedFav;
         if (iconCandidate.length) {
             __weak CKBezelController *wFav = self;
-            CKFaviconResolveForHost(host, orig, @[iconCandidate], !cachedFav.length, ^(NSString * _Nullable dataUrl) {
+            CKFaviconResolveForHost(host, orig, @[iconCandidate], NO, ^(NSString * _Nullable dataUrl) {
                 CKBezelController *st = wFav;
                 if (!st || !dataUrl.length) return;
                 [st applyFavicon:dataUrl forHost:host];
@@ -3198,22 +3204,6 @@ static BOOL CKProtectedNavigation(NSURL *url) {
         return;
     }
 
-    if ([self.redirectWebViews containsObject:webView]) {
-        if (isWebScheme) {
-            [self.redirectWebViews removeObject:webView];
-            decisionHandler(WKNavigationActionPolicyCancel);
-            if (self.selfWebApp && [self isSameWebAppFamily:u]) {
-                CKBezelTab *act = [self activeTab];
-                if (act) [act.webView loadRequest:action.request];
-            } else {
-                [self openURLInMainClackium:u.absoluteString];
-            }
-            return;
-        }
-        decisionHandler(WKNavigationActionPolicyAllow);
-        return;
-    }
-
     if (action.shouldPerformDownload) {
         decisionHandler(WKNavigationActionPolicyDownload);
         return;
@@ -3265,12 +3255,9 @@ static BOOL CKProtectedNavigation(NSURL *url) {
     BOOL isAttachment = NO;
     if ([response.response isKindOfClass:NSHTTPURLResponse.class]) {
         NSHTTPURLResponse *hr = (NSHTTPURLResponse *)response.response;
-        for (id k in hr.allHeaderFields) {
-            if ([k isKindOfClass:NSString.class] && [((NSString *)k).lowercaseString isEqualToString:@"content-disposition"]) {
-                NSString *v = [hr.allHeaderFields[k] description].lowercaseString ?: @"";
-                if ([v containsString:@"attachment"]) { isAttachment = YES; break; }
-            }
-        }
+        NSString *value = [hr valueForHTTPHeaderField:@"Content-Disposition"] ?: @"";
+        NSString *token = [[value componentsSeparatedByString:@";"].firstObject stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        isAttachment = [token caseInsensitiveCompare:@"attachment"] == NSOrderedSame;
     }
     if (!response.canShowMIMEType || isAttachment) {
         decisionHandler(WKNavigationResponsePolicyDownload);
@@ -3284,7 +3271,7 @@ static BOOL CKProtectedNavigation(NSURL *url) {
     // Drop opaque white backing immediately before WebKit swaps documents/processes so only the native gray glass shows.
     CKBezelTab *tab = [self tabForWebView:webView];
     tab.loadingPolicy = self.shieldPolicyGen;
-    BOOL fromBlank = (!tab || !tab.pageReady || !webView.URL || [webView.URL.absoluteString isEqualToString:@"about:blank"]);
+    BOOL fromBlank = !webView.URL || (tab && (tab.isStartPage || !tab.pageReady));
     [self beginNavigationVeilForWebView:webView hideContent:fromBlank scheduleSafety:NO];
 }
 
@@ -3296,6 +3283,11 @@ static BOOL CKProtectedNavigation(NSURL *url) {
     }
     CKBezelTab *commitTab = [self tabForWebView:webView];
     if (commitTab) {
+        if (commitTab.isStartPage && commitTab == [self activeTab]) {
+            self.canvasVisible = YES;
+            [self applyContainerLayout];
+        }
+        commitTab.isStartPage = NO;
         commitTab.edited = NO;
         commitTab.blockedCount = 0;
         commitTab.installableApp = nil;
@@ -3369,7 +3361,7 @@ static BOOL CKProtectedNavigation(NSURL *url) {
     if (u.host.length && ([u.scheme.lowercaseString isEqualToString:@"https"] || [u.scheme.lowercaseString isEqualToString:@"http"])) {
         NSString *hostNow = u.host;
         NSString *origNow = [NSString stringWithFormat:@"%@://%@%@", u.scheme, u.host, u.port ? [NSString stringWithFormat:@":%@", u.port] : @""];
-        NSString *cachedNow = CKFaviconCachedForHost(hostNow);
+        NSString *cachedNow = CKFaviconCachedExactForHost(hostNow);
         if (cachedNow.length) {
             tab.favicon = cachedNow;
         } else {
@@ -3378,7 +3370,7 @@ static BOOL CKProtectedNavigation(NSURL *url) {
             [webView evaluateJavaScript:extractJS completionHandler:^(id res, NSError *err) {
                 (void)err;
                 NSArray *cands = [res isKindOfClass:NSArray.class] ? (NSArray *)res : @[];
-                CKFaviconResolveForHost(hostNow, origNow, cands, YES, ^(NSString * _Nullable dataUrl) {
+                CKFaviconResolveForHost(hostNow, origNow, cands, NO, ^(NSString * _Nullable dataUrl) {
                     CKBezelController *st = wFav;
                     if (!st || !dataUrl.length) return;
                     [st applyFavicon:dataUrl forHost:hostNow];
@@ -3420,8 +3412,14 @@ static BOOL CKProtectedNavigation(NSURL *url) {
                     [urlLow containsString:@"/oauth/"] ||
                     [urlLow containsString:@"/oauth2/"]);
 
-    // Open a dedicated popup window ONLY for explicit sized popups or OAuth sign-in dialogs (capped at 4)
-    if ((hasPopupSize || isOAuth) && self.popupWindows.count < 4) {
+    // Only ordinary links can be rerouted. Script-created contexts need a live opener and child.
+    if (self.selfWebApp && action.navigationType == WKNavigationTypeLinkActivated && isWebScheme && !hasPopupSize && !isOAuth) {
+        if ([self isSameWebAppFamily:u]) [webView loadRequest:action.request];
+        else [self openURLInMainClackium:u.absoluteString];
+        return nil;
+    }
+    if (self.selfWebApp && self.popupWindows.count >= 4) return nil;
+    if ((self.selfWebApp || hasPopupSize || isOAuth) && self.popupWindows.count < 4) {
         CGFloat pw = windowFeatures.width ? MAX(380.0, MIN(960.0, windowFeatures.width.doubleValue)) : 520.0;
         CGFloat ph = windowFeatures.height ? MAX(420.0, MIN(900.0, windowFeatures.height.doubleValue)) : 680.0;
         NSRect parentF = self.bezelWindow ? self.bezelWindow.frame : NSMakeRect(200, 200, 1280, 840);
@@ -3430,7 +3428,7 @@ static BOOL CKProtectedNavigation(NSURL *url) {
                                                        styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
                                                          backing:NSBackingStoreBuffered
                                                            defer:NO];
-        popWin.title = u.host.length ? u.host : @"Sign In";
+        popWin.title = u.host.length ? u.host : (self.selfWebApp[@"name"] ?: @"Clackium");
         popWin.releasedWhenClosed = NO;
         NSVisualEffectView *popGlass = [[NSVisualEffectView alloc] initWithFrame:popWin.contentView.bounds];
         popGlass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -3451,7 +3449,7 @@ static BOOL CKProtectedNavigation(NSURL *url) {
         popWV.customUserAgent = CKSafariUserAgent();
         BOOL dark = [self isDarkActiveForHost:u.host];
         [self applyDarkBackdropToWebView:popWV dark:dark ready:NO];
-        if (dark && ![self.nativeDarkHosts containsObject:CKShieldNormalizeHost(u.host ?: @"") ?: @""]) popWV.alphaValue = 0.0;
+        if (isWebScheme && dark && ![self.nativeDarkHosts containsObject:CKShieldNormalizeHost(u.host ?: @"") ?: @""]) popWV.alphaValue = 0.0;
         [popWin.contentView addSubview:popWV];
         [self.popupWindows addObject:popWin];
         __weak CKBezelController *wself = self;
@@ -3468,30 +3466,8 @@ static BOOL CKProtectedNavigation(NSURL *url) {
                 dispatch_async(dispatch_get_main_queue(), ^{ [wself.popupWindows removeObject:closing]; });
             }
         }];
-        [popWin makeKeyAndOrderFront:nil];
+        if (NSApp.activationPolicy != NSApplicationActivationPolicyProhibited) [popWin makeKeyAndOrderFront:nil];
         return popWV;
-    }
-
-    // Standalone Web App mode: external links open in main Clackium; same-family links navigate in-place
-    if (self.selfWebApp) {
-        if (isWebScheme && ![self isSameWebAppFamily:u]) {
-            [self openURLInMainClackium:u.absoluteString];
-            return nil;
-        }
-        if (isWebScheme && u) {
-            [webView loadRequest:action.request];
-            return nil;
-        }
-        // Blank window.open('', '_blank') in Web App: catch subsequent w.location assignment cleanly
-        WKWebView *rwv = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 10, 10) configuration:configuration];
-        rwv.navigationDelegate = self;
-        [self.redirectWebViews addObject:rwv];
-        __weak CKBezelController *wself = self;
-        __weak WKWebView *wrwv = rwv;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (wself && wrwv) [wself.redirectWebViews removeObject:wrwv];
-        });
-        return rwv;
     }
 
     // Normal browser mode: open a real tab using WebKit's passed configuration and RETURN its WKWebView
@@ -3502,10 +3478,6 @@ static BOOL CKProtectedNavigation(NSURL *url) {
                                             initialURL:u.absoluteString ?: @"about:blank"
                                                 select:!openInBackground
                                        loadImmediately:NO];
-    if (!openInBackground) {
-        self.canvasVisible = YES;
-        [self applyContainerLayout];
-    }
     [self emitPartialState:@{@"tabs": [self tabsSnapshot], @"activeTabId": self.activeTabId ?: @""}];
     return tab.webView;
 }
@@ -3528,7 +3500,7 @@ static BOOL CKProtectedNavigation(NSURL *url) {
 
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(null_unspecified WKNavigation *)navigation withError:(NSError *)error {
     if (error.code == NSURLErrorCancelled || error.code == 102) {
-        if (!webView.isLoading && webView.URL && ![webView.URL.absoluteString isEqualToString:@"about:blank"]) {
+        if (!webView.isLoading && webView.URL) {
             [self revealWebView:webView expectedGen:0 force:YES];
         }
         return;
@@ -3546,7 +3518,7 @@ static BOOL CKProtectedNavigation(NSURL *url) {
 
 - (void)webView:(WKWebView *)webView didFailNavigation:(null_unspecified WKNavigation *)navigation withError:(NSError *)error {
     if (error.code == NSURLErrorCancelled) {
-        if (!webView.isLoading && webView.URL && ![webView.URL.absoluteString isEqualToString:@"about:blank"]) {
+        if (!webView.isLoading && webView.URL) {
             [self revealWebView:webView expectedGen:0 force:YES];
         }
         return;
@@ -4078,6 +4050,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         @"title": t.title.length ? t.title : (host.length ? host : @"New Tab"),
         @"url": t.url ?: @"about:blank",
         @"host": host,
+        @"isStartPage": @(t.isStartPage),
         @"loading": @(t.loading),
         @"progress": @(t.progress),
         @"canGoBack": @(t.webView ? t.webView.canGoBack : NO),
@@ -4172,7 +4145,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         NSString *norm = CKFaviconNormalizeHost(parsed.host);
         if (!norm.length || [seenHosts containsObject:norm]) continue;
         [seenHosts addObject:norm];
-        if (!CKFaviconCachedForHost(parsed.host).length) [urls addObject:u];
+        if (!CKFaviconCachedExactForHost(parsed.host).length) [urls addObject:u];
     }
     NSUInteger histCount = 0;
     for (NSDictionary *h in [self.history copy]) {
@@ -4183,7 +4156,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         if (!norm.length || [seenHosts containsObject:norm]) continue;
         [seenHosts addObject:norm];
         histCount++;
-        if (!CKFaviconCachedForHost(parsed.host).length) [urls addObject:u];
+        if (!CKFaviconCachedExactForHost(parsed.host).length) [urls addObject:u];
     }
     __weak CKBezelController *wself = self;
     for (NSString *u in urls) {
@@ -4286,7 +4259,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
     }
     // Reuse a solitary untouched Start Page tab instead of leaving a blank tab behind
     CKBezelTab *only = (self.tabs.count == 1) ? self.tabs.firstObject : nil;
-    if (only && (!only.url.length || [only.url isEqualToString:@"about:blank"]) && !only.loading) {
+    if (only.isStartPage && !only.loading) {
         NSString *resolved = CKResolveInputURL(urlStr);
         only.url = resolved;
         only.loading = YES;
@@ -4495,14 +4468,13 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
     if (self.winUpdateObserver) { [NSNotificationCenter.defaultCenter removeObserver:self.winUpdateObserver]; self.winUpdateObserver = nil; }
 
     [self attachToBezelWindow];
-    NSString *bootUrl = [self resolveInitialURL];
-    self.canvasVisible = ![bootUrl isEqualToString:@"about:blank"];
+    NSString *initialUrl = [self resolveInitialURL];
+    BOOL isStartPage = [initialUrl isEqualToString:@"about:blank"];
+    self.canvasVisible = !isStartPage;
     [self applyContainerLayout];
     [self logBoot:@"window_attached"];
 
-    NSString *initialUrl = [self resolveInitialURL];
     NSString *host = [NSURL URLWithString:CKResolveInputURL(initialUrl)].host;
-    BOOL isStartPage = [initialUrl isEqualToString:@"about:blank"];
     BOOL jarNeedsImport = (!self.privateMode && self.lastJarMtime > self.lastImportedJarMtime + 0.1);
     __weak CKBezelController *wself = self;
     __block BOOL launched = NO;
@@ -4597,7 +4569,9 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         [self attachToBezelWindow];
         self.layoutRect = CGRectMake([p[@"x"] doubleValue], [p[@"y"] doubleValue], [p[@"width"] doubleValue], [p[@"height"] doubleValue]);
         if (p[@"radius"] != nil) self.layoutRadius = [p[@"radius"] doubleValue];
-        if (p[@"visible"] != nil) self.canvasVisible = [p[@"visible"] boolValue];
+        // A layout report can still describe the previously selected tab.
+        CKBezelTab *active = [self activeTab];
+        self.canvasVisible = active && !active.isStartPage;
         [self applyContainerLayout];
         return CKDupJSON(@{@"ok": @YES});
     }
@@ -4699,12 +4673,12 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         if (!t) return CKDupJSON(@{@"ok": @NO});
         if ([op isEqualToString:@"go"]) {
             NSString *resolved = CKResolveInputURL(p[@"url"] ?: @"");
-            BOOL fromBlank = (!t.url.length || [t.url isEqualToString:@"about:blank"] || !t.pageReady);
+            BOOL fromBlank = t.isStartPage || !t.pageReady;
             t.url = resolved;
             t.installableApp = nil;
             NSURL *u = [NSURL URLWithString:resolved];
             if (u) {
-                if ([resolved isEqual:@"about:blank"]) t.title = @"New Tab";
+                if ([resolved isEqual:@"about:blank"]) t.title = resolved;
                 t.loading = YES;
                 t.progress = 0.08;
                 [self beginNavigationVeilForWebView:t.webView hideContent:fromBlank scheduleSafety:NO];
@@ -4991,7 +4965,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
                 }
                 [self.bookmarks insertObject:entry atIndex:0];
                 NSURL *pu = [NSURL URLWithString:url];
-                if (pu.host.length && !CKFaviconCachedForHost(pu.host).length) {
+                if (pu.host.length && !CKFaviconCachedExactForHost(pu.host).length) {
                     NSString *h = pu.host;
                     __weak CKBezelController *wself = self;
                     CKFaviconPrefetchForURL(url, ^(NSString * _Nullable dataUrl) {

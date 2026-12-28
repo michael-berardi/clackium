@@ -655,11 +655,11 @@ fn remove_dot_segments(path: &str) -> String {
     let count = parts.len();
     for (i, p) in parts.iter().enumerate() {
         let last = i + 1 == count;
-        if p == "." {
+        if p == "." || p.eq_ignore_ascii_case("%2e") {
             if last {
                 out.push(String::new());
             }
-        } else if p == ".." {
+        } else if p == ".." || p.eq_ignore_ascii_case("%2e%2e") || p.eq_ignore_ascii_case(".%2e") || p.eq_ignore_ascii_case("%2e.") {
             if out.len() > 1 {
                 out.pop();
             }
@@ -673,11 +673,23 @@ fn remove_dot_segments(path: &str) -> String {
     out.join("/")
 }
 
+// Keep authority, query and fragment out of dot-segment normalization.
+fn normalize_hierarchical(scheme: &str, rest: &str) -> String {
+    if !rest.starts_with("//") { return format!("{}{}", scheme, rest); }
+    let end = rest.find(|c| c == '?' || c == '#').unwrap_or(rest.len());
+    let start = rest[2..end].find('/').map(|i| i + 2).unwrap_or(end);
+    format!("{}{}{}{}", scheme, &rest[..start], remove_dot_segments(&rest[start..end]), &rest[end..])
+}
+
 /// RFC 3986 reference resolution for the URLs found in pages.
 pub fn resolve_url(base: &str, href: &str) -> String {
     let h: String = href.trim().chars().filter(|c| *c != '\n' && *c != '\t' && *c != '\r').collect();
-    if scheme_len(&h) > 0 {
-        return h;
+    let h = h.replace(" ", "%20");
+    let encoded_base = base.replace(" ", "%20");
+    let base = encoded_base.as_str();
+    let absolute = scheme_len(&h);
+    if absolute > 0 {
+        return normalize_hierarchical(&h[..absolute], &h[absolute..]);
     }
     let sl = scheme_len(base);
     if sl == 0 {
@@ -693,7 +705,7 @@ pub fn resolve_url(base: &str, href: &str) -> String {
     let scheme: String = base.chars().take(sl).collect();
     let rest: String = no_frag.chars().skip(sl).collect();
     if h.starts_with("//") {
-        return format!("{}{}", scheme, h);
+        return normalize_hierarchical(&scheme, &h);
     }
     if !rest.starts_with("//") {
         // Opaque bases such as data: or about: cannot resolve relative references.
@@ -785,6 +797,11 @@ mod tests {
     #[test]
     fn urls() {
         let base = "https://example.test/a/b/c.html?q=1#f";
+        assert_eq!(resolve_url(base, "//cdn.test/x/../a b?q=c%20d"), "https://cdn.test/a%20b?q=c%20d");
+        assert_eq!(resolve_url(base, "../a b"), "https://example.test/a/a%20b");
+        assert_eq!(resolve_url(base, "https://example.test/a/%2E%2E/b"), "https://example.test/b");
+        assert_eq!(resolve_url(base, "%2e/.%2E/%2e./%2F/%2eX?%2E#%2e"), "https://example.test/%2F/%2eX?%2E#%2e");
+        assert_eq!(resolve_url(base, "%2E%2e"), "https://example.test/a/");
         assert_eq!(resolve_url(base, "d.html"), "https://example.test/a/b/d.html");
         assert_eq!(resolve_url(base, "../x"), "https://example.test/a/x");
         assert_eq!(resolve_url(base, "/r?z"), "https://example.test/r?z");

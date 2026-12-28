@@ -106,6 +106,10 @@ fn hop_headers(given: &[(String, String)], cross_origin: bool, keep_body: bool, 
 /// One request and, when asked, its redirects. Redirects are followed here so
 /// that each hop gets its own cookies. `ok` means a status below 400.
 pub fn fetch(url: &str, opts: &FetchOptions, jar: Option<&mut crate::cookies::CookieJar>) -> FetchResponse {
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return failure(url, "native fetch requires HTTP(S); use --js for about: or data: URLs");
+    }
     let mut no_jar = crate::cookies::CookieJar::new();
     let use_jar = jar.is_some();
     let store: &mut crate::cookies::CookieJar = match jar {
@@ -113,7 +117,7 @@ pub fn fetch(url: &str, opts: &FetchOptions, jar: Option<&mut crate::cookies::Co
         None => &mut no_jar,
     };
     let start_origin = origin_of(url);
-    let mut current = url.to_string();
+    let mut current = crate::html::resolve_url("", url);
     let mut initiator = String::new();
     let mut method = if opts.method.is_empty() { "GET".to_string() } else { opts.method.to_ascii_uppercase() };
     let mut body = opts.body.clone();
@@ -178,7 +182,7 @@ pub fn fetch(url: &str, opts: &FetchOptions, jar: Option<&mut crate::cookies::Co
                 body = String::new();
             }
             initiator = current.clone();
-            current = next;
+            current = crate::html::resolve_url(&current, &next);
             continue;
         }
         let mut headers: Vec<(String, String)> = Vec::new();
@@ -212,7 +216,7 @@ pub struct CrawlOptions {
     pub concurrency: usize,
     pub same_origin: bool,
     pub timeout_ms: i64,
-    /// "markdown" (default), "text" or "html".
+    /// "links" (default), "markdown", "text" or "html".
     pub format: String,
 }
 
@@ -266,11 +270,11 @@ fn crawl_one(url: String, depth: usize, timeout_ms: i64, format: String, mut jar
         content: String::new(),
         links: Vec::new(),
         elapsed_ms: res.elapsed_ms,
-        error: res.error.clone(),
+        error: if !res.ok && res.error.is_empty() { format!("HTTP status {}", res.status) } else { res.error.clone() },
     };
     let kind = res.content_type.to_ascii_lowercase();
     if !(kind.is_empty() || kind.contains("html")) {
-        if kind.starts_with("text/") || kind.contains("json") || kind.contains("xml") {
+        if format != "links" && (kind.starts_with("text/") || kind.contains("json") || kind.contains("xml")) {
             page.content = res.body.clone();
         }
         return page;
@@ -290,7 +294,9 @@ fn crawl_one(url: String, depth: usize, timeout_ms: i64, format: String, mut jar
             }
         }
     }
-    page.content = if format == "html" {
+    page.content = if format == "links" {
+        String::new()
+    } else if format == "html" {
         res.body.clone()
     } else if format == "text" {
         crate::extract::to_text(&doc, false)

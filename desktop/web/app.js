@@ -41,12 +41,11 @@
     return s;
   }
   const hostOf = (url) => { try { return new URL(url).host; } catch { return ''; } };
-  const isBlank = (url) => !url || url === 'about:blank';
   const bare = (host) => (host || '').replace(/^(www|m|mobile)\./i, '');
   const normHost = (urlOrHost) => {
     if (!urlOrHost) return '';
-    let h = String(urlOrHost).includes('://') ? hostOf(urlOrHost) : String(urlOrHost);
-    return bare(h.toLowerCase().trim());
+    const h = String(urlOrHost).trim();
+    try { return (h.includes('://') ? new URL(h).hostname : h).toLowerCase().replace(/\.+$/, ''); } catch { return ''; }
   };
   const apexHost = (h) => {
     const parts = (h || '').split('.');
@@ -74,7 +73,7 @@
     return t ? t.favicon : '';
   };
   const tab = () => state.tabs.find((t) => t.id === state.activeTabId) || state.tabs[0] || null;
-  const pageUrl = () => (tab() && !isBlank(tab().url) ? tab().url : (state.webapp ? state.webapp.url : ''));
+  const pageUrl = () => (tab() && !tab().isStartPage ? tab().url : (state.webapp ? state.webapp.url : ''));
   const pageHost = () => (tab() && tab().host) || hostOf(pageUrl());
 
   function mono(name, src, size) {
@@ -172,7 +171,7 @@
       const rect = {
         x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height),
         radius: 0,
-        visible: !!t && (!isBlank(t.url) || !!t.loading)
+        visible: !!t && !t.isStartPage
       };
       const key = JSON.stringify(rect);
       if (key === lastLayout || mirror) return;
@@ -317,11 +316,11 @@
       main.title = title;
       close.setAttribute('aria-label', 'Close ' + title);
       if (main.lastElementChild.textContent !== title) main.lastElementChild.textContent = title;
-      const resolvedFav = isBlank(t.url) ? '' : favOf(t.url || t.host, t.favicon);
-      const favKey = isBlank(t.url) ? '__start__' : ((t.host || title) + '|' + (resolvedFav ? resolvedFav.length + ':' + favHostKey(t.url || t.host) : ''));
+      const resolvedFav = t.isStartPage ? '' : favOf(t.url || t.host, t.favicon);
+      const favKey = t.isStartPage ? '__start__' : ((t.host || title) + '|' + (resolvedFav ? resolvedFav.length + ':' + favHostKey(t.url || t.host) : ''));
       if (el.favKey !== favKey) {
         el.favKey = favKey;
-        if (isBlank(t.url)) {
+        if (t.isStartPage) {
           const mark = h('span', { class: 'fav has-img', 'aria-hidden': 'true' });
           mark.innerHTML = '<svg viewBox="0 0 64 64" style="width:18px;height:18px;border-radius:5px;display:block;stroke:none"><rect width="64" height="64" rx="16" fill="#0c0d10"/><path d="M46.5 46.5A20.5 20.5 0 1 1 46.5 17.5" fill="none" stroke="#ff3b30" stroke-width="8" stroke-linecap="round"/><circle cx="32" cy="32" r="4" fill="#ff5b4d"/><path d="M32 32l13.5-8.5" stroke="#ff756b" stroke-width="3.2" stroke-linecap="round"/></svg>';
           main.firstElementChild.replaceWith(mark);
@@ -345,7 +344,7 @@
 
   function showUrl() {
     const t = tab();
-    $('url').value = t && !isBlank(t.url) ? (bare(t.host) || t.url) : '';
+    $('url').value = t && !t.isStartPage ? (bare(t.host) || t.url) : '';
   }
 
   function render() {
@@ -650,9 +649,12 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
   }
   async function copyText(str, label) {
     if (!str) return;
-    try { if (bz && bz.clipboard && !mirror) await bz.clipboard.writeText(str); else if (navigator.clipboard) await navigator.clipboard.writeText(str); }
-    catch { /* ignore */ }
-    toast(label || 'Copied', 'success');
+    try {
+      const clipboard = (!mirror && bz && bz.clipboard) || navigator.clipboard;
+      if (!clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await clipboard.writeText(str);
+      toast(label || 'Copied', 'success');
+    } catch (e) { toast('Copy failed: ' + ((e && e.message) || e), 'error'); }
   }
   function openEditBookmark(m) {
     closeOverlays();
@@ -699,7 +701,7 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
   }
   function renderCanvas() {
     const t = tab();
-    const blank = !t || isBlank(t.url);
+    const blank = !t || t.isStartPage;
     $('newtab').hidden = !blank;
     if (blank) {
       updateStartClock();
@@ -823,7 +825,7 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
     ui.spot = true;
     ui.spotIntent = intent;
     const input = $('spot-input');
-    input.value = intent === 'go' && tab() && !isBlank(tab().url) ? tab().url : '';
+    input.value = intent === 'go' && tab() && !tab().isStartPage ? tab().url : '';
     show($('spot'));
     scrim();
     syncOverlay();
@@ -849,7 +851,7 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
       items.push({ title: title || url, url, kind, run, src });
     };
     for (const a of state.webapps) add(a.name, a.url, 'Web App', () => { closeOverlays(); act('native.webapp', { op: 'open', id: a.id }); }, a.iconDataUrl);
-    for (const t of state.tabs) if (!isBlank(t.url)) add(t.title, t.url, 'Tab', () => { closeOverlays(); selectTab(t.id); }, t.favicon || '');
+    for (const t of state.tabs) if (!t.isStartPage) add(t.title, t.url, 'Tab', () => { closeOverlays(); selectTab(t.id); }, t.favicon || '');
     for (const m of state.bookmarks) add(m.title, m.url, m.folder ? ('Bookmark · ' + m.folder) : 'Bookmark', () => navigateFromSpot(m.url), m.favicon || '');
     for (const m of state.history) add(m.title, m.url, 'History', () => navigateFromSpot(m.url), m.favicon || '');
     items.splice(8);
@@ -1408,15 +1410,6 @@ bookmarks() {
   }
 
   // ---------- actions ----------
-  async function copyLink() {
-    const url = pageUrl();
-    if (!url) return;
-    try {
-      if (bz && bz.clipboard && !mirror) await bz.clipboard.writeText(url);
-      else await navigator.clipboard.writeText(url);
-      toast('Link copied', 'success');
-    } catch (e) { toast('Copy failed: ' + ((e && e.message) || e), 'error'); }
-  }
   const ACTIONS = {
     back: () => act('native.nav', { op: 'back', tabId: state.activeTabId }),
     forward: () => act('native.nav', { op: 'forward', tabId: state.activeTabId }),
@@ -1436,7 +1429,7 @@ bookmarks() {
         ? { op: 'setMode', mode: state.darkMode.effectiveOn ? 'off' : 'on' }
         : { op: 'toggleSite', host });
     },
-    copylink: copyLink,
+    copylink: () => copyText(pageUrl(), 'Link copied'),
     openext: () => act('native.nav', { op: 'openExternal', url: pageUrl() }),
     findprev: () => find(true),
     findnext: () => find(false),
@@ -1480,7 +1473,7 @@ bookmarks() {
   });
   $('url').addEventListener('focus', () => {
     if (state.compact) { openSpot('go'); return; }
-    $('url').value = tab() && !isBlank(tab().url) ? tab().url : '';
+    $('url').value = tab() && !tab().isStartPage ? tab().url : '';
     $('url').select();
   });
   // Never render() here: blur fires between mousedown and mouseup of the click that caused it.
@@ -1600,7 +1593,7 @@ bookmarks() {
     if (updateAvailable !== undefined) state.update = { ...state.update, available: !!updateAvailable, latest: updateAvailable ? '0.2.2' : state.version, notes: updateAvailable ? 'Stability fixes' : '' };
     if (qaOpen !== undefined) { ui.qa = !!qaOpen; ui.qaResult = qaOpen ? sampleQa('audit') : null; }
     if (p.privateMode !== undefined) state.privateMode = !!p.privateMode;
-    if (p.startPage) { state.tabs = [{ id: 't1', title: 'New Tab', url: 'about:blank', host: '', loading: false, progress: 1, canGoBack: false, canGoForward: false, favicon: '', blockedCount: 0, shieldPaused: false, darkModeActive: true, darkModeSiteOff: false }]; state.activeTabId = 't1'; }
+    if (p.startPage) { state.tabs = [{ id: 't1', title: 'New Tab', isStartPage: true, url: 'about:blank', host: '', loading: false, progress: 1, canGoBack: false, canGoForward: false, favicon: '', blockedCount: 0, shieldPaused: false, darkModeActive: true, darkModeSiteOff: false }]; state.activeTabId = 't1'; }
     if (p.downloadsOpen !== undefined) {
       ui.downloadsOpen = !!p.downloadsOpen;
       if (p.downloadsOpen && !p.downloads) {

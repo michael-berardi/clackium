@@ -30,6 +30,53 @@ fn elements(doc: &Document, root: usize) -> Vec<usize> {
     doc.descendants(root).into_iter().filter(|n| doc.nodes[*n].kind == NodeKind::Element).collect::<Vec<usize>>()
 }
 
+// Split only at top-level semicolons: strings, comments and functions may
+// contain declaration-like text. Important declarations win over normal ones.
+fn hidden_style(raw: &str) -> bool {
+    let mut hidden = [false; 2];
+    let mut important = [false; 2];
+    let mut decl = String::new();
+    let mut quote = None;
+    let mut depth = 0;
+    let mut chars = raw.chars().chain(std::iter::once(';')).peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            decl.push(c);
+            if let Some(next) = chars.next() { decl.push(next); }
+            continue;
+        }
+        if quote.is_some() {
+            if quote == Some(c) { quote = None; }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(x) = chars.next() {
+                if x == '*' && chars.peek() == Some(&'/') { chars.next(); break; }
+            }
+            decl.push(' ');
+            continue;
+        } else if c == '\'' || c == '"' { quote = Some(c); }
+        else if matches!(c, '(' | '[' | '{') { depth += 1; }
+        else if matches!(c, ')' | ']' | '}') && depth > 0 { depth -= 1; }
+        else if c == ';' && depth == 0 {
+            if let Some((key, val)) = decl.split_once(':') {
+                let index = match key.trim() { "display" => 0, "visibility" => 1, _ => 2 };
+                let (value, priority) = match val.split_once('!') {
+                    Some((v, p)) => (v.trim(), p.trim() == "important"),
+                    None => (val.trim(), false),
+                };
+                if index < 2 && !value.is_empty() && (priority || !important[index]) {
+                    important[index] = priority;
+                    hidden[index] = if index == 0 { value == "none" } else { value == "hidden" };
+                }
+            }
+            decl.clear();
+            continue;
+        }
+        decl.push(c.to_ascii_lowercase());
+    }
+    hidden[0] || hidden[1]
+}
+
 fn is_hidden(doc: &Document, id: usize) -> bool {
     let tag = &doc.nodes[id].tag;
     if matches!(tag.as_str(), "head" | "script" | "style" | "noscript" | "template" | "svg" | "iframe" | "object" | "canvas" | "title" | "meta" | "link") {
@@ -45,8 +92,7 @@ fn is_hidden(doc: &Document, id: usize) -> bool {
     if !raw.contains(":") {
         return false;
     }
-    let style: String = raw.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
-    style.contains("display:none") || style.contains("visibility:hidden")
+    hidden_style(raw)
 }
 
 fn inside_hidden(doc: &Document, id: usize) -> bool {
@@ -1169,44 +1215,60 @@ fn regex_replace(re: &Regex, input: &str, with: &str) -> Result<String, String> 
     Ok(out)
 }
 
-/// The first number in `s`, with thousands separators ignored.
-fn first_number(s: &str) -> serde_json::Value {
-    let c: Vec<char> = s.chars().collect();
-    let n = c.len();
-    let mut i: usize = 0;
-    while i < n && !c[i].is_ascii_digit() {
-        i += 1;
+/// Parse one amount. A lone separator before three digits can be a group
+/// or a decimal point; do not guess its scale without another signal.
+fn first_number(s: &str) -> Result<serde_json::Value, String> {
+    let mut text = s.replace('٬', " ");
+    for digits in ["٠١٢٣٤٥٦٧٨٩", "۰۱۲۳۴۵۶۷۸۹"] {
+        for (i, c) in digits.chars().enumerate() {
+            if text.contains(c) { text = text.replace(c, &i.to_string()); }
+        }
     }
-    if i == n {
-        return serde_json::Value::Null;
+    let c: Vec<char> = text.chars().collect();
+    let Some(mut i) = c.iter().position(|x| x.is_ascii_digit()) else { return Ok(serde_json::Value::Null); };
+    let leading_dot = i > 0 && matches!(c[i-1], '.' | ',');
+    if leading_dot { i -= 1; }
+    // The sign may precede the currency symbol and its spacing.
+    let mut prefix = i;
+    while prefix > 0 && (c[prefix-1].is_whitespace() || matches!(c[prefix-1], '$' | '¢'..='¥' | '֏' | '฿' | '\u{20A0}'..='\u{20C0}' | '￥' | '＄')) {
+        prefix -= 1;
     }
-    let mut num = String::new();
-    if i > 0 && (c[i - 1] == '-' || (i > 1 && c[i - 1] == '.' && c[i - 2] == '-')) {
-        num.push('-');
-    }
-    if i > 0 && c[i - 1] == '.' {
-        num.push_str("0.");
-    }
-    let mut dot = num.ends_with(".");
-    while i < n {
+    let negative = prefix > 0 && matches!(c[prefix-1], '-' | '−');
+    let mut groups = Vec::new();
+    let mut separators = Vec::new();
+    let mut digits = if leading_dot { "0".to_string() } else { String::new() };
+    while i < c.len() {
         if c[i].is_ascii_digit() {
-            num.push(c[i]);
-        } else if c[i] == '.' && !dot && i + 1 < n && c[i + 1].is_ascii_digit() {
-            dot = true;
-            num.push('.');
-        } else if !(c[i] == ',' && !dot && i + 1 < n && c[i + 1].is_ascii_digit()) {
-            break;
-        }
+            digits.push(c[i]);
+        } else if (matches!(c[i], '.' | ',' | '٫') || c[i].is_whitespace()) && i+1 < c.len() && c[i+1].is_ascii_digit() {
+            groups.push(digits);
+            digits = String::new();
+            separators.push(if c[i].is_whitespace() { ' ' } else { c[i] });
+        } else { break; }
         i += 1;
     }
-    if !dot {
-        if let Ok(v) = num.parse::<i64>() {
-            return serde_json::json!(v);
+    let mut fraction = String::new();
+    if let Some(&last) = separators.last() {
+        if last != ' ' && (separators.len() == 1 || separators[0] != last) {
+            if separators.len() == 1 && last != '٫' && digits.len() == 3 && groups[0].len() <= 3 && groups[0] != "0" {
+                return Err("ambiguous decimal or thousands separator".to_string());
+            }
+            separators.pop();
+            fraction = format!(".{}", digits);
+        } else {
+            groups.push(digits);
         }
+    } else {
+        groups.push(digits);
     }
+    if !separators.is_empty() && (groups[0].len() > 3 || separators[0] == '٫' || separators.iter().any(|x| *x != separators[0]) || groups.iter().skip(1).any(|g| g.len() != 3)) {
+        return Err("invalid thousands grouping".to_string());
+    }
+    let num = format!("{}{}{}", if negative { "-" } else { "" }, groups.join(""), fraction);
+    if let Ok(v) = num.parse::<i64>() { return Ok(serde_json::json!(v)); }
     match num.parse::<f64>() {
-        Ok(v) => serde_json::json!(v),
-        Err(_) => serde_json::Value::Null,
+        Ok(v) if v.is_finite() => Ok(serde_json::json!(v)),
+        _ => Err("invalid number".to_string()),
     }
 }
 
@@ -1338,7 +1400,7 @@ fn node_value(doc: &Document, n: usize, spec: &serde_json::Value, attr_name: &st
         value = resolve_url(base, &value);
     }
     if kind == "number" {
-        return Ok(first_number(&value));
+        return first_number(&value);
     }
     Ok(serde_json::Value::String(value))
 }
@@ -1615,6 +1677,27 @@ mod tests {
         }
         assert_eq!(extract_tables_json(&d), "[{\"caption\":\"\",\"headers\":[\"n\",\"v\"],\"rows\":[[\"a,b\",\"=1+1\"]]}]");
         assert_eq!(extract_tables_csv(&d), "n,v\r\n\"a,b\",'=1+1\r\n");
+    }
+
+    #[test]
+    fn style_priority_and_localized_amounts() {
+        assert!(!hidden_style("display:none;display:block;--display:none;content:';display:none;'"));
+        assert!(hidden_style("display: none ! IMPORTANT;display:block"));
+        assert!(!hidden_style("visibility:hidden!important;visibility:visible!important"));
+        for amount in ["€1.234,50", "$1,234.50", "1 234,50", "١٬٢٣٤٫٥٠"] {
+            assert_eq!(first_number(amount).unwrap(), serde_json::json!(1234.5));
+        }
+        assert_eq!(first_number("7,95 €").unwrap(), serde_json::json!(7.95));
+        assert!(first_number("1,234").is_err());
+        assert!(first_number("1,23,456").is_err());
+    }
+
+    #[test]
+    fn signed_prices() {
+        assert_eq!(first_number("-$12.99").unwrap().to_string(), "-12.99");
+        assert_eq!(first_number("− € 1.000,50").unwrap().to_string(), "-1000.5");
+        assert_eq!(first_number("+ £ 7,95").unwrap().to_string(), "7.95");
+        assert!(first_number("-$1,000").is_err());
     }
 
     #[test]

@@ -281,9 +281,14 @@ int ck_webapps_install(const char *name, const char *url, const char *icon_url,
         return 0;
     }
 
+    if (strlen(url) >= sizeof(a.url)) {
+        if (err_out) snprintf(err_out, err_cap, "Web app URL exceeds %zu bytes", sizeof(a.url) - 1);
+        return 0;
+    }
+
     memset(&a, 0, sizeof(a));
     snprintf(a.name, sizeof(a.name), "%s", (name && *name) ? name : url);
-    snprintf(a.url, sizeof(a.url), "%s", url);
+    strcpy(a.url, url);
     ck_extract_host(a.url, a.host, sizeof(a.host));
     ck_extract_origin(a.url, a.scope, sizeof(a.scope));
     if (icon_url && *icon_url) {
@@ -415,6 +420,7 @@ int ck_webapps_find_by_id(const char *id, char *out_name, size_t name_cap,
 {
     int idx = ck_webapps_index_of(id);
     if (idx < 0) return 0;
+    if (out_url && strlen(g_apps[idx].url) >= url_cap) return 0;
     if (out_name && name_cap) snprintf(out_name, name_cap, "%s", g_apps[idx].name);
     if (out_url && url_cap) snprintf(out_url, url_cap, "%s", g_apps[idx].url);
     return 1;

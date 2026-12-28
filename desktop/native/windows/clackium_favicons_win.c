@@ -22,6 +22,8 @@ typedef struct CKFavEntry {
 
 typedef struct CKFavJob {
     char host[128];
+    INTERNET_PORT port;
+    DWORD flags;
     CKFaviconReadyFn cb;
     void *ctx;
 } CKFavJob;
@@ -231,13 +233,23 @@ void ck_favicons_shutdown(void)
     LeaveCriticalSection(&g_fav_cs);
 }
 
+/* Keep the actual origin host, including subdomains, for both fetch and cache. */
+static void ck_fav_host(const char *host, char *out, size_t cap)
+{
+    size_t n = strlen(host);
+    if (n >= cap) { out[0] = '\0'; return; }
+    while (n && host[n - 1] == '.') n--;
+    for (size_t i = 0; i < n; i++) out[i] = (char)tolower((unsigned char)host[i]);
+    out[n] = '\0';
+}
+
 const char *ck_favicons_get_cached(const char *raw_host)
 {
     char norm[128];
     const char *res = NULL;
     int i;
     if (!g_fav_cs_ready || ck_fav_is_shutting_down() || !raw_host || !*raw_host) return NULL;
-    ck_normalize_host(raw_host, norm, sizeof(norm));
+    ck_fav_host(raw_host, norm, sizeof(norm));
     if (!norm[0]) return NULL;
     EnterCriticalSection(&g_fav_cs);
     for (i = 0; i < g_fav_count; i++) {
@@ -292,12 +304,12 @@ static DWORD WINAPI ck_fav_thread(LPVOID arg)
     if (!hSession || ck_fav_is_shutting_down()) goto done;
     WinHttpSetTimeouts(hSession, 3000, 3000, 3000, 4000);
 
-    hConnect = WinHttpConnect(hSession, whost, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    hConnect = WinHttpConnect(hSession, whost, job->port, 0);
     if (!hConnect || ck_fav_is_shutting_down()) goto done;
 
     hReq = WinHttpOpenRequest(hConnect, L"GET", L"/favicon.ico", NULL,
                               WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                              WINHTTP_FLAG_SECURE);
+                              job->flags);
     if (!hReq || ck_fav_is_shutting_down()) goto done;
 
     if (!WinHttpSendRequest(hReq, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
@@ -376,10 +388,17 @@ void ck_favicons_prefetch_async(const char *url, CKFaviconReadyFn cb, void *ctx)
     int i, already_cached = 0;
 
     if (!g_fav_cs_ready || ck_fav_is_shutting_down()) return;
-    if (!url || (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0))
-        return;
+    if (!url || (_strnicmp(url, "http://", 7) && _strnicmp(url, "https://", 8))) return;
+    URL_COMPONENTS origin = {0};
+    origin.dwStructSize = sizeof(origin);
+    origin.dwSchemeLength = (DWORD)-1;
+    WCHAR *wide = ck_utf8_to_wide(url);
+    if (!wide) return;
+    BOOL parsed = WinHttpCrackUrl(wide, 0, 0, &origin);
+    free(wide);
+    if (!parsed || !origin.nPort) return;
     ck_extract_host(url, host, sizeof(host));
-    ck_normalize_host(host, norm, sizeof(norm));
+    ck_fav_host(host, norm, sizeof(norm));
     if (!norm[0] || strcmp(norm, "localhost") == 0 || strcmp(norm, "127.0.0.1") == 0)
         return;
 
@@ -415,6 +434,8 @@ void ck_favicons_prefetch_async(const char *url, CKFaviconReadyFn cb, void *ctx)
         return;
     }
     snprintf(job->host, sizeof(job->host), "%s", norm);
+    job->port = origin.nPort;
+    job->flags = origin.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
     job->cb = cb;
     job->ctx = ctx;
 

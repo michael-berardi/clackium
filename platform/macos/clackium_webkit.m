@@ -95,7 +95,14 @@ static void CKSleep(double ms) {
 @property (nonatomic, strong) NSMutableArray *network;
 @property (nonatomic, assign) NSUInteger consoleBytes;
 @property (nonatomic, assign) NSUInteger networkBytes;
-@property (nonatomic, strong) WKNavigation *pending, *actionNavigation;
+@property (nonatomic, strong) WKNavigation *pending, *stopped;
+@property (nonatomic, assign) BOOL awaitingStart;
+@property (nonatomic, assign) NSUInteger documentGeneration, traversalGeneration, nextHistoryID, nextScriptID;
+@property (nonatomic, strong) NSMapTable<WKBackForwardListItem *, NSNumber *> *historyIDs;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, WKUserScript *> *scripts;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, WKContentWorld *> *worlds;
+@property (nonatomic, strong) NSMutableDictionary *documentRequest, *previousRequest;
+@property (nonatomic, strong) NSDate *requestStart;
 @property (nonatomic, assign) NSUInteger navGeneration;
 @property (nonatomic, copy) NSString *navError;
 @property (nonatomic, assign) BOOL navDone;
@@ -115,27 +122,44 @@ static BOOL CKFragmentOnly(NSURL *from, NSURL *to) {
     return [a.URL isEqual:b.URL];
 }
 
+static NSString *CKLogURL(NSURL *url) {
+    if (!url) return @"";
+    NSURLComponents *c = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:YES];
+    c.user = nil; c.password = nil; c.query = nil; c.fragment = nil;
+    return c.string ?: @"";
+}
+
 @implementation CKSession
-/* Explicit loads have a pending WKNavigation. Track page-initiated loads too,
- * including those that finish or fail before the action's JS call returns. */
+/* A replacement can be approved before the previous completion arrives.
+ * Neither that completion nor stopLoading's cancellation belongs to the new load. */
 - (void)webView:(WKWebView *)w didStartProvisionalNavigation:(WKNavigation *)n {
-    if (self.pending) return;
     self.navGeneration++;
-    self.actionNavigation = n;
+    self.pending = n;
+    self.awaitingStart = NO;
     self.navDone = NO;
+    self.navCommitted = NO;
     self.navError = nil;
     self.status = 0;
     CKWake();
 }
 - (void)finish:(WKNavigation *)n error:(NSError *)e {
-    WKNavigation *current = self.pending ?: self.actionNavigation;
-    if (current && n != current) return;
-    if (e && e.code == NSURLErrorCancelled && (self.pending || self.navError)) return;
+    if (n != self.pending || n == self.stopped || self.awaitingStart) return;
+    if (e && e.code == NSURLErrorCancelled && self.navError) return;
     self.navError = e.localizedDescription;
     self.navDone = YES;
     CKWake();
 }
-- (void)webView:(WKWebView *)w didCommitNavigation:(WKNavigation *)n { if (n == self.pending) { self.navCommitted = YES; CKWake(); } }
+- (void)webView:(WKWebView *)w didCommitNavigation:(WKNavigation *)n {
+    self.documentGeneration++;
+    if (n == self.pending && !self.awaitingStart) { self.navCommitted = YES; CKWake(); }
+}
+- (void)webView:(WKWebView *)w didReceiveServerRedirectForProvisionalNavigation:(WKNavigation *)n {
+    if (n != self.pending) return;
+    // A server redirect receives another action policy but no second didStart.
+    // The intermediate status and response length are not exposed by WebKit.
+    self.awaitingStart = NO;
+    self.previousRequest[@"redirect_to"] = self.documentRequest[@"url"] ?: CKLogURL(w.URL);
+}
 - (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n { [self finish:n error:nil]; }
 - (void)webView:(WKWebView *)w didFailNavigation:(WKNavigation *)n withError:(NSError *)e { [self finish:n error:e]; }
 - (void)webView:(WKWebView *)w didFailProvisionalNavigation:(WKNavigation *)n withError:(NSError *)e { [self finish:n error:e]; }
@@ -146,7 +170,13 @@ static BOOL CKFragmentOnly(NSURL *from, NSURL *to) {
     CKWake();
 }
 - (void)webView:(WKWebView *)w decidePolicyForNavigationResponse:(WKNavigationResponse *)r decisionHandler:(void (^)(WKNavigationResponsePolicy))decide {
-    if (r.forMainFrame && [r.response isKindOfClass:[NSHTTPURLResponse class]]) self.status = ((NSHTTPURLResponse *)r.response).statusCode;
+    if (r.forMainFrame) {
+        if ([r.response isKindOfClass:[NSHTTPURLResponse class]]) self.status = ((NSHTTPURLResponse *)r.response).statusCode;
+        self.documentRequest[@"url"] = CKLogURL(r.response.URL);
+        if (self.status) self.documentRequest[@"status"] = @(self.status);
+        if (r.response.expectedContentLength >= 0) self.documentRequest[@"size"] = @(r.response.expectedContentLength);
+        self.documentRequest[@"duration_ms"] = @(llround(-self.requestStart.timeIntervalSinceNow * 1000));
+    }
     if (r.forMainFrame && !r.canShowMIMEType) {
         self.navError = [NSString stringWithFormat:@"unsupported content type %@", r.response.MIMEType];
         self.navDone = YES;
@@ -171,13 +201,19 @@ static BOOL CKFragmentOnly(NSURL *from, NSURL *to) {
     }
     if (a.targetFrame.isMainFrame && ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])) {
         self.allowFileNav = NO;
-        /* A process swap may defer didStart well beyond the handler turn,
-         * while isLoading is still false. Do not miss this policy-to-start gap. */
-        if (!self.pending && !CKFragmentOnly(w.URL, u)) {
-            self.navGeneration++;
-            self.navDone = NO;
-            self.navError = nil;
-        }
+    }
+    if (a.targetFrame.isMainFrame && !CKFragmentOnly(w.URL, u)) {
+        self.previousRequest = self.documentRequest;
+        if (self.previousRequest && !self.previousRequest[@"duration_ms"])
+            self.previousRequest[@"duration_ms"] = @(llround(-self.requestStart.timeIntervalSinceNow * 1000));
+        self.requestStart = [NSDate date];
+        self.documentRequest = [@{@"url": CKLogURL(u), @"type": @"document"} mutableCopy];
+        if (a.request.HTTPMethod) self.documentRequest[@"method"] = a.request.HTTPMethod;
+        if (self.network.count < CKMaxLog) [self.network addObject:self.documentRequest];
+        self.navGeneration++;
+        self.awaitingStart = YES;
+        self.navDone = self.navCommitted = NO;
+        self.navError = nil;
     }
     decide(WKNavigationActionPolicyAllow);
 }
@@ -191,6 +227,11 @@ static BOOL CKFragmentOnly(NSURL *from, NSURL *to) {
 }
 - (void)userContentController:(WKUserContentController *)u didReceiveScriptMessage:(WKScriptMessage *)m {
     (void)u;
+    if ([m.name isEqual:@"ckTraversal"] && m.frameInfo.isMainFrame) {
+        self.traversalGeneration++;
+        CKWake();
+        return;
+    }
     if (![m.body isKindOfClass:[NSString class]]) return;
     NSString *raw = (NSString *)m.body;
     NSUInteger msgBytes = [raw lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
@@ -276,7 +317,6 @@ static NSString *CKApplyViewport(CKSession *s, NSDictionary *req) {
     }
     if (w != s.width || h != s.height) CKResize(s, w, h);
     s.width = w; s.height = h;
-    s.timeoutMs = MAX(CKNum(req, @"timeout_ms", s.timeoutMs), 1);
     NSString *ua = CKStr(req, @"user_agent");
     if (ua.length) s.web.customUserAgent = ua;
     return nil;
@@ -286,6 +326,7 @@ static void CKDestroy(CKSession *s) {
     if (!s) return;
     [s.web stopLoading];
     [s.web.configuration.userContentController removeScriptMessageHandlerForName:@"ck"];
+    [s.web.configuration.userContentController removeScriptMessageHandlerForName:@"ckTraversal" contentWorld:WKContentWorld.defaultClientWorld];
     s.web.navigationDelegate = nil;
     s.web.UIDelegate = nil;
     [s.web removeFromSuperview];
@@ -328,6 +369,9 @@ static CKSession *CKCreate(void) {
     CKSession *s = [CKSession new];
     s.console = [NSMutableArray new];
     s.network = [NSMutableArray new];
+    s.historyIDs = [NSMapTable weakToStrongObjectsMapTable];
+    s.scripts = [NSMutableDictionary new];
+    s.worlds = [NSMutableDictionary new];
     s.width = 1280; s.height = 720; s.dpr = 1; s.timeoutMs = 15000;
 
     WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
@@ -335,6 +379,12 @@ static CKSession *CKCreate(void) {
     cfg.applicationNameForUserAgent = @"Version/18.0 Safari/605.1.15";
     if (@available(macOS 14.0, *)) cfg.preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicyNone;
     [cfg.userContentController addScriptMessageHandler:s name:@"ck"];
+    // Listen before page scripts, in a separate world. Traversal may not change the URL.
+    [cfg.userContentController addScriptMessageHandler:s contentWorld:WKContentWorld.defaultClientWorld name:@"ckTraversal"];
+    [cfg.userContentController addUserScript:[[WKUserScript alloc] initWithSource:
+        @"for (const type of ['popstate','hashchange']) addEventListener(type, e => {"
+        @"if (e.isTrusted) webkit.messageHandlers.ckTraversal.postMessage(null); }, true);"
+        injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:WKContentWorld.defaultClientWorld]];
     [cfg.userContentController addUserScript:[[WKUserScript alloc] initWithSource:@(CK_JS_HOOKS)
         injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
 
@@ -491,13 +541,23 @@ static char *eval_body(const char *src) {
     return out ? out : strdup(src);
 }
 
-static id CKEval(CKSession *s, NSString *src, NSDate *deadline, NSString **err) {
+static WKContentWorld *CKWorld(CKSession *s, NSString *name) {
+    if (!name.length) return WKContentWorld.pageWorld;
+    if (!s.worlds[name]) s.worlds[name] = [WKContentWorld worldWithName:name];
+    return s.worlds[name];
+}
+
+static id CKEvalInWorld(CKSession *s, NSString *src, WKContentWorld *world, NSDate *deadline, NSString **err) {
     char *body = eval_body(src.UTF8String ?: "");
     if (!body) { if (err) *err = @"out of memory"; return nil; }
     NSString *js = [NSString stringWithFormat:
         @"const v = await (async () => {\n%@\n})(); const j = JSON.stringify(v); return j === undefined ? null : j;", @(body)];
     free(body);
-    return CKCall(s, js, @{}, WKContentWorld.pageWorld, deadline, err);
+    return CKCall(s, js, @{@"__ckGeneration": @(s.documentGeneration)}, world, deadline, err);
+}
+
+static id CKEval(CKSession *s, NSString *src, NSDate *deadline, NSString **err) {
+    return CKEvalInWorld(s, src, WKContentWorld.pageWorld, deadline, err);
 }
 
 #pragma mark - Cookies
@@ -505,8 +565,23 @@ static id CKEval(CKSession *s, NSString *src, NSDate *deadline, NSString **err) 
 static NSArray<NSHTTPCookie *> *CKAllCookies(CKSession *s, NSDate *deadline) {
     __block NSArray *out = nil;
     [s.web.configuration.websiteDataStore.httpCookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *c) { out = c; CKWake(); }];
-    CKPump(deadline, ^BOOL { return out != nil; });
-    return out ?: @[];
+    return CKPump(deadline, ^BOOL { return out != nil; }) ? out : nil;
+}
+static BOOL CKDeleteCookies(CKSession *s, NSArray *removed, NSDate *deadline) {
+    NSArray *all = CKAllCookies(s, deadline);
+    if (!all) return NO;
+    WKHTTPCookieStore *store = s.web.configuration.websiteDataStore.httpCookieStore;
+    __block NSUInteger waiting = 0;
+    for (NSHTTPCookie *c in all) {
+        for (NSDictionary *key in removed) {
+            if (![key isKindOfClass:NSDictionary.class] || ![c.name isEqual:CKStr(key, @"name")] ||
+                ![c.path isEqual:CKStr(key, @"path")] || ![c.domain.lowercaseString isEqual:CKStr(key, @"domain").lowercaseString]) continue;
+            waiting++;
+            [store deleteCookie:c completionHandler:^{ if (--waiting == 0) CKWake(); }];
+            break;
+        }
+    }
+    return CKPump(deadline, ^BOOL { return waiting == 0; });
 }
 static void CKSetCookies(CKSession *s, NSArray *cookies, NSDate *deadline) {
     if (![cookies isKindOfClass:[NSArray class]]) return;
@@ -577,22 +652,80 @@ static BOOL CKWaitIdle(CKSession *s, NSDate *deadline) {
     return NO;
 }
 
+static NSDictionary *CKHistory(CKSession *s, NSInteger wanted, WKBackForwardListItem **target) {
+    WKBackForwardList *list = s.web.backForwardList;
+    NSMutableArray *entries = [NSMutableArray new];
+    NSInteger current = list.backList.count;
+    for (NSInteger i = -current; i <= (NSInteger)list.forwardList.count; i++) {
+        WKBackForwardListItem *item = [list itemAtIndex:i];
+        if (!item) continue;
+        NSNumber *key = [s.historyIDs objectForKey:item];
+        if (!key) {
+            key = @(++s.nextHistoryID);
+            [s.historyIDs setObject:key forKey:item];
+        }
+        if (target && key.integerValue == wanted) *target = item;
+        [entries addObject:@{@"id": key, @"url": item.URL.absoluteString ?: @"", @"title": item.title ?: @"",
+                             @"userTypedURL": item.initialURL.absoluteString ?: @"", @"transitionType": @"other"}];
+    }
+    return @{@"currentIndex": @(current), @"entries": entries};
+}
+
+static NSString *CKDocumentScript(CKSession *s, NSDictionary *params, BOOL install, NSMutableDictionary *resp) {
+    WKUserContentController *controller = s.web.configuration.userContentController;
+    if (install) {
+        if (![params[@"source"] isKindOfClass:NSString.class]) return @"missing script source";
+        NSString *name = CKStr(params, @"worldName");
+        WKContentWorld *world = CKWorld(s, name);
+        WKUserScript *script = [[WKUserScript alloc] initWithSource:params[@"source"] injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO inContentWorld:world];
+        NSString *key = @(++s.nextScriptID).stringValue;
+        s.scripts[key] = script;
+        [controller addUserScript:script];
+        resp[@"script_result"] = @{@"identifier": key};
+    } else {
+        NSString *key = CKStr(params, @"identifier");
+        WKUserScript *script = s.scripts[key];
+        if (!script) return @"unknown script identifier";
+        NSArray *registered = controller.userScripts;
+        [controller removeAllUserScripts];
+        for (WKUserScript *other in registered) if (other != script) [controller addUserScript:other];
+        [s.scripts removeObjectForKey:key];
+        resp[@"script_result"] = @{};
+    }
+    return nil;
+}
+
 static NSString *CKNavigate(CKSession *s, NSDictionary *req, NSDate *deadline) {
     s.navSalvaged = NO;
-    NSString *url = CKStr(req, @"url");
+    NSString *url = CKStr(req, @"url"), *op = CKStr(req, @"navigation");
     BOOL hasHtml = [req[@"html"] isKindOfClass:[NSString class]];
-    if (!url.length && !hasHtml) return nil;
+    if (!url.length && !hasHtml && !op.length) return nil;
     NSURL *u = url.length ? [NSURL URLWithString:url] : [NSURL URLWithString:@"about:blank"];
     if (!u || (url.length && !u.scheme)) return [@"invalid url: " stringByAppendingString:url];
-
-    // A same-document anchor can still produce a WKNavigation object.
-    BOOL fragmentOnly = !hasHtml && CKFragmentOnly(s.web.URL, u);
-    s.actionNavigation = nil;
+    WKBackForwardListItem *item = nil;
+    BOOL refresh = [op isEqual:@"refresh"];
+    if (op.length && !refresh) {
+        if ([op isEqual:@"back"]) item = s.web.backForwardList.backItem;
+        else if ([op isEqual:@"forward"]) item = s.web.backForwardList.forwardItem;
+        else {
+            CKHistory(s, CKNum(req, @"entry_id", -1), &item);
+            if (!item) return @"unknown history entry";
+        }
+        if (!item || item == s.web.backForwardList.currentItem) return nil;
+        u = item.URL;
+    }
+    BOOL fragmentOnly = !item && !hasHtml && !refresh && CKFragmentOnly(s.web.URL, u);
+    NSUInteger document = s.documentGeneration, traversal = s.traversalGeneration;
+    s.awaitingStart = NO;
     s.navDone = NO;
     s.navCommitted = NO;
     s.navError = nil;
-    s.allowFileNav = u.fileURL;
-    if (hasHtml) {
+    if (!op.length) s.allowFileNav = u.fileURL;
+    if (item) {
+        s.pending = [s.web goToBackForwardListItem:item];
+    } else if (refresh) {
+        s.pending = [s.web reload];
+    } else if (hasHtml) {
         s.pending = [s.web loadHTMLString:req[@"html"] baseURL:u];
     } else if (u.fileURL) {
         s.pending = [s.web loadFileURL:u allowingReadAccessToURL:u.URLByDeletingLastPathComponent];
@@ -603,7 +736,7 @@ static NSString *CKNavigate(CKSession *s, NSDictionary *req, NSDate *deadline) {
             for (NSString *k in headers) [r setValue:CKStr(headers, k) forHTTPHeaderField:k];
         s.pending = [s.web loadRequest:r];
     }
-    if (!s.pending) return nil;
+    if (!s.pending && !item) return nil;
     if (fragmentOnly) {
         // An anchor jump updates URL without didCommit/didFinish callbacks.
         BOOL reached = CKPump(deadline, ^BOOL { return [s.web.URL isEqual:u] || s.navDone; });
@@ -613,41 +746,42 @@ static NSString *CKNavigate(CKSession *s, NSDictionary *req, NSDate *deadline) {
     }
     [s.console removeAllObjects];
     [s.network removeAllObjects];
+    s.documentRequest = s.previousRequest = nil;
     s.consoleBytes = 0;
     s.networkBytes = 0;
     s.status = hasHtml ? 200 : 0;
     BOOL dcl = [CKStr(req, @"wait_until").lowercaseString isEqualToString:@"domcontentloaded"];
     BOOL ok = NO;
-    if (dcl) {
-        BOOL dclDone = NO;
-        while (!s.navDone && !dclDone) {
-            if (deadline.timeIntervalSinceNow <= 0) break;
-            if (s.navCommitted) {
-                NSDate *probe = [deadline earlierDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
-                id rs = CKCallRaw(s, @"return !!(window.__ckDcl || document.readyState === 'complete');", @{}, WKContentWorld.pageWorld, probe, NULL);
-                if ([rs isKindOfClass:[NSNumber class]] && [rs boolValue]) {
-                    dclDone = YES;
-                    break;
-                }
-                if (s.navDone) break;
-                CKSleep(15);
-            } else {
-                CKPumping++;
-                CKSpin(0.005);
-                CKPumping--;
+    while (deadline.timeIntervalSinceNow > 0) {
+        if (!CKPump(deadline, ^BOOL {
+            // Item identity distinguishes same-URL state entries. A list update alone
+            // can precede a cross-document commit, so require a traversal event too.
+            if (item && document == s.documentGeneration && traversal != s.traversalGeneration &&
+                s.web.backForwardList.currentItem == item && !s.web.loading && !s.navError) {
+                s.awaitingStart = NO;
+                s.navDone = YES;
             }
+            return s.navDone || (dcl && s.navCommitted);
+        })) break;
+        NSUInteger generation = s.navGeneration;
+        if (!s.navDone) {
+            NSDate *probe = [deadline earlierDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+            id ready = CKCallRaw(s, @"return !!(window.__ckDcl || document.readyState === 'complete');", @{}, WKContentWorld.pageWorld, probe, NULL);
+            if (![ready boolValue]) { CKSleep(10); continue; }
         }
-        ok = s.navDone || dclDone;
-    } else {
-        ok = CKPump(deadline, ^BOOL { return s.navDone; });
+        // Let an inline location replacement reach policy/start before any user code runs.
+        CKSleep(MIN(25, MAX(0, deadline.timeIntervalSinceNow * 1000)));
+        if (generation == s.navGeneration && !s.awaitingStart && (dcl || !s.web.loading || s.navError)) {
+            ok = YES;
+            break;
+        }
     }
-    s.pending = nil;
     if (!ok) {
+        s.stopped = s.pending;
+        s.navSalvaged = s.navCommitted;
         [s.web stopLoading];
-        if (!s.navCommitted) return @"timeout: navigation";
-        /* The document is up; only late resources stalled didFinishNavigation. Let it paint. */
+        if (!s.navSalvaged) return @"timeout: navigation";
         CKSleep(120);
-        s.navSalvaged = YES;
     }
     return s.navError ? [@"navigation: " stringByAppendingString:s.navError] : nil;
 }
@@ -1093,13 +1227,25 @@ static NSDictionary *CKRun(CKSession *s, NSDictionary *req) {
     NSDate *start = [NSDate date];
     NSString *invalid = CKValidateRequest(req) ?: CKApplyViewport(s, req);
     if (invalid) return @{@"ok": @NO, @"error": invalid};
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:s.timeoutMs / 1000.0];
+    double budget = MAX(CKNum(req, @"timeout_ms", s.timeoutMs), 1);
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:budget / 1000.0];
     NSMutableDictionary *resp = [NSMutableDictionary new];
     resp[@"viewport"] = @{@"width": @(s.width), @"height": @(s.height), @"dpr": @(s.dpr)};
     NSMutableArray *results = [NSMutableArray new];
 
+    if ([req[@"document_script"] isKindOfClass:NSDictionary.class]) {
+        NSString *why = CKDocumentScript(s, req[@"document_script"], CKFlag(req, @"install_script", NO), resp);
+        if (why) return @{@"ok": @NO, @"error": why};
+    }
+    if ([req[@"delete_cookies"] isKindOfClass:NSArray.class]) {
+        if (!CKDeleteCookies(s, req[@"delete_cookies"], deadline)) return @{@"ok": @NO, @"error": @"timeout: cookie deletion"};
+        resp[@"cookies_deleted"] = @YES;
+    }
+    if (req[@"navigation"]) resp[@"navigation_handled"] = @YES;
     CKSetCookies(s, req[@"cookies"], deadline);
+    NSUInteger document = s.documentGeneration;
     NSString *error = CKNavigate(s, req, deadline);
+    if (req[@"navigation"] || req[@"url"]) resp[@"same_document"] = document == s.documentGeneration ? @YES : @NO;
     BOOL navFailed = error != nil;
     /* A salvaged load used up the deadline; leave time for waits, actions and eval. */
     if (s.navSalvaged) {
@@ -1128,7 +1274,9 @@ static NSDictionary *CKRun(CKSession *s, NSDictionary *req) {
     NSString *script = CKStr(req, @"eval");
     if (!error && script.length) {
         NSString *jsErr = nil;
-        id v = CKEval(s, script, deadline, &jsErr);
+        WKContentWorld *world = CKWorld(s, CKStr(req, @"eval_world"));
+        id v = CKEvalInWorld(s, script, world, deadline, &jsErr);
+        if ([jsErr isEqual:@"timeout"]) return @{@"ok": @NO, @"error": @"eval: timeout"};
         if (jsErr) error = [@"eval: " stringByAppendingString:jsErr];
         resp[@"eval_result"] = v ?: [NSNull null];
     }
@@ -1141,10 +1289,10 @@ static NSDictionary *CKRun(CKSession *s, NSDictionary *req) {
     if (CKFlag(req, @"want_network", NO)) [keys addObject:@"resources"];
     [keys addObject:@"state"];
     NSString *reads = @"(() => { const page = {errors:{}}; for (const k of keys) {"
-                      @"try { page[k] = __h[k](); } catch (e) { page.errors[k] = String(e); }"
+                      @"try { page[k] = __h[composed && k === 'html' ? 'composedHTML' : k](); } catch (e) { page.errors[k] = String(e); }"
                       @"} return page; })()";
     NSString *bridgeError = nil;
-    NSDictionary *page = CKWithHelpers(s, reads, @{@"keys": keys}, out, &bridgeError);
+    NSDictionary *page = CKWithHelpers(s, reads, @{@"keys": keys, @"composed": @(CKFlag(req, @"composed_html", NO))}, out, &bridgeError);
     if (![page isKindOfClass:[NSDictionary class]]) page = @{};
     NSMutableDictionary *readErrors = [NSMutableDictionary new];
     for (NSString *key in keys) {
@@ -1184,13 +1332,25 @@ static NSDictionary *CKRun(CKSession *s, NSDictionary *req) {
     if (CKFlag(req, @"want_console", NO)) resp[@"console"] = [s.console copy];
     if (CKFlag(req, @"want_network", NO)) {
         NSMutableArray *net = [NSMutableArray new];
-        if (s.web.URL) [net addObject:@{@"url": s.web.URL.absoluteString, @"type": @"document", @"method": @"GET", @"status": @(s.status), @"duration_ms": @0, @"size": @0}];
         NSArray *res = page[@"resources"];
         if ([res isKindOfClass:[NSArray class]]) [net addObjectsFromArray:res];
         [net addObjectsFromArray:s.network];
+        for (NSUInteger i = 0; i < net.count; i++) {
+            NSString *url = CKStr(net[i], @"url");
+            if ([url containsString:@"?"] || [url containsString:@"#"]) {
+                NSMutableDictionary *entry = [net[i] mutableCopy];
+                entry[@"url"] = CKLogURL([NSURL URLWithString:url]);
+                net[i] = entry;
+            }
+        }
         resp[@"network"] = net;
     }
-    if (CKFlag(req, @"want_cookies", YES)) resp[@"cookies"] = CKCookieJSON(CKAllCookies(s, out));
+    if (CKFlag(req, @"want_history", NO)) resp[@"history"] = CKHistory(s, 0, NULL);
+    if (CKFlag(req, @"want_cookies", NO)) {
+        NSArray *cookies = CKAllCookies(s, out);
+        resp[@"cookies_complete"] = @(cookies != nil);
+        if (cookies) resp[@"cookies"] = CKCookieJSON(cookies);
+    }
 
     NSDictionary *state = page[@"state"];
     resp[@"title"] = [state isKindOfClass:[NSDictionary class]] ? CKStr(state, @"title") : (s.web.title ?: @"");
@@ -1231,6 +1391,7 @@ int64_t ck_session_open(const char *opts_json) {
             CKDestroy(s);
             return -1;
         }
+        s.timeoutMs = MAX(CKNum(opts, @"timeout_ms", s.timeoutMs), 1);
         s.persistent = YES;
         NSMutableDictionary *first = [opts mutableCopy];
         if (!CKStr(first, @"url").length && ![first[@"html"] isKindOfClass:[NSString class]]) first[@"html"] = @"";

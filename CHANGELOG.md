@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.5.4 — 2026-12-28
+
+Multi-site and SPA audit across 65+ live URLs, 345+ CLI checks, and synthetic LinkedIn/SPA/edge-case suites, followed by targeted root-cause fixes across Ad Shield, Smart Dark Mode, the desktop browser, and the headless/WebKit engine.
+
+### Ad Shield (macOS & Windows)
+- Fixed recycled SDUI/feed card and slot invalidation: observe `class`, `role`, `componentkey`, `data-occludable-job-id`, `data-urn`, `aria-label`, `hidden`, `contenteditable`, and `aria-modal` changes; revalidate existing `[data-ck-shield-slot]` markers independently so recycled listings and controls reappear cleanly.
+- Ignored dormant/hidden disclosure labels (`hidden`, `<template>`, `inert`, and author CSS `display:none`/`visibility:hidden` from disclosure up to, not through, the owner) and scoped sponsored-descendant matching so nested sponsored quotes never hide organic parent cards.
+- Fixed nested SDUI component owner selection to target the nearest actual update/job/listitem boundary; added localized disclosure matching (including Japanese `プロモーション` and Arabic `مُروَّج`/`مروج`) restricted to disclosure fields only.
+- Re-evaluated route exclusions on SPA history changes (`navigation.currententrychange`, `pushState`/`replaceState` fallback, `popstate`/`pageshow`).
+- Fixed right-rail `about:blank`/`srcdoc` iframe filtering: stopped hiding prose mentioning "Promoted", tracked transient skeleton frames (`Loading...`), rechecked reused hidden frames on in-place body updates, and restored author `display`/priority.
+- Added open Shadow DOM card filtering and modal detection for scroll unlocking; protected open `:modal` `<dialog>` elements and ignored non-interactive stale dialogs; guarded mixed-purpose consent dialogs and moved ambiguous generic wrappers (`.ad-wrapper`, `.ad-container`, etc.) out of unconditional native CSS into guarded JS filtering.
+- Windows parity: mirrored recycled-card, disclosure-visibility, localization, route-exclusion, and scoped-owner fixes, and gated cosmetic filtering at `window === window.top` so per-site Shield disable applies to embedded frames.
+
+### Smart Dark Mode (macOS & Windows)
+- Fixed explicit `-webkit-text-fill-color` staying dark on text and `::placeholder` in both light and Shadow DOM (paired placeholder fill + color; remapped non-transparent low-contrast text fill while excluding clipped gradients, masks, photos, and active editor text runs).
+- Fixed ProseMirror/TipTap noneditable mention chips and one-sided editor color/background pairs without mutating serialized editor markup.
+- Fixed sticky/fixed opaque navigation losing light ink over unrelated media/canvas after scroll by checking planned opaque intervening surfaces and ignoring invisible layers.
+- Fixed newly scrolled content staying dark until toggle by promoting deferred offscreen nodes on viewport entry (`IntersectionObserver` / `contentvisibilityautostatechange` / bounded visible check), and prevented exposing low-contrast restored paint between budgeted frames.
+- Added hue-preserving contrast-gated fallback for single-paint monochrome inline SVG wordmarks while keeping multicolor/gradient/filter/image exclusions.
+- Fixed native-dark classification oscillation on nested opaque shells (e.g. dark inner shell over white outer wrapper) by weighting only exposed nearest-shell coverage.
+- Observed `aria-selected`, `aria-expanded`, `aria-current`, and `aria-activedescendant` transitions and replanned affected options, siblings, and controlled panels.
+- Normalized trailing-dot hostnames before disabled-host and native-dark lookups at document start on both macOS and Windows; added Windows parity for text-fill, placeholder fill, editor pairing, and open Shadow DOM.
+
+### Desktop Browser (macOS & Windows)
+- Tracked explicit `isStartPage` state instead of inferring start pages from `about:blank`, keeping populated `window.open('', '_blank')` + `document.write(...)` popups visible across tab switches.
+- Parsed only the disposition token in `Content-Disposition` so `inline; filename=attachment.pdf` displays inline while true `attachment` responses download.
+- Preserved WebKit configuration and returned managed viewable child windows for script-created popups in standalone web apps.
+- Re-sent standalone web app install detection on BFCache `pageshow.persisted`.
+- Distinguished exact-host favicon hits from provisional apex fallbacks and stopped forcing unconditional refresh on every finish so miss TTL cooldowns are respected.
+- Fixed Copy Link/App URL to show an error toast when clipboard write fails or is unavailable.
+- Windows parity: correlated navigation IDs and checked `IsSuccess` in `NavigationCompleted`, removed silent 511-byte standalone URL truncation, and preserved scheme/port when fetching favicons.
+
+### Headless CLI, WebKit Engine, Extraction & Protocols
+- Privacy: stripped raw `cookies` transport fields from default CLI `audit`, `run`, `screenshot`, and `pdf` JSON outputs after merging into the jar.
+- Fixed positional CLI argument parsing in `session fill`/`type`/`select` so flags before/between arguments never shift the session name into the value.
+- Filtered `fill`/`type`/`click`/`select` targets to visible, operation-compatible controls (e.g. never filling a checkbox for a text field) and returned explicit `not_actionable` errors for hidden/incompatible refs.
+- Used selection-aware insertion/editing commands for `contenteditable` typing (preserving rich markup, `beforeinput` cancellation, and undo).
+- Added open Shadow DOM traversal for snapshot/audit/label lookup (root-scoped IDREFs, empty/`plaintext-only` editables) and composed visible-content extraction (`text --js` / `markdown --js`).
+- Stabilized immediate JS redirects before `eval`/actions, tracked stopped navigation identity so late subresource timeouts salvage committed pages with `timed_out`/`partial` metadata and stderr warnings, preserved sanitized redirect response history, and exposed HTTP status in `snapshot`.
+- Fixed SPA history traversal (`history.pushState` + back/forward, including same-URL state entries) in WebDriver/CDP.
+- WebDriver: generation-prefixed element handles return W3C `stale element reference` after navigation, cookie deletion uses `WKHTTPCookieStore` without destroying the live page, and per-command `script` timeouts are enforced and mapped to W3C `script timeout`.
+- CDP: installed real document-start `WKUserScript`s for `Page.addScriptToEvaluateOnNewDocument`, mapped execution `contextId`s to live `WKContentWorld`s (rejecting unsupported `runImmediately`), backed navigation history with `WKBackForwardList`, and reported real `Page.getLayoutMetrics`. Guarded MCP cookie reconciliation against incomplete snapshots.
+- Native extraction/HTML/CSS/HTTP: parsed leading sign, 3-digit grouping, and comma decimals in number extraction (rejecting ambiguous values like `1,000`), fixed `:scope` and disabled-fieldset first-`<legend>` selectors, replaced substring `display:none` checks with real inline declaration parsing, normalized spaces and case-insensitive encoded dot segments (`%2E%2E`) in URLs, skipped comments and raw-text elements during meta charset prescan, rejected binary/PDF bodies and unsupported native schemes (`about:`, `data:`) with clear errors, returned nonzero from `crawl` when all pages fail, and surfaced HTTP error status on rendered extraction.
+
+### Regression Tests
+- Added `tests/shield_audit_regression_test.m`, `tests/darkmode_audit_regression_test.m`, and `tests/desktop_audit_regression_test.m` (all 10 offscreen suites passing).
+
 ## 0.5.3 — 2026-12-28
 
 Audited Clackium across 647 live websites and deep static/WebKit audits of Smart Dark Mode, Ad Shield, the desktop browser, updater, web apps, Windows backend, and headless engine.

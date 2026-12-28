@@ -428,21 +428,26 @@ fn is_disabled(doc: &Document, id: usize) -> bool {
     if doc.has_attr(id, "disabled") {
         return true;
     }
-    let mut cur = element_parent(doc, id);
-    while let Some(p) = cur {
+    let mut child = id;
+    while let Some(p) = element_parent(doc, child) {
         let t = &doc.nodes[p].tag;
-        if (t == "fieldset" || (tag == "option" && t == "optgroup")) && doc.has_attr(p, "disabled") {
-            return true;
+        if tag == "option" || tag == "optgroup" {
+            return tag == "option" && t == "optgroup" && doc.has_attr(p, "disabled");
         }
-        cur = element_parent(doc, p);
+        if t == "fieldset" && doc.has_attr(p, "disabled") {
+            let legend = doc.nodes[p].children.iter().find(|n| doc.nodes[**n].tag == "legend");
+            if legend != Some(&child) { return true; }
+        }
+        child = p;
     }
     false
 }
 
-fn pseudo_matches(doc: &Document, id: usize, s: &Simple) -> bool {
+fn pseudo_matches(doc: &Document, id: usize, s: &Simple, scope: usize) -> bool {
     let tag = doc.nodes[id].tag.as_str();
     match s.name.as_str() {
-        "root" | "scope" => element_parent(doc, id).is_none(),
+        "root" => element_parent(doc, id).is_none(),
+        "scope" => if scope == doc.root { element_parent(doc, id).is_none() } else { id == scope },
         "first-child" => place(doc, id, false).0 == 0,
         "last-child" => {
             let (at, len) = place(doc, id, false);
@@ -481,7 +486,7 @@ fn nth_matches(doc: &Document, id: usize, s: &Simple) -> bool {
     diff % s.a == 0 && diff / s.a >= 0
 }
 
-fn has_matches(doc: &Document, anchor: usize, list: &Vec<Complex>) -> bool {
+fn has_matches(doc: &Document, anchor: usize, list: &Vec<Complex>, root: usize) -> bool {
     for cx in list.iter() {
         let scope = if cx.lead == '+' || cx.lead == '~' {
             match doc.nodes[anchor].parent {
@@ -492,7 +497,7 @@ fn has_matches(doc: &Document, anchor: usize, list: &Vec<Complex>) -> bool {
             anchor
         };
         for cand in doc.descendants(scope) {
-            if doc.nodes[cand].kind == NodeKind::Element && match_at(doc, cand, cx, cx.parts.len() - 1, Some(anchor)) {
+            if doc.nodes[cand].kind == NodeKind::Element && match_at(doc, cand, cx, cx.parts.len() - 1, Some(anchor), root) {
                 return true;
             }
         }
@@ -500,18 +505,18 @@ fn has_matches(doc: &Document, anchor: usize, list: &Vec<Complex>) -> bool {
     false
 }
 
-fn simple_matches(doc: &Document, id: usize, s: &Simple) -> bool {
+fn simple_matches(doc: &Document, id: usize, s: &Simple, scope: usize) -> bool {
     match s.kind {
         Kind::Universal => true,
         Kind::Tag => doc.nodes[id].tag.eq_ignore_ascii_case(&s.name),
         Kind::Id => doc.get_attr_str(id, "id") == Some(s.name.as_str()),
         Kind::Class => doc.has_class(id, &s.name),
         Kind::Attribute => attr_matches(doc, id, s),
-        Kind::Pseudo => pseudo_matches(doc, id, s),
+        Kind::Pseudo => pseudo_matches(doc, id, s, scope),
         Kind::Nth => nth_matches(doc, id, s),
-        Kind::Not => !list_matches(doc, id, &s.list),
-        Kind::Is => list_matches(doc, id, &s.list),
-        Kind::Has => has_matches(doc, id, &s.list),
+        Kind::Not => !list_matches(doc, id, &s.list, scope),
+        Kind::Is => list_matches(doc, id, &s.list, scope),
+        Kind::Has => has_matches(doc, id, &s.list, scope),
     }
 }
 
@@ -541,9 +546,9 @@ fn related(doc: &Document, id: usize, comb: char) -> Vec<usize> {
     out
 }
 
-fn match_at(doc: &Document, id: usize, cx: &Complex, k: usize, anchor: Option<usize>) -> bool {
+fn match_at(doc: &Document, id: usize, cx: &Complex, k: usize, anchor: Option<usize>, scope: usize) -> bool {
     for s in cx.parts[k].simples.iter() {
-        if !simple_matches(doc, id, s) {
+        if !simple_matches(doc, id, s, scope) {
             return false;
         }
     }
@@ -554,16 +559,16 @@ fn match_at(doc: &Document, id: usize, cx: &Complex, k: usize, anchor: Option<us
         };
     }
     for other in related(doc, id, cx.combs[k - 1]) {
-        if match_at(doc, other, cx, k - 1, anchor) {
+        if match_at(doc, other, cx, k - 1, anchor, scope) {
             return true;
         }
     }
     false
 }
 
-fn list_matches(doc: &Document, id: usize, list: &Vec<Complex>) -> bool {
+fn list_matches(doc: &Document, id: usize, list: &Vec<Complex>, scope: usize) -> bool {
     for cx in list.iter() {
-        if match_at(doc, id, cx, cx.parts.len() - 1, None) {
+        if match_at(doc, id, cx, cx.parts.len() - 1, None, scope) {
             return true;
         }
     }
@@ -575,7 +580,7 @@ pub fn matches_selector(doc: &Document, node_id: usize, selector: &str) -> bool 
         return false;
     }
     match compile(selector) {
-        Some(list) => list_matches(doc, node_id, &list),
+        Some(list) => list_matches(doc, node_id, &list, node_id),
         None => false,
     }
 }
@@ -598,7 +603,7 @@ fn first_match(doc: &Document, root: usize, list: &Vec<Complex>) -> Option<usize
         stack.push(*c);
     }
     while let Some(n) = stack.pop() {
-        if doc.nodes[n].kind == NodeKind::Element && list_matches(doc, n, list) {
+        if doc.nodes[n].kind == NodeKind::Element && list_matches(doc, n, list, root) {
             return Some(n);
         }
         for c in doc.nodes[n].children.iter().rev() {
@@ -614,7 +619,7 @@ pub fn try_query(doc: &Document, root: usize, selector: &str, all: bool) -> Opti
     let mut out: Vec<usize> = Vec::new();
     if all {
         for n in doc.descendants(root) {
-            if doc.nodes[n].kind == NodeKind::Element && list_matches(doc, n, &list) {
+            if doc.nodes[n].kind == NodeKind::Element && list_matches(doc, n, &list, root) {
                 out.push(n);
             }
         }
@@ -628,7 +633,7 @@ pub fn query_selector_all(doc: &Document, root: usize, selector: &str) -> Vec<us
     let mut out: Vec<usize> = Vec::new();
     if let Some(list) = compile(selector) {
         for n in doc.descendants(root) {
-            if doc.nodes[n].kind == NodeKind::Element && list_matches(doc, n, &list) {
+            if doc.nodes[n].kind == NodeKind::Element && list_matches(doc, n, &list, root) {
                 out.push(n);
             }
         }
@@ -640,6 +645,15 @@ pub fn query_selector_all(doc: &Document, root: usize, selector: &str) -> Vec<us
 mod tests {
     use super::*;
     use crate::html::parse_html;
+
+    #[test]
+    fn scoped_children_and_legend_exemption() {
+        let d = parse_html("<section><p>yes</p><div><p>no</p></div></section><fieldset disabled><span></span><legend><i><input id=a></i></legend><legend><input id=b></legend><input id=c></fieldset>");
+        let root = query_selector(&d, d.root, "section").unwrap();
+        assert_eq!(query_selector_all(&d, root, ":is(:scope) > p").len(), 1);
+        assert_eq!(ids(&d, "input:enabled"), "a");
+        assert_eq!(ids(&d, "input:disabled"), "b,c");
+    }
 
     fn ids(d: &Document, sel: &str) -> String {
         let mut out: Vec<String> = Vec::new();

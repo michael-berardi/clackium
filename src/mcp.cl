@@ -82,7 +82,8 @@ impl Browser {
             let mut opts = self.base_request();
             opts["cookies"] = serde_json::to_value(&self.jar.cookies).unwrap_or(serde_json::json!([]));
             self.sid = crate::render::session_open(&opts)?;
-            self.engine_seen = self.jar.cookies.clone();
+            // Establish the removal baseline from cookies the engine actually accepted.
+            self.engine_seen.clear();
         }
         let resp = crate::render::session_cmd(self.sid, &req)?;
         if resp["ok"].as_bool() == Some(false) {
@@ -94,19 +95,17 @@ impl Browser {
     }
 
     fn absorb_cookies(&mut self, resp: &serde_json::Value) {
-        let Some(list) = resp["cookies"].as_array() else { return; };
-        let mut reported: Vec<crate::cookies::Cookie> = Vec::new();
-        for item in list {
-            let parsed: Result<crate::cookies::Cookie, serde_json::Error> = serde_json::from_value(item.clone());
-            if let Ok(c) = parsed {
-                reported.push(c);
-            }
-        }
+        if resp["timed_out"].as_bool() == Some(true) || resp["partial"].as_bool() == Some(true)
+            || resp["cookies_complete"].as_bool() == Some(false) { return; }
+        let Ok(reported) = serde_json::from_value::<Vec<crate::cookies::Cookie>>(resp["cookies"].clone()) else { return; };
         let fresh = crate::cookies::changed_cookies(&self.engine_seen, &reported);
+        // Never infer removals from engines that only return a partial list.
+        let removed = if resp["cookies_complete"].as_bool() == Some(true) {
+            crate::cookies::gone_cookies(&self.engine_seen, &reported)
+        } else { Vec::new() };
         self.engine_seen = reported;
-        if !fresh.is_empty() {
-            self.store_cookies(&fresh);
-        }
+        for c in &removed { self.jar.remove(&c.name, &c.domain, &c.path); }
+        if !fresh.is_empty() || !removed.is_empty() { self.store_cookies(&fresh); }
     }
 
     fn commit(&mut self, extra: &[crate::cookies::Cookie], removed: &[crate::cookies::Cookie]) {
@@ -139,18 +138,27 @@ impl Browser {
         self.commit(list, &none);
     }
 
+    pub fn delete_cookies(&mut self, removed: &[crate::cookies::Cookie]) -> Result<(), String> {
+        if self.sid > 0 && !removed.is_empty() {
+            let resp = self.run(&serde_json::json!({ "delete_cookies": removed }))?;
+            if resp["cookies_deleted"].as_bool() != Some(true) { return Err("engine cannot delete cookies".to_string()); }
+        }
+        for c in removed { self.jar.remove(&c.name, &c.domain, &c.path); }
+        self.commit(&[], removed);
+        Ok(())
+    }
+
     /// Removes cookies of the listed domains (all when empty), including newer ones on disk.
-    pub fn clear_cookies(&mut self, domains: &str) -> usize {
+    pub fn clear_cookies(&mut self, domains: &str) -> Result<usize, String> {
+        if self.sid > 0 { self.run(&serde_json::json!({}))?; }
         let disk = crate::cookies::CookieJar::load(self.jar_path.as_str());
         let mut all = self.jar.clone();
         all.merge(&disk.cookies, "", "");
         let mut kept = all.clone();
         let count = kept.clear(domains);
         let removed = crate::cookies::gone_cookies(&all.cookies, &kept.cookies);
-        let _ = self.jar.clear(domains);
-        let none: Vec<crate::cookies::Cookie> = Vec::new();
-        self.commit(&none, &removed);
-        count
+        self.delete_cookies(&removed)?;
+        Ok(count)
     }
 
     pub fn eval(&mut self, script: &str) -> Result<serde_json::Value, String> {
@@ -180,6 +188,16 @@ fn arg_str(args: &serde_json::Value, key: &str) -> String {
 fn need(args: &serde_json::Value, key: &str) -> Result<String, String> {
     let v = arg_str(args, key);
     if v.is_empty() { Err(format!("missing required argument '{}'", key)) } else { Ok(v) }
+}
+
+pub fn screenshot_format(path: &str, requested: &str) -> Result<String, String> {
+    let low = path.to_ascii_lowercase();
+    match requested.to_ascii_lowercase().as_str() {
+        "jpeg" | "jpg" => Ok("jpeg".to_string()),
+        "" if low.ends_with(".jpg") || low.ends_with(".jpeg") => Ok("jpeg".to_string()),
+        "" | "png" => Ok("png".to_string()),
+        _ => Err("unsupported screenshot format: expected png or jpeg".to_string()),
+    }
 }
 
 fn output_path(args: &serde_json::Value, ext: &[&str]) -> Result<String, String> {
@@ -382,7 +400,9 @@ pub fn call_tool(b: &mut Browser, name: &str, args: &serde_json::Value) -> Resul
         }
         "snapshot" => {
             let resp = b.run(&serde_json::json!({ "want_snapshot": true }))?;
-            Ok(text_output(resp["snapshot"].to_string(), true))
+            let mut snapshot = resp["snapshot"].clone();
+            snapshot["status"] = resp["status"].clone();
+            Ok(text_output(snapshot.to_string(), true))
         }
         "click" | "check" | "hover" => {
             let target = need(args, "target")?;
@@ -415,7 +435,7 @@ pub fn call_tool(b: &mut Browser, name: &str, args: &serde_json::Value) -> Resul
         }
         "screenshot" => {
             let path = output_path(args, &[".png", ".jpg", ".jpeg"])?;
-            let format = if args["format"].as_str() == Some("jpeg") { "jpeg" } else { "png" };
+            let format = screenshot_format(&path, &arg_str(args, "format"))?;
             let req = serde_json::json!({
                 "screenshot": path.clone(),
                 "screenshot_base64": path.is_empty(),
@@ -506,9 +526,7 @@ pub fn call_tool(b: &mut Browser, name: &str, args: &serde_json::Value) -> Resul
             Ok(text_output(format!("set {} cookies", count), false))
         }
         "cookies_clear" => {
-            let removed = b.clear_cookies(arg_str(args, "domain").as_str());
-            // The warm session keeps its own store, so it is dropped and reopened from the jar.
-            b.close();
+            let removed = b.clear_cookies(arg_str(args, "domain").as_str())?;
             Ok(text_output(format!("cleared {} cookies", removed), false))
         }
         "bridge_pull" => {
@@ -809,7 +827,23 @@ fn stale_browser_does_not_overwrite_newer_cookies() {
     other.save(path.as_str()).unwrap();
     b.save_jar();
     assert_eq!(crate::cookies::CookieJar::load(path.as_str()).cookies[0].value, "2");
-    assert_eq!(b.clear_cookies("a.com"), 1);
+    assert_eq!(b.clear_cookies("a.com").unwrap(), 1);
     assert_eq!(crate::cookies::CookieJar::load(path.as_str()).cookies.len(), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn cookie_disappearance_requires_a_complete_snapshot() {
+    let dir = format!("{}/clackium-mcp-{}", std::env::temp_dir().display(), random_id());
+    let path = format!("{}/cookies.json", dir);
+    let mut b = new_browser(&path);
+    let list = crate::cookies::CookieJar::from_json(r#"[{"name":"a","value":"1","domain":"example.test"}]"#).unwrap();
+    b.absorb_cookies(&serde_json::json!({"cookies": list, "cookies_complete": true}));
+    b.absorb_cookies(&serde_json::json!({"cookies": [], "cookies_complete": false}));
+    b.absorb_cookies(&serde_json::json!({"cookies": [], "cookies_complete": true, "timed_out": true}));
+    assert_eq!(b.jar.cookies.len(), 1);
+    b.absorb_cookies(&serde_json::json!({"cookies": [], "cookies_complete": true}));
+    assert!(b.jar.cookies.is_empty());
+    assert!(crate::cookies::CookieJar::load(&path).cookies.is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
 }

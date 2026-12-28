@@ -27,6 +27,7 @@ static NSMutableDictionary<NSString *, NSString *> *gFavCache = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *gFavLRU = nil;
 static NSMutableDictionary<NSString *, NSMutableArray<CKFavCallback> *> *gFavInFlight = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *gFavMissedAt = nil;
+static NSMutableDictionary<NSString *, NSSet<NSString *> *> *gFavMissedCandidates = nil;
 static NSMutableSet<NSString *> *gFavPinnedHosts = nil;
 static NSMutableArray<CKFavFetchBlock> *gFavPendingFetches = nil;
 static NSUInteger gFavActiveFetches = 0;
@@ -41,6 +42,7 @@ static void CKFavInitGlobals(void) {
         gFavLRU = [NSMutableDictionary dictionary];
         gFavInFlight = [NSMutableDictionary dictionary];
         gFavMissedAt = [NSMutableDictionary dictionary];
+        gFavMissedCandidates = [NSMutableDictionary dictionary];
         gFavPinnedHosts = [NSMutableSet set];
         gFavPendingFetches = [NSMutableArray array];
     });
@@ -57,9 +59,7 @@ static NSString *CKFavCachePath(void) {
 NSString * _Nullable CKFaviconNormalizeHost(NSString * _Nullable raw) {
     if (![raw isKindOfClass:NSString.class]) return nil;
     NSString *s = [[raw lowercaseString] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if ([s hasPrefix:@"www."]) s = [s substringFromIndex:4];
-    else if ([s hasPrefix:@"m."]) s = [s substringFromIndex:2];
-    else if ([s hasPrefix:@"mobile."]) s = [s substringFromIndex:7];
+    while ([s hasSuffix:@"."]) s = [s substringToIndex:s.length - 1];
     return s.length ? s : nil;
 }
 
@@ -88,6 +88,7 @@ static void CKFavPruneMetadataLocked(NSTimeInterval now) {
         for (NSString *k in missKeys) {
             if (gFavMissedAt[k].doubleValue <= now || gFavCache[k]) {
                 [gFavMissedAt removeObjectForKey:k];
+                [gFavMissedCandidates removeObjectForKey:k];
             }
         }
         if (gFavMissedAt.count > CKFavMaxMissedEntries) {
@@ -99,6 +100,7 @@ static void CKFavPruneMetadataLocked(NSTimeInterval now) {
             NSUInteger excess = gFavMissedAt.count - CKFavMaxMissedEntries;
             for (NSUInteger i = 0; i < excess; i++) {
                 [gFavMissedAt removeObjectForKey:sorted[i]];
+                [gFavMissedCandidates removeObjectForKey:sorted[i]];
             }
         }
     }
@@ -215,23 +217,22 @@ static void CKFavScheduleSave(void) {
     });
 }
 
-NSString * _Nullable CKFaviconCachedForHost(NSString * _Nullable host) {
+NSString * _Nullable CKFaviconCachedExactForHost(NSString * _Nullable host) {
     CKFavEnsureLoaded();
     NSString *h = CKFaviconNormalizeHost(host);
     if (!h.length) return nil;
     @synchronized (gFavLock) {
         NSString *v = gFavCache[h];
-        if (v.length) {
-            gFavLRU[h] = @(CFAbsoluteTimeGetCurrent());
-            return v;
-        }
-        NSString *apex = CKFavApexHost(h);
-        if (apex.length) {
-            NSString *av = gFavCache[apex];
-            if (av.length) return av;
-        }
+        if (v.length) gFavLRU[h] = @(CFAbsoluteTimeGetCurrent());
+        return v;
     }
-    return nil;
+}
+
+// Apex artwork is provisional: only an exact hit should suppress discovery.
+NSString * _Nullable CKFaviconCachedForHost(NSString * _Nullable host) {
+    NSString *h = CKFaviconNormalizeHost(host);
+    if (!h.length) return nil;
+    return CKFaviconCachedExactForHost(h) ?: CKFaviconCachedExactForHost(CKFavApexHost(h));
 }
 
 NSString * _Nullable CKFaviconCachedForURL(NSString * _Nullable urlStr) {
@@ -747,7 +748,7 @@ static void CKFavDrainPendingFetches(void) {
     if (next) next();
 }
 
-static void CKFavFinishHost(NSString *host, NSString * _Nullable dataUrl, BOOL transient) {
+static void CKFavFinishHost(NSString *host, NSSet<NSString *> *candidates, NSString * _Nullable dataUrl, BOOL transient) {
     NSArray<CKFavCallback> *cbs = nil;
     NSTimeInterval now = CFAbsoluteTimeGetCurrent();
     @synchronized (gFavLock) {
@@ -758,7 +759,9 @@ static void CKFavFinishHost(NSString *host, NSString * _Nullable dataUrl, BOOL t
             gFavCache[host] = dataUrl;
             gFavLRU[host] = @(now);
             [gFavMissedAt removeObjectForKey:host];
+            [gFavMissedCandidates removeObjectForKey:host];
         } else {
+            gFavMissedCandidates[host] = candidates;
             gFavMissedAt[host] = @(now + (transient ? 60.0 : 300.0));
             if (gFavMissedAt.count > CKFavMaxMissedEntries) {
                 CKFavPruneMetadataLocked(now);
@@ -808,26 +811,26 @@ void CKFaviconResolveForHost(NSString * _Nullable rawHost,
     CKFavFetchBlock startFetch = ^{
         CKFavTryCandidates(list, 0, NO, ^(NSString * _Nullable dataUrl, BOOL transient) {
             if (dataUrl.length || !allowHtmlFallback) {
-                CKFavFinishHost(host, dataUrl, transient);
+                CKFavFinishHost(host, seen, dataUrl, transient);
                 return;
             }
             // Direct probes missed: stream up to 48 KiB of HTML <head> to discover <link rel="icon">.
             NSURL *pageURL = [NSURL URLWithString:[base stringByAppendingString:@"/"]];
-            if (!pageURL || CKFavIsPrivateHost(pageURL.host)) { CKFavFinishHost(host, nil, transient); return; }
+            if (!pageURL || CKFavIsPrivateHost(pageURL.host)) { CKFavFinishHost(host, seen, nil, transient); return; }
             NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:pageURL];
             [req setValue:@"text/html,application/xhtml+xml;q=0.9,*/*;q=0.5" forHTTPHeaderField:@"Accept"];
             CKFavStartStreamRequest(req, CKFavMaxHTMLBytes, YES, NO, ^(NSData * _Nullable htmlData, NSURLResponse * _Nullable resp, NSError * _Nullable err, BOOL exceeded) {
                 (void)exceeded;
                 BOOL blocked = transient || CKFavIsTransient([resp isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)resp : nil);
-                if (err || !htmlData.length) { CKFavFinishHost(host, nil, blocked); return; }
+                if (err || !htmlData.length) { CKFavFinishHost(host, seen, nil, blocked); return; }
                 NSArray<NSString *> *htmlCands = CKFavParseHTMLLinks(htmlData, resp.URL ?: pageURL);
                 NSMutableArray<NSString *> *fresh = [NSMutableArray array];
                 for (NSString *c in htmlCands) {
                     if (![seen containsObject:c]) [fresh addObject:c];
                 }
-                if (!fresh.count) { CKFavFinishHost(host, nil, blocked); return; }
+                if (!fresh.count) { CKFavFinishHost(host, seen, nil, blocked); return; }
                 CKFavTryCandidates(fresh, 0, blocked, ^(NSString * _Nullable htmlIcon, BOOL stillBlocked) {
-                    CKFavFinishHost(host, htmlIcon, stillBlocked);
+                    CKFavFinishHost(host, seen, htmlIcon, stillBlocked);
                 });
             });
         });
@@ -842,11 +845,17 @@ void CKFaviconResolveForHost(NSString * _Nullable rawHost,
         }
         NSMutableArray<CKFavCallback> *waiters = gFavInFlight[host];
         if (waiters) {
-            [waiters addObject:[completion copy]];
+            // A page may supply an icon while a bookmark prefetch is still probing defaults.
+            [waiters addObject:^(NSString *dataUrl) {
+                if (!dataUrl && pageCandidates.count) CKFaviconResolveForHost(rawHost, originURL, pageCandidates, NO, completion);
+                else completion(dataUrl);
+            }];
             return;
         }
         NSNumber *retryAt = gFavMissedAt[host];
-        if (!forceRefresh && (!pageCandidates || !pageCandidates.count) && retryAt && CFAbsoluteTimeGetCurrent() < retryAt.doubleValue) {
+        // Detector and navigation callbacks can report different subsets of the same links.
+        if (!forceRefresh && retryAt && CFAbsoluteTimeGetCurrent() < retryAt.doubleValue &&
+            [seen isSubsetOfSet:gFavMissedCandidates[host]]) {
             dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
             return;
         }
@@ -865,7 +874,7 @@ void CKFaviconResolveForHost(NSString * _Nullable rawHost,
 void CKFaviconPrefetchForURL(NSString *urlStr, void (^completion)(NSString * _Nullable dataUrl)) {
     NSURL *u = [NSURL URLWithString:urlStr];
     if (!u || !u.host.length) { completion(nil); return; }
-    NSString *existing = CKFaviconCachedForHost(u.host);
+    NSString *existing = CKFaviconCachedExactForHost(u.host);
     if (existing.length) { completion(existing); return; }
     NSString *origin = [NSString stringWithFormat:@"%@://%@%@",
         u.scheme ?: @"https", u.host, u.port ? [NSString stringWithFormat:@":%@", u.port] : @""];

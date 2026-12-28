@@ -31,6 +31,7 @@ fn fail(status: i64, code: &str, message: &str) -> DriverError {
 }
 
 fn engine_error(message: String) -> DriverError {
+    if message.starts_with("timeout: navigation") { return fail(500, "timeout", &message); }
     DriverError { status: 500, code: "unknown error".to_string(), message: message }
 }
 
@@ -39,12 +40,22 @@ fn value_reply(v: serde_json::Value) -> crate::server::HttpReply {
 }
 
 fn element(id: i64) -> serde_json::Value {
-    serde_json::json!({ ELEMENT_KEY: format!("e{}", id) })
+    serde_json::json!({ ELEMENT_KEY: format!("g{}-e{}", id / 2097152, id % 2097152) })
 }
 
 fn element_number(id: &str) -> Result<i64, DriverError> {
-    let n = if id.starts_with("e") { id[1..].parse::<i64>().unwrap_or(0) } else { 0 };
-    if n > 0 { Ok(n) } else { Err(fail(404, "no such element", "unknown element id")) }
+    if let Some((generation, index)) = id.split_once("-e") {
+        let n = index.parse::<i64>().unwrap_or(0);
+        if generation.starts_with('g') && n > 0 && n < 2097152 {
+            let g = generation[1..].parse::<u32>().map_err(|_| fail(404, "no such element", "unknown generation"))?;
+            return Ok(g as i64 * 2097152 + n);
+        }
+    }
+    Err(fail(404, "no such element", "unknown element id"))
+}
+
+fn stale() -> DriverError {
+    fail(404, "stale element reference", "the element is no longer in the page")
 }
 
 /// Expression listing the matches of a WebDriver locator under `root`.
@@ -66,10 +77,11 @@ fn find(s: &mut DriverSession, body: &serde_json::Value, root: &str, all: bool) 
     let Some(list) = locator_script(using, value, root) else {
         return Err(fail(400, "invalid argument", "unknown locator strategy"));
     };
-    let script = format!("(function(){{{}return ({}).map(keep)}})()", crate::cdp::REGISTRY_JS, list);
+    let script = format!("(function(){{{}if(!{}?.isConnected)return null;return ({}).map(keep)}})()", crate::cdp::REGISTRY_JS, root, list);
     let mut waited = 0;
     loop {
         let found = s.browser.eval(script.as_str()).map_err(|e| fail(400, "invalid selector", e.as_str()))?;
+        if found.is_null() { return Err(stale()); }
         let ids: Vec<serde_json::Value> = match found.as_array() { Some(a) => a.clone(), None => Vec::new() };
         if !ids.is_empty() || waited >= s.implicit_ms {
             if all {
@@ -93,12 +105,12 @@ fn find(s: &mut DriverSession, body: &serde_json::Value, root: &str, all: bool) 
 fn on_element(s: &mut DriverSession, id: &str, body: &str) -> Result<serde_json::Value, DriverError> {
     let n = element_number(id)?;
     let script = format!(
-        "(function(){{var e=window.__ck&&window.__ck.o[{}];if(!e||!e.isConnected)return{{stale:true}};return{{v:(function(){{{}}})()}}}})()",
-        n, body
+        "(function(){{{}var e=R.o[{}];if(!e||!e.isConnected)return{{stale:true}};return{{v:(function(){{{}}})()}}}})()",
+        crate::cdp::REGISTRY_JS, n, body
     );
     let got = s.browser.eval(script.as_str()).map_err(engine_error)?;
     if got["stale"].as_bool() == Some(true) {
-        return Err(fail(404, "stale element reference", "the element is no longer in the page"));
+        return Err(stale());
     }
     Ok(got["v"].clone())
 }
@@ -113,44 +125,49 @@ fn element_action(s: &mut DriverSession, id: &str, op: &str, value: &str) -> Res
     Ok(serde_json::json!(null))
 }
 
-fn argument_script(v: &serde_json::Value) -> String {
-    if let Some(id) = v[ELEMENT_KEY].as_str() {
-        let n = if id.starts_with("e") { id[1..].parse::<i64>().unwrap_or(0) } else { 0 };
-        return format!("window.__ck.o[{}]", n);
-    }
-    if let Some(list) = v.as_array() {
-        let parts: Vec<String> = list.iter().map(|x| argument_script(x)).collect();
-        return format!("[{}]", parts.join(","));
-    }
-    v.to_string()
-}
-
 fn execute(s: &mut DriverSession, body: &serde_json::Value, is_async: bool) -> Result<serde_json::Value, DriverError> {
     let source = body["script"].as_str().unwrap_or("");
-    let mut args: Vec<String> = Vec::new();
-    if let Some(list) = body["args"].as_array() {
-        for a in list {
-            args.push(argument_script(a));
-        }
-    }
+    let args = if body["args"].is_array() { body["args"].to_string() } else { "[]".to_string() };
     let call = if is_async {
-        format!("new Promise(function(done){{(function(){{{}\n}}).apply(null,[{}].concat([done]))}})", source, args.join(","))
+        format!("new Promise(function(done){{(function(){{{}\n}}).apply(null,args.concat([done]))}})", source)
     } else {
-        format!("(function(){{{}\n}}).apply(null,[{}])", source, args.join(","))
+        format!("(function(){{{}\n}}).apply(null,args)", source)
     };
-    let script = format!(
-        "(async function(){{{}var out=function(x){{if(x instanceof Node)return{{'{}':'e'+keep(x)}};if(x&&typeof x==='object'&&typeof x.length==='number')return Array.from(x,out);return x===undefined?null:x}};return out(await {})}})()",
-        crate::cdp::REGISTRY_JS, ELEMENT_KEY, call
-    );
-    s.browser.eval(script.as_str()).map_err(|e| fail(500, "javascript error", e.as_str()))
+    // Resolve nested element arguments in the same document as the call.
+    let mut script = format!("(async function(){{{}const key='{}';", crate::cdp::REGISTRY_JS, ELEMENT_KEY);
+    script.push_str(r#"
+      function input(x) {
+        if (!x || typeof x !== 'object') return x;
+        if (key in x) {
+          const m = /^g(\d+)-e(\d+)$/.exec(x[key]);
+          const e = m && Number(m[1]) === R.g && Number(m[2]) < 2097152 && R.o[R.g*2097152+Number(m[2])];
+          if (!e || !e.isConnected) throw Error('stale');
+          return e;
+        }
+        return Array.isArray(x) ? x.map(input) : Object.fromEntries(Object.entries(x).map(([k,v]) => [k,input(v)]));
+      }
+      function output(x) {
+        if (x instanceof Node) return {[key]:'g'+R.g+'-e'+(keep(x)%2097152)};
+        if (Array.isArray(x) || x instanceof NodeList || x instanceof HTMLCollection) return Array.from(x, output);
+        if (x && typeof x === 'object') return Object.fromEntries(Object.entries(x).map(([k,v]) => [k,output(v)]));
+        return x === undefined ? null : x;
+      }
+      let args;
+    "#);
+    script.push_str(&format!("try{{args=input({})}}catch(e){{return {{stale:true}}}}return {{value:output(await {})}}}})()", args, call));
+    let resp = s.browser.run(&serde_json::json!({"eval": script, "timeout_ms": s.script_ms, "want_html": false}))
+        .map_err(|e| if e == "eval: timeout" { fail(500, "script timeout", &e) } else { fail(500, "javascript error", &e) })?;
+    if resp["eval_result"]["stale"].as_bool() == Some(true) { return Err(stale()); }
+    Ok(resp["eval_result"]["value"].clone())
 }
 
 fn navigate(s: &mut DriverSession, url: &str) -> Result<serde_json::Value, DriverError> {
     if !crate::mcp::url_allowed(url) {
         return Err(fail(400, "invalid argument", "only http, https, about and data URLs are allowed"));
     }
-    s.browser.run(&serde_json::json!({ "url": url, "wait_until": "load", "timeout_ms": s.page_load_ms }))
+    let resp = s.browser.run(&serde_json::json!({ "url": url, "wait_until": "load", "timeout_ms": s.page_load_ms }))
         .map_err(engine_error)?;
+    if resp["timed_out"].as_bool() == Some(true) { return Err(fail(500, "timeout", "page load timed out")); }
     Ok(serde_json::json!(null))
 }
 
@@ -186,9 +203,10 @@ fn session_command(s: &mut DriverSession, method: &str, parts: &[String], body: 
         "GET title" => return s.browser.eval("document.title").map_err(engine_error),
         "GET source" => return s.browser.eval("document.documentElement.outerHTML").map_err(engine_error),
         "POST back" | "POST forward" | "POST refresh" => {
-            let script = if parts[0].as_str() == "back" { "history.back()" } else if parts[0].as_str() == "forward" { "history.forward()" } else { "location.reload()" };
-            s.browser.eval(script).map_err(engine_error)?;
-            s.browser.run(&serde_json::json!({ "wait_until": "load", "wait_ms": 100 })).map_err(engine_error)?;
+            let resp = s.browser.run(&serde_json::json!({ "navigation": parts[0].clone(), "timeout_ms": s.page_load_ms }))
+                .map_err(engine_error)?;
+            if resp["navigation_handled"].as_bool() != Some(true) { return Err(fail(500, "unsupported operation", "navigation unavailable")); }
+            if resp["timed_out"].as_bool() == Some(true) { return Err(fail(500, "timeout", "page load timed out")); }
             return Ok(serde_json::json!(null));
         }
         "POST element" => return find(s, body, "document", false),
@@ -242,11 +260,9 @@ fn session_command(s: &mut DriverSession, method: &str, parts: &[String], body: 
             return Ok(serde_json::json!(null));
         }
         "DELETE cookie" => {
-            let host = current_host(s);
-            if !host.is_empty() {
-                let _ = s.browser.clear_cookies(host.as_str());
-                s.browser.close();
-            }
+            let href = s.browser.eval("location.href").map_err(engine_error)?;
+            let removed = s.browser.jar.for_url(href.as_str().unwrap_or(""));
+            s.browser.delete_cookies(&removed).map_err(engine_error)?;
             return Ok(serde_json::json!(null));
         }
         "GET window" => return Ok(serde_json::json!(format!("w-{}", s.id))),
@@ -268,14 +284,14 @@ fn session_command(s: &mut DriverSession, method: &str, parts: &[String], body: 
     if first.as_str() == "cookie" && parts.len() == 2 {
         let name = parts[1].clone();
         let href = s.browser.eval("location.href").map_err(engine_error)?;
-        let hit = named_cookie(&s.browser.jar, href.as_str().unwrap_or(""), name.as_str());
-        let Some(c) = hit else { return Err(fail(404, "no such cookie", "no cookie with that name")); };
         if method == "DELETE" {
-            let _ = s.browser.jar.remove(c.name.as_str(), c.domain.as_str(), c.path.as_str());
-            s.browser.save_jar();
-            s.browser.close();
+            let list = s.browser.jar.for_url(href.as_str().unwrap_or(""));
+            let removed: Vec<crate::cookies::Cookie> = list.into_iter().filter(|c| c.name == name).collect();
+            s.browser.delete_cookies(&removed).map_err(engine_error)?;
             return Ok(serde_json::json!(null));
         }
+        let hit = named_cookie(&s.browser.jar, href.as_str().unwrap_or(""), name.as_str());
+        let Some(c) = hit else { return Err(fail(404, "no such cookie", "no cookie with that name")); };
         return Ok(cookie_json(&c));
     }
     if first.as_str() == "element" && parts.len() >= 3 {
@@ -382,7 +398,8 @@ fn session_lifecycle_and_errors() {
 fn locators_are_quoted() {
     assert!(locator_script("css selector", "a\"b", "document").unwrap().contains("\\\""));
     assert!(locator_script("made up", "x", "document").is_none());
-    assert!(element_number("e12").is_ok());
+    assert_eq!(element_number("g2-e12").unwrap(), 4194316);
+    assert!(element_number("e12").is_err());
     assert!(element_number("zzz").is_err());
 }
 

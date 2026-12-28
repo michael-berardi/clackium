@@ -513,6 +513,10 @@ typedef struct CKTab {
     int registering, shield_pending, dark_pending, shield_failed;
     int shield_needs_reload, document_shield, loading_shield;
     uint64_t loading_gen;
+    UINT64 navigation_id;
+    int navigating, navigation_failed, is_start_page;
+    char loading_host[256];
+    int loading_blocked;
     ULONGLONG script_deadline;
     ICoreWebView2NewWindowRequestedEventArgs *popup;
     ICoreWebView2Deferral *popup_deferral;
@@ -547,7 +551,6 @@ static struct {
     int dcomp_available;
     HMODULE dcomp_mod;
     int overlay_open;
-    int canvas_visible;
     RECT layout_rect;
     double layout_css_x;
     double layout_css_y;
@@ -1436,23 +1439,23 @@ static HRESULT STDMETHODCALLTYPE ck_on_nav_starting(
     CKTab *t = ck_tab_by_uid(h->tab_uid);
     LPWSTR wuri = NULL;
     (void)sender;
-    if (!t || !args) return S_OK;
+    UINT64 id;
+    if (!t || !args || FAILED(ICoreWebView2NavigationStartingEventArgs_get_NavigationId(args, &id))) return S_OK;
+    /* Redirects retain their ID. Do not replace committed page state until success. */
+    if (!t->navigating || t->navigation_id != id) t->loading_blocked = 0;
+    t->navigation_id = id;
+    t->navigating = t->loading = 1;
+    t->progress = 0.2;
+    t->loading_gen = t->shield_script_gen;
+    t->loading_host[0] = '\0';
     if (SUCCEEDED(ICoreWebView2NavigationStartingEventArgs_get_Uri(args, &wuri)) && wuri) {
         char *u8 = ck_wide_to_utf8(wuri);
         CoTaskMemFree(wuri);
-        if (u8) {
-            /* NavigationStarting carries no HTTP method or body. Observe only. */
-            free(t->url);
-            t->url = u8;
-            t->loading_gen = t->shield_script_gen;
-            ck_extract_host(u8, t->host, sizeof(t->host));
-            t->loading = 1;
-            t->progress = 0.2;
-            t->blocked_count = 0;
-            t->loading_shield = ck_shield_for_host(t->host) && t->shield_script_id && !t->shield_pending;
-            ck_emit_state_tabs();
-        }
+        ck_extract_host(u8, t->loading_host, sizeof(t->loading_host));
+        free(u8);
     }
+    t->loading_shield = ck_shield_for_host(t->loading_host) && t->shield_script_id && !t->shield_pending;
+    ck_emit_state_tabs();
     return S_OK;
 }
 
@@ -1471,6 +1474,31 @@ static void ck_on_favicon_ready(const char *host, const char *data_url, void *ct
     ck_buf_free(&b);
 }
 
+static int ck_read_source(CKTab *t, ICoreWebView2 *sender)
+{
+    LPWSTR source = NULL;
+    if (!sender || FAILED(ICoreWebView2_get_Source(sender, &source)) || !source) return 0;
+    char *url = ck_wide_to_utf8(source);
+    CoTaskMemFree(source);
+    if (!url) return 0;
+    free(t->url);
+    t->url = url;
+    ck_extract_host(url, t->host, sizeof(t->host));
+    t->is_start_page = 0;
+    return 1;
+}
+
+static void ck_read_title(CKTab *t, ICoreWebView2 *sender)
+{
+    LPWSTR title = NULL;
+    if (SUCCEEDED(ICoreWebView2_get_DocumentTitle(sender, &title)) && title) {
+        char *u8 = ck_wide_to_utf8(title);
+        CoTaskMemFree(title);
+        if (u8) snprintf(t->title, sizeof(t->title), "%s", u8);
+        free(u8);
+    }
+}
+
 /* NavigationCompleted */
 static HRESULT STDMETHODCALLTYPE ck_on_nav_completed(
     ICoreWebView2NavigationCompletedEventHandler *self,
@@ -1480,10 +1508,24 @@ static HRESULT STDMETHODCALLTYPE ck_on_nav_completed(
     CKTabEventHandler *h = (CKTabEventHandler *)self;
     CKTab *t = ck_tab_by_uid(h->tab_uid);
     BOOL back = FALSE, fwd = FALSE;
-    (void)args;
-    if (!t) return S_OK;
-    t->loading = 0;
+    UINT64 id;
+    BOOL success = FALSE;
+    if (!t || !t->navigating || !args ||
+        FAILED(ICoreWebView2NavigationCompletedEventArgs_get_NavigationId(args, &id)) || id != t->navigation_id) return S_OK;
+    t->navigating = 0;
+    t->loading = t->pending_navigation != NULL;
     t->progress = 1.0;
+    t->navigation_failed = FAILED(ICoreWebView2NavigationCompletedEventArgs_get_IsSuccess(args, &success)) ||
+                           !success || !ck_read_source(t, sender);
+    ck_update_layout();
+    if (t->navigation_failed) {
+        ck_emit_state_tabs();
+        return S_OK;
+    }
+    t->blocked_count = t->loading_blocked;
+    t->document_shield = t->loading_shield;
+    t->shield_needs_reload = t->loading_gen != t->shield_script_gen || t->document_shield != ck_shield_for_host(t->host);
+    ck_read_title(t, sender);
     if (sender) {
         ICoreWebView2_get_CanGoBack(sender, &back);
         ICoreWebView2_get_CanGoForward(sender, &fwd);
@@ -1506,24 +1548,14 @@ static HRESULT STDMETHODCALLTYPE ck_on_source_changed(
 {
     CKTabEventHandler *h = (CKTabEventHandler *)self;
     CKTab *t = ck_tab_by_uid(h->tab_uid);
-    LPWSTR wuri = NULL;
-    (void)args;
-    if (!t || !sender) return S_OK;
-    if (SUCCEEDED(ICoreWebView2_get_Source(sender, &wuri)) && wuri) {
-        char *u8 = ck_wide_to_utf8(wuri);
-        CoTaskMemFree(wuri);
-        if (u8) {
-            free(t->url);
-            t->url = u8;
-            ck_extract_host(u8, t->host, sizeof(t->host));
-            BOOL new_document = FALSE;
-            if (args && SUCCEEDED(ICoreWebView2SourceChangedEventArgs_get_IsNewDocument(args, &new_document)) && new_document) {
-                t->document_shield = t->loading_shield;
-                t->shield_needs_reload = t->loading_gen != t->shield_script_gen || t->document_shield != ck_shield_for_host(t->host);
-            }
-            ck_update_layout();
-            ck_emit_state_tabs();
-        }
+    BOOL new_document = FALSE;
+    /* Same-document changes may have no NavigationCompleted event. */
+    if (t && !t->navigating && args &&
+        SUCCEEDED(ICoreWebView2SourceChangedEventArgs_get_IsNewDocument(args, &new_document)) && !new_document &&
+        ck_read_source(t, sender)) {
+        t->navigation_failed = 0;
+        ck_update_layout();
+        ck_emit_state_tabs();
     }
     return S_OK;
 }
@@ -1536,18 +1568,10 @@ static HRESULT STDMETHODCALLTYPE ck_on_title_changed(
 {
     CKTabEventHandler *h = (CKTabEventHandler *)self;
     CKTab *t = ck_tab_by_uid(h->tab_uid);
-    LPWSTR wt = NULL;
     (void)args;
-    if (!t || !sender) return S_OK;
-    if (SUCCEEDED(ICoreWebView2_get_DocumentTitle(sender, &wt)) && wt) {
-        char *u8 = ck_wide_to_utf8(wt);
-        CoTaskMemFree(wt);
-        if (u8) {
-            snprintf(t->title, sizeof(t->title), "%s", u8);
-            free(u8);
-            ck_emit_state_tabs();
-        }
-    }
+    if (!t || !sender || t->navigating || t->navigation_failed) return S_OK;
+    ck_read_title(t, sender);
+    ck_emit_state_tabs();
     return S_OK;
 }
 
@@ -1561,7 +1585,7 @@ static HRESULT STDMETHODCALLTYPE ck_on_history_changed(
     CKTab *t = ck_tab_by_uid(h->tab_uid);
     BOOL back = FALSE, fwd = FALSE;
     (void)args;
-    if (!t || !sender) return S_OK;
+    if (!t || !sender || t->navigating || t->navigation_failed) return S_OK;
     ICoreWebView2_get_CanGoBack(sender, &back);
     ICoreWebView2_get_CanGoForward(sender, &fwd);
     t->can_go_back = back ? 1 : 0;
@@ -1581,7 +1605,7 @@ static HRESULT STDMETHODCALLTYPE ck_on_new_window(
     ICoreWebView2Deferral *deferral = NULL;
     if (!args || g.tab_count >= CK_MAX_TABS || g.shutting_down ||
         FAILED(ICoreWebView2NewWindowRequestedEventArgs_GetDeferral(args, &deferral)) || !deferral) return S_OK;
-    CKTab *t = ck_create_tab("about:blank", 1);
+    CKTab *t = ck_create_tab(NULL, 1); /* WebView2 supplies the child document. */
     if (!t) {
         ICoreWebView2Deferral_Complete(deferral);
         ICoreWebView2Deferral_Release(deferral);
@@ -1607,7 +1631,9 @@ static HRESULT STDMETHODCALLTYPE ck_on_web_resource(
     LPWSTR wuri = NULL;
     (void)sender;
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT context;
-    if (!g.shield_enabled || !t || !args || !t->host[0] ||
+    if (!g.shield_enabled || !t || !args) return S_OK;
+    const char *host = t->navigating ? t->loading_host : t->host;
+    if (!host[0] ||
         FAILED(ICoreWebView2WebResourceRequestedEventArgs_get_ResourceContext(args, &context))) return S_OK;
     /* Restrict host and bounded pathname rules to subresources. Never intercept
      * a main-frame or subframe document (including form navigations). */
@@ -1626,14 +1652,15 @@ static HRESULT STDMETHODCALLTYPE ck_on_web_resource(
         char *u8 = ck_wide_to_utf8(wuri);
         CoTaskMemFree(wuri);
         if (u8) {
-            if (ck_shield_is_blocked_url(u8, t->host, g.shield_disabled, g.shield_disabled_count)) {
+            if (ck_shield_is_blocked_url(u8, host, g.shield_disabled, g.shield_disabled_count)) {
                 ICoreWebView2Environment *env = (ICoreWebView2Environment *)bezel_win_webview2_env();
                 ICoreWebView2WebResourceResponse *resp = NULL;
                 if (env && SUCCEEDED(ICoreWebView2Environment_CreateWebResourceResponse(
                         env, NULL, 204, L"Blocked", L"X-Clackium-Shield: blocked\r\n", &resp)) && resp) {
                     ICoreWebView2WebResourceRequestedEventArgs_put_Response(args, resp);
                     ICoreWebView2WebResourceResponse_Release(resp);
-                    t->blocked_count++;
+                    if (t->navigating) t->loading_blocked++;
+                    else t->blocked_count++;
                 }
             }
             free(u8);
@@ -2030,7 +2057,7 @@ static int ck_css_to_px(double css_val, int dpi)
 static void ck_update_layout(void)
 {
     CKTab *active = ck_active_tab();
-    int show_host = (!g.overlay_open && g.canvas_visible && active && !ck_is_blank_url(active->url));
+    int show_host = (!g.overlay_open && active && (!active->is_start_page || active->loading));
     HWND parent = (HWND)bezel_win_main_hwnd();
     int dpi = ck_window_dpi(parent ? parent : g.host_hwnd);
     int left = ck_css_to_px(g.layout_css_x, dpi);
@@ -2091,8 +2118,9 @@ static CKTab *ck_create_tab(const char *url, int select)
         if (prev && prev != t) ck_tab_deactivate(prev);
         snprintf(g.active_tab_id, sizeof(g.active_tab_id), "%s", t->id);
     }
+    t->is_start_page = url && ck_is_blank_url(url);
+    snprintf(t->title, sizeof(t->title), "%s", t->is_start_page ? "New Tab" : "about:blank");
     if (!ck_is_blank_url(url)) ck_navigate_tab(t, url);
-    snprintf(t->title, sizeof(t->title), "%s", t->host[0] ? t->host : "New Tab");
     ck_update_layout();
     ck_emit_state_tabs();
     return t;
@@ -2107,10 +2135,7 @@ static void ck_select_tab(const char *id)
     snprintf(g.active_tab_id, sizeof(g.active_tab_id), "%s", next->id);
     next->last_active_ms = GetTickCount64();
     ck_tab_resume(next);
-    if (!ck_is_blank_url(next->url)) {
-        g.canvas_visible = 1;
-        ck_ensure_tab_webview(next);
-    }
+    if (!next->is_start_page || next->loading) ck_ensure_tab_webview(next);
     ck_update_hover_pill("");
     ck_update_layout();
     ck_emit_state_tabs();
@@ -2167,8 +2192,9 @@ static void ck_navigate_tab(CKTab *t, const char *raw_url)
     if (!resolved) { ck_emit_toast("Cannot allocate URL", "error"); return; }
     /* Only this browser-initiated main-frame Navigate call is known to be
      * a fresh GET. Use the destination policy and retain every encoded byte. */
-    ck_extract_host(resolved, t->host, sizeof(t->host));
-    if (ck_shield_for_host(t->host) && strchr(resolved, '?')) {
+    char host[sizeof(t->host)];
+    ck_extract_host(resolved, host, sizeof(host));
+    if (ck_shield_for_host(host) && strchr(resolved, '?')) {
         size_t cap = strlen(resolved) + 1;
         char *clean = malloc(cap);
         if (clean && ck_shield_strip_url(resolved, clean, cap)) {
@@ -2179,21 +2205,19 @@ static void ck_navigate_tab(CKTab *t, const char *raw_url)
     free(t->pending_navigation);
     t->pending_navigation = NULL;
     if (t->popup) ck_finish_popup(t, NULL);
-    free(t->url);
-    t->url = resolved;
-    t->blocked_count = 0;
     int blank = ck_is_blank_url(resolved);
     t->loading = !blank;
     t->progress = blank ? 0.0 : 0.1;
-    if (!blank) g.canvas_visible = 1;
     if (!blank || t->webview) {
         t->pending_navigation = ck_utf8_to_wide(resolved);
         if (!t->pending_navigation) {
             t->loading = 0;
+            free(resolved);
             ck_emit_toast("Cannot allocate navigation", "error");
             return;
         }
     }
+    free(resolved);
     ck_tab_resume(t);
     if (t->webview) ck_start_pending(t);
     else if (!blank) ck_ensure_tab_webview(t);
@@ -2270,6 +2294,7 @@ static void ck_append_tabs_json(CKBuf *b)
         ck_buf_append_json_str(b, t->url[0] ? t->url : "about:blank");
         ck_buf_append(b, ",\"host\":");
         ck_buf_append_json_str(b, t->host);
+        ck_buf_appendf(b, ",\"isStartPage\":%s", t->is_start_page && !t->loading ? "true" : "false");
         ck_buf_appendf(b, ",\"loading\":%s,\"progress\":%.2f,\"canGoBack\":%s,\"canGoForward\":%s,"
                           "\"favicon\":\"\",\"blockedCount\":%d,\"discarded\":%s,"
                           "\"shieldNeedsReload\":%s,\"shieldPending\":%s,\"shieldFailed\":%s,"
@@ -2746,7 +2771,6 @@ char *bezel_app_ipc(const char *cmd, const char *payload_json)
         g.layout_css_w = ck_json_get_double(p, "width", 0.0);
         g.layout_css_h = ck_json_get_double(p, "height", 0.0);
         g.layout_radius = ck_json_get_double(p, "radius", g.layout_radius);
-        g.canvas_visible = ck_json_get_bool(p, "visible", g.canvas_visible);
         ck_ensure_host_hwnd();
         ck_update_layout();
         return ck_ok_json();
