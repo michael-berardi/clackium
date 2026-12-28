@@ -2,7 +2,7 @@
 
 A minimalist native macOS browser and headless agent engine — together in 2.4 MB.
 
-**625× smaller than Chrome** (2.4 MB vs. 1.5 GB). **2.3× faster cold screenshots** (275 ms vs. 624 ms) using **53% less RAM** (30.0 MiB vs. 64.3 MiB). **~2,300 pages/sec** pure-Clack crawler. One-click standalone Web Apps with zero Chromium.
+**625× smaller than Chrome** (2.4 MB vs. 1.5 GB). **2.6× faster cold screenshots** (461 ms vs. 1,184 ms) using **56% less RAM** (29.7 MiB vs. 67.2 MiB). **~1,600 pages/sec** pure-Clack crawler. One-click standalone Web Apps with zero Chromium.
 
 [Website](https://paretocybernetics.com/projects/clackium/) · [Benchmarks](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Chrome Bridge](docs/CHROME_BRIDGE.md) · [CDP & WebDriver](docs/CDP.md) · [MCP Tools](docs/MCP.md) · [Releases](https://github.com/michael-berardi/clackium/releases)
 
@@ -10,16 +10,16 @@ Automated QA, site crawls, and AI agents normally burn 1.5 GB of disk and hundre
 
 ## Benchmarks: Clackium vs. Stock Headless Chrome
 
-Measured on Apple silicon (December 26, 2026) via `bench/run_bench.sh` against stock Google Chrome (`--headless=new`, local fixtures, median of 5 runs):
+Measured on Apple silicon (December 27, 2026) via `bench/run_bench.sh` against stock Google Chrome (`--headless=new`, local fixtures, median of 5 runs):
 
-| Workload | Clackium 0.3.0 | Headless Chrome | Advantage |
+| Workload | Clackium 0.4.0 | Headless Chrome | Advantage |
 |---|---:|---:|---:|
 | Size on disk | **2.4 MB** (1.4 MB CLI + 1.0 MB UI) | 1.5 GB | **625× smaller** |
-| Cold 1280×720 PNG (JS on) | **275 ms** (30.0 MiB) | 624 ms (64.3 MiB) | **2.3× faster, 53% less RAM** |
-| Single-page HTML (JS on) | **326 ms** (28.7 MiB) | 529 ms (59.0 MiB) | **1.6× faster, 51% less RAM** |
-| Warm session screenshot | **105 ms** | — | Persistent offscreen session |
-| Fast Markdown (no JS) | **22 ms** (12.8 MiB) | — | Pure-Clack HTML5/CSS4 |
-| 200-page crawl (8 workers) | **86 ms** (21.1 MiB) | — | ~2,300 pages/sec |
+| Cold 1280×720 PNG (JS on) | **461 ms** (29.7 MiB) | 1,184 ms (67.2 MiB) | **2.6× faster, 56% less RAM** |
+| Single-page HTML (JS on) | **381 ms** (28.6 MiB) | 701 ms (59.0 MiB) | **1.8× faster, 52% less RAM** |
+| Warm session screenshot | **103 ms** | — | Persistent offscreen session |
+| Fast Markdown (no JS) | **29 ms** (13.1 MiB) | — | Pure-Clack HTML5/CSS4 |
+| 200-page crawl (8 workers) | **124 ms** (21.0 MiB) | — | ~1,600 pages/sec |
 
 [Full benchmarks and reproduction script](docs/BENCHMARKS.md)
 

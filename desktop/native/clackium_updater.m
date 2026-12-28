@@ -148,7 +148,7 @@ void CKUpdaterCheckLatest(NSString *repo, NSString *currentVersion, BOOL force,
                           void (^completion)(NSDictionary *result)) {
     if (!force && CKUpdaterChecksDisabled()) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion(@{@"available": @NO, @"latest": currentVersion, @"notes": @"", @"status": @"Up to date"});
+            completion(@{@"available": @NO, @"latest": currentVersion, @"notes": @"", @"status": @"Not checked"});
         });
         return;
     }

@@ -238,6 +238,17 @@ fn without_fragment(url: &str) -> String {
     }
 }
 
+fn base_url_of(doc: &crate::dom::Document, fallback: &str) -> String {
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i].tag.eq_ignore_ascii_case("base") {
+            if let Some(href) = doc.get_attr(doc.nodes[i].id, "href") {
+                return crate::html::resolve_url(fallback, href.trim());
+            }
+        }
+    }
+    fallback.to_string()
+}
+
 fn crawl_one(url: String, depth: usize, timeout_ms: i64, format: String, mut jar: crate::cookies::CookieJar) -> Page {
     let mut opts = FetchOptions::get();
     if timeout_ms > 0 {
@@ -266,13 +277,14 @@ fn crawl_one(url: String, depth: usize, timeout_ms: i64, format: String, mut jar
     }
     let doc = crate::html::parse_html(&res.body);
     page.title = doc.title();
+    let link_base = base_url_of(&doc, &res.final_url);
     let mut found: std::collections::HashSet<String> = std::collections::HashSet::new();
     for i in 0..doc.nodes.len() {
         if !doc.nodes[i].tag.eq_ignore_ascii_case("a") {
             continue;
         }
         if let Some(href) = doc.get_attr(doc.nodes[i].id, "href") {
-            let link = without_fragment(&crate::html::resolve_url(&res.final_url, href.trim()));
+            let link = without_fragment(&crate::html::resolve_url(&link_base, href.trim()));
             if (link.starts_with("http://") || link.starts_with("https://")) && found.insert(link.clone()) {
                 page.links.push(link);
             }
@@ -434,4 +446,42 @@ fn redirect_carries_new_cookies() {
     assert_eq!(r.set_cookies.len(), 1);
     assert_eq!(jar.cookies.len(), 1);
     assert!(r.final_url.ends_with("/home"));
+}
+
+#[test]
+fn crawl_respects_base_href() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = if req.starts_with("GET /docs/guide.html") {
+                "<html><head><title>Guide</title></head><body>ok</body></html>"
+            } else {
+                "<html><head><base href=\"/docs/\"><title>Index</title></head><body><a href=\"guide.html\">Guide</a></body></html>"
+            };
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            s.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    let opts = CrawlOptions {
+        max_pages: 4,
+        max_depth: 1,
+        concurrency: 1,
+        same_origin: true,
+        timeout_ms: 5000,
+        format: "markdown".to_string(),
+    };
+    let start = format!("http://127.0.0.1:{}/", port);
+    let out = crawl(&start, &opts, None);
+    server.join().unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let expected = format!("http://127.0.0.1:{}/docs/guide.html", port);
+    assert_eq!(v["pages_crawled"].as_u64(), Some(2));
+    assert_eq!(v["pages"][0]["links"][0].as_str(), Some(expected.as_str()));
+    assert_eq!(v["pages"][1]["final_url"].as_str(), Some(expected.as_str()));
 }

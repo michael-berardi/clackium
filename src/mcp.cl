@@ -335,11 +335,30 @@ pub fn call_tool(b: &mut Browser, name: &str, args: &serde_json::Value) -> Resul
                 return Err("only http, https, about and data URLs are allowed".to_string());
             }
             let mut req = serde_json::json!({ "url": url, "wait_until": "load" });
+            if let Some(w) = args["width"].as_i64() {
+                if w > 0 { b.width = w; req["width"] = serde_json::json!(w); }
+            }
+            if let Some(h) = args["height"].as_i64() {
+                if h > 0 { b.height = h; req["height"] = serde_json::json!(h); }
+            }
             if let Some(w) = args["wait_until"].as_str() {
-                req["wait_until"] = serde_json::json!(w);
+                if !w.is_empty() { req["wait_until"] = serde_json::json!(w); }
+            }
+            if let Some(t) = args["timeout_ms"].as_i64() {
+                if t > 0 { req["timeout_ms"] = serde_json::json!(t); }
+            }
+            if let Some(sel) = args["wait_selector"].as_str() {
+                if !sel.is_empty() { req["wait_selector"] = serde_json::json!(sel); }
+            }
+            if let Some(ms) = args["wait_ms"].as_i64() {
+                if ms > 0 { req["wait_ms"] = serde_json::json!(ms); }
             }
             let resp = b.run(&req)?;
-            let out = serde_json::json!({ "url": resp["url"].clone(), "title": resp["title"].clone(), "status": resp["status"].clone() });
+            let mut out = serde_json::json!({ "url": resp["url"].clone(), "title": resp["title"].clone(), "status": resp["status"].clone() });
+            if resp["timed_out"].as_bool() == Some(true) {
+                out["timed_out"] = serde_json::json!(true);
+                out["partial"] = serde_json::json!(true);
+            }
             Ok(text_output(out.to_string(), true))
         }
         "snapshot" => {
@@ -386,17 +405,26 @@ pub fn call_tool(b: &mut Browser, name: &str, args: &serde_json::Value) -> Resul
                 "screenshot_selector": arg_str(args, "selector")
             });
             let resp = b.run(&req)?;
-            if !path.is_empty() {
-                return Ok(text_output(format!("saved {}", path), false));
+            let mut note = String::new();
+            if resp["truncated"].as_bool().unwrap_or(false) {
+                let ch = resp["captured_height"].as_i64().unwrap_or(0);
+                let fh = resp["full_height"].as_i64().unwrap_or(0);
+                note.push_str(&format!(" (truncated {}/{}pt)", ch, fh));
             }
-            let mut out = text_output("screenshot captured".to_string(), false);
+            if resp["timed_out"].as_bool().unwrap_or(false) {
+                note.push_str(" (partial: timed out)");
+            }
+            if !path.is_empty() {
+                return Ok(text_output(format!("saved {}{}", path, note), false));
+            }
+            let mut out = text_output(format!("screenshot captured{}", note), false);
             out.data_b64 = resp["screenshot_base64"].as_str().unwrap_or("").to_string();
             out.mime = format!("image/{}", format);
             Ok(out)
         }
         "pdf" => {
             let path = output_path(args, &[".pdf"])?;
-            let resp = b.run(&serde_json::json!({ "pdf": path.clone(), "pdf_base64": path.is_empty() }))?;
+            let resp = b.run(&serde_json::json!({ "pdf": path.clone(), "pdf_base64": path.is_empty(), "landscape": args["landscape"].as_bool().unwrap_or(false) }))?;
             if !path.is_empty() {
                 return Ok(text_output(format!("saved {}", path), false));
             }
@@ -499,7 +527,7 @@ pub fn call_tool(b: &mut Browser, name: &str, args: &serde_json::Value) -> Resul
 /// name|description|properties (name:type, '!' marks required)|flags (r read-only, d destructive, o open world)
 pub fn tool_table() -> Vec<String> {
     let rows = [
-        "navigate|Open a URL and wait for it to load|url:string!,wait_until:string|o",
+        "navigate|Open a URL and wait for it to load|url:string!,wait_until:string,timeout_ms:integer,wait_selector:string,wait_ms:integer|o",
         "snapshot|Accessibility snapshot with element refs such as @e1||r",
         "click|Click an element by ref or CSS selector|target:string!|d",
         "fill|Replace the value of an input|target:string!,value:string!|d",
@@ -511,7 +539,7 @@ pub fn tool_table() -> Vec<String> {
         "scroll|Scroll the page or an element|target:string,y:integer|r",
         "wait|Wait for a selector or a number of milliseconds|selector:string,ms:integer|r",
         "screenshot|Capture the page as an image|path:string,format:string,full_page:boolean,selector:string|",
-        "pdf|Render the page to PDF|path:string|",
+        "pdf|Render the page to PDF|path:string,landscape:boolean|",
         "html|Serialized HTML of the page||r",
         "markdown|Page content as Markdown|main_only:boolean|r",
         "text|Visible text of the page|main_only:boolean|r",
@@ -598,6 +626,15 @@ fn rpc_error(id: &serde_json::Value, code: i64, message: &str) -> String {
     serde_json::json!({ "jsonrpc": "2.0", "id": id.clone(), "error": { "code": code, "message": message } }).to_string()
 }
 
+pub fn negotiate_protocol_version(asked: &str) -> &'static str {
+    match asked {
+        "2025-06-18" => "2025-06-18",
+        "2025-03-26" => "2025-03-26",
+        "2024-11-05" => "2024-11-05",
+        _ => PROTOCOL_VERSION,
+    }
+}
+
 /// Handles one JSON-RPC message. Returns None for notifications.
 pub fn handle_message(b: &mut Browser, line: &str) -> Option<String> {
     let parsed: Result<serde_json::Value, serde_json::Error> = serde_json::from_str(line);
@@ -615,8 +652,9 @@ pub fn handle_message(b: &mut Browser, line: &str) -> Option<String> {
     let reply = match method.as_str() {
         "initialize" => {
             let asked = msg["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL_VERSION);
+            let negotiated = negotiate_protocol_version(asked);
             rpc_result(&id, serde_json::json!({
-                "protocolVersion": asked,
+                "protocolVersion": negotiated,
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "clackium", "version": crate::update::VERSION }
             }))
@@ -682,7 +720,8 @@ pub fn run_mcp_http(host: &str, port: u16, cookie_jar_path: &str) -> i32 {
 fn tool_list_is_complete_and_annotated() {
     let t = tools_json();
     let list = t.as_array().unwrap();
-    assert_eq!(list.len(), 26);
+    assert_eq!(list.len(), 27);
+    assert!(list.iter().any(|tool| tool["name"].as_str() == Some("audio")));
     for tool in list {
         assert_eq!(tool["inputSchema"]["type"].as_str(), Some("object"));
         assert!(!tool["annotations"]["readOnlyHint"].is_null());
@@ -696,6 +735,20 @@ fn rpc_basics_and_notifications() {
     assert!(init.contains("clackium"));
     assert!(handle_message(&mut b, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").is_none());
     assert!(handle_message(&mut b, "nope").unwrap().contains("-32700"));
+}
+
+#[test]
+fn initialize_negotiates_protocol_version() {
+    let mut b = new_browser("/nonexistent/clackium-test-jar.json");
+    let ok_old = handle_message(&mut b, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}").unwrap();
+    let v_old: serde_json::Value = serde_json::from_str(&ok_old).unwrap();
+    assert_eq!(v_old["result"]["protocolVersion"].as_str(), Some("2024-11-05"));
+    let ok_mid = handle_message(&mut b, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}").unwrap();
+    let v_mid: serde_json::Value = serde_json::from_str(&ok_mid).unwrap();
+    assert_eq!(v_mid["result"]["protocolVersion"].as_str(), Some("2025-03-26"));
+    let future = handle_message(&mut b, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\"}}").unwrap();
+    let v_future: serde_json::Value = serde_json::from_str(&future).unwrap();
+    assert_eq!(v_future["result"]["protocolVersion"].as_str(), Some(PROTOCOL_VERSION));
 }
 
 #[test]

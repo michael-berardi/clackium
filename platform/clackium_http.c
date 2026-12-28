@@ -358,7 +358,41 @@ static size_t on_header(char *data, size_t size, size_t n, void *user) {
 }
 
 static pthread_once_t curl_once = PTHREAD_ONCE_INIT;
-static void curl_init_once(void) { curl_global_init(CURL_GLOBAL_DEFAULT); }
+static CURLSH *curl_share = NULL;
+static pthread_mutex_t curl_share_locks[CURL_LOCK_DATA_LAST];
+static pthread_key_t curl_easy_key;
+static int curl_easy_key_ok = 0;
+
+static void curl_share_lock(CURL *handle, curl_lock_data data, curl_lock_access access, void *userptr) {
+    (void)handle; (void)access; (void)userptr;
+    if ((int)data >= 0 && data < CURL_LOCK_DATA_LAST) pthread_mutex_lock(&curl_share_locks[data]);
+}
+
+static void curl_share_unlock(CURL *handle, curl_lock_data data, void *userptr) {
+    (void)handle; (void)userptr;
+    if ((int)data >= 0 && data < CURL_LOCK_DATA_LAST) pthread_mutex_unlock(&curl_share_locks[data]);
+}
+
+static void curl_easy_dtor(void *ptr) {
+    if (ptr) curl_easy_cleanup((CURL *)ptr);
+}
+
+static void curl_init_once(void) {
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    for (int i = 0; i < CURL_LOCK_DATA_LAST; i++) {
+        pthread_mutex_init(&curl_share_locks[i], NULL);
+    }
+    curl_share = curl_share_init();
+    if (curl_share) {
+        curl_share_setopt(curl_share, CURLSHOPT_LOCKFUNC, curl_share_lock);
+        curl_share_setopt(curl_share, CURLSHOPT_UNLOCKFUNC, curl_share_unlock);
+        curl_share_setopt(curl_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+        curl_share_setopt(curl_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
+    }
+    if (pthread_key_create(&curl_easy_key, curl_easy_dtor) == 0) {
+        curl_easy_key_ok = 1;
+    }
+}
 
 static ClackString fail_json(const char *error) {
     Buf b = {0};
@@ -372,8 +406,17 @@ static ClackString fail_json(const char *error) {
 
 static ClackString perform(Request *r) {
     pthread_once(&curl_once, curl_init_once);
-    CURL *c = curl_easy_init();
-    if (!c) return fail_json("curl_init_failed");
+    CURL *c = curl_easy_key_ok ? (CURL *)pthread_getspecific(curl_easy_key) : NULL;
+    int reused = (c != NULL);
+    if (!c) {
+        c = curl_easy_init();
+        if (!c) return fail_json("curl_init_failed");
+        if (curl_easy_key_ok && pthread_setspecific(curl_easy_key, c) == 0) reused = 1;
+    }
+    curl_easy_reset(c);
+    if (curl_share) curl_easy_setopt(c, CURLOPT_SHARE, curl_share);
+    curl_easy_setopt(c, CURLOPT_DNS_CACHE_TIMEOUT, 300L);
+    curl_easy_setopt(c, CURLOPT_MAXCONNECTS, 16L);
     Response res = {0};
     res.max_body = r->max_body;
     char errbuf[CURL_ERROR_SIZE] = {0};
@@ -458,7 +501,8 @@ static ClackString perform(Request *r) {
     free(res.body.p);
     free(res.headers.p);
     free(res.cookies.p);
-    curl_easy_cleanup(c);
+    if (reused) curl_easy_reset(c);
+    else curl_easy_cleanup(c);
     return result;
 }
 

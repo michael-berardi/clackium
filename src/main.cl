@@ -21,7 +21,7 @@ mod webapp;
 
 use serde_json::{json, Value};
 
-const VERSION: &str = "0.3.12";
+const VERSION: &str = "0.4.0";
 
 fn print_help() {
     println!("Clackium {} — fast native browser in Clack (desktop + headless QA/agent engine)", VERSION);
@@ -113,7 +113,8 @@ fn has_flag(args: &[String], long: &str, short: &str) -> bool {
 
 fn first_positional(args: &[String]) -> Option<String> {
     let value_flags = [
-        "-o", "--output", "--spec", "--script", "--width", "--height", "--dpr",
+        "-o", "-e", "-s", "-n", "-d", "-c", "-v", "-p", "-f", "-b",
+        "--output", "--spec", "--script", "--width", "--height", "--dpr",
         "--selector", "--format", "--quality", "--wait-until", "--wait-ms",
         "--wait-selector", "--timeout", "--user-agent", "--cookies", "--jar",
         "--host", "--port", "--token", "--session", "--via", "--cdp-url",
@@ -453,7 +454,15 @@ fn cmd_render_family(cmd: &str, args: &[String]) -> i32 {
         } else {
             let p = resp.get("screenshot_path").and_then(|v| v.as_str()).unwrap_or("");
             let ms = resp.get("elapsed_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-            println!("saved {} ({} ms)", p, ms);
+            let trunc = resp.get("truncated").and_then(|v| v.as_bool()).unwrap_or(false);
+            let partial = resp.get("timed_out").and_then(|v| v.as_bool()).unwrap_or(false);
+            if trunc || partial {
+                let ch = resp.get("captured_height").and_then(|v| v.as_i64()).unwrap_or(0);
+                let fh = resp.get("full_height").and_then(|v| v.as_i64()).unwrap_or(0);
+                println!("saved {} ({} ms{}{})", p, ms, if trunc { format!(", truncated {}/{}pt", ch, fh) } else { String::new() }, if partial { ", partial (timed out)" } else { "" });
+            } else {
+                println!("saved {} ({} ms)", p, ms);
+            }
         }
     } else if cmd == "pdf" {
         if has_flag(args, "--json", "") {
@@ -464,6 +473,9 @@ fn cmd_render_family(cmd: &str, args: &[String]) -> i32 {
             println!("saved {} ({} ms)", p, ms);
         }
     } else if cmd == "eval" {
+        if resp.get("timed_out").and_then(|v| v.as_bool()).unwrap_or(false) {
+            eprintln!("warning: navigation timed out before load finished; result is partial");
+        }
         if let Some(val) = resp.get("eval_result") {
             if let Some(s) = val.as_str() {
                 println!("{}", s);
@@ -799,12 +811,25 @@ fn cmd_session(args: &[String]) -> i32 {
     let payload = match sub {
         "open" | "navigate" => {
             let u = first_positional(rest).map(|s| normalize_url(&s)).unwrap_or_default();
-            json!({
+            let mut cmd = json!({
                 "op": "navigate",
                 "url": u,
                 "width": get_flag_val(rest, "--width", "").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1280),
                 "height": get_flag_val(rest, "--height", "").and_then(|s| s.parse::<i64>().ok()).unwrap_or(720)
-            })
+            });
+            if let Some(w) = get_flag_val(rest, "--wait-until", "") {
+                cmd["wait_until"] = json!(w);
+            }
+            if let Some(t) = get_flag_val(rest, "--timeout", "").and_then(|s| s.parse::<i64>().ok()) {
+                cmd["timeout_ms"] = json!(t);
+            }
+            if let Some(sel) = get_flag_val(rest, "--wait-selector", "") {
+                cmd["wait_selector"] = json!(sel);
+            }
+            if let Some(ms) = get_flag_val(rest, "--wait-ms", "").and_then(|s| s.parse::<i64>().ok()) {
+                cmd["wait_ms"] = json!(ms);
+            }
+            cmd
         }
         "snapshot" => json!({"op": "snapshot"}),
         "click" => json!({"op": "click", "target": first_positional(rest).unwrap_or_default()}),
@@ -827,7 +852,8 @@ fn cmd_session(args: &[String]) -> i32 {
         }),
         "pdf" => json!({
             "op": "pdf",
-            "path": get_flag_val(rest, "--output", "-o").or_else(|| first_positional(rest)).unwrap_or_else(|| "session.pdf".to_string())
+            "path": get_flag_val(rest, "--output", "-o").or_else(|| first_positional(rest)).unwrap_or_else(|| "session.pdf".to_string()),
+            "landscape": has_flag(rest, "--landscape", "")
         }),
         "audit" => json!({"op": "audit"}),
         "console" => json!({"op": "console"}),
@@ -1024,4 +1050,12 @@ fn unwritable_jar_is_an_error() {
     assert!(save_changes(&mut jar, "/dev/null/cookies.json", &[]).is_ok());
     jar.cookies = cookies::CookieJar::from_netscape("a.test\tFALSE\t/\tFALSE\t0\tk\tv");
     assert!(save_changes(&mut jar, "/dev/null/cookies.json", &[]).is_err());
+}
+
+#[test]
+fn short_value_flags_before_url_parse_positionally() {
+    let a: Vec<String> = vec!["-e", "document.title", "https://example.com"].into_iter().map(|s| s.to_string()).collect();
+    assert_eq!(first_positional(&a), Some("https://example.com".to_string()));
+    let b: Vec<String> = vec!["-o", "out.png", "-v", "val", "-s", "qa", "https://example.org"].into_iter().map(|s| s.to_string()).collect();
+    assert_eq!(first_positional(&b), Some("https://example.org".to_string()));
 }

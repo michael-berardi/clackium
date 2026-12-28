@@ -831,12 +831,12 @@ void CKHandlePasskeyMessage(NSDictionary *msg, WKWebView *webView, WKFrameInfo *
 
 WKUserScript *CKPasskeyUserScript(void) {
     NSString *js = @"(function(){'use strict';"
-        @"if(window.__clackiumPasskeyInstalled)return;window.__clackiumPasskeyInstalled=true;"
+        @"if(window.__clackiumPasskeyInstalled||!window.isSecureContext||!navigator.credentials)return;window.__clackiumPasskeyInstalled=true;"
         @"const b64uToBuf=s=>{if(!s)return new ArrayBuffer(0);const p=s.replace(/-/g,'+').replace(/_/g,'/');const pad=p+'='.repeat((4-p.length%4)%4);const bin=atob(pad);const a=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)a[i]=bin.charCodeAt(i);return a.buffer;};"
         @"const bufToB64u=v=>{if(!v)return '';const u=v instanceof ArrayBuffer?new Uint8Array(v):(ArrayBuffer.isView(v)?new Uint8Array(v.buffer,v.byteOffset,v.byteLength):null);if(!u)return '';let s='';for(let i=0;i<u.length;i++)s+=String.fromCharCode(u[i]);return btoa(s).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');};"
         @"const pending=new Map();let seq=1;"
         @"window.__clackiumPasskeyResolve=(id,msg)=>{const p=pending.get(id);if(!p)return;pending.delete(id);"
-        @"if(!msg||!msg.ok){const e=new DOMException((msg&&msg.error)||'Passkey operation failed','NotAllowedError');p.reject(e);return;}"
+        @"if(!msg||!msg.ok){const raw=(msg&&msg.error)||'Passkey operation failed';const m=/^(AbortError|NotAllowedError|NotSupportedError|InvalidStateError|SecurityError|UnknownError):\\s*(.*)$/.exec(raw);const e=new DOMException(m?m[2]:raw,m?m[1]:'NotAllowedError');p.reject(e);return;}"
         @"const r=msg.result,resp=r.response||{};"
         @"const out={id:r.id,rawId:b64uToBuf(r.rawId),type:'public-key',authenticatorAttachment:r.authenticatorAttachment||'platform',getClientExtensionResults:()=>({}),toJSON:()=>r};"
         @"if(resp.attestationObject){out.response={clientDataJSON:b64uToBuf(resp.clientDataJSON),attestationObject:b64uToBuf(resp.attestationObject),getTransports:()=>resp.transports||['internal'],getAuthenticatorData:()=>b64uToBuf(resp.authenticatorData),getPublicKey:()=>resp.publicKey?b64uToBuf(resp.publicKey):null,getPublicKeyAlgorithm:()=>resp.publicKeyAlgorithm||-7};}"

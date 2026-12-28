@@ -144,21 +144,53 @@
     });
   }
   // Coalesced in a microtask: closing reaches native at once, close-then-open never flickers.
-  let overlayOpen = false, overlayPeek = false, overlayQueued = false;
+  let overlayOpen = false, overlayPeek = false, overlayKey = '', overlayQueued = false, overlaySettleTimer = 0;
+  function collectOverlayRects() {
+    const rects = [];
+    const addSettled = (el, settledBox) => {
+      if (!el || el.hidden) return;
+      if (settledBox) { rects.push(settledBox); return; }
+      const r = el.getBoundingClientRect();
+      if (r.width > 1 && r.height > 1) rects.push({ x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) });
+    };
+    if (ui.peek) {
+      const sb = $('sidebar');
+      const w = Math.max(sb ? sb.offsetWidth : 0, 256);
+      addSettled(sb, { x: 0, y: 0, w, h: Math.round(innerHeight) });
+    }
+    if (ui.appbar) {
+      const ab = $('appbar');
+      const aw = Math.max(ab ? ab.offsetWidth : 0, 320);
+      const ah = Math.max(ab ? ab.offsetHeight : 0, 40);
+      addSettled(ab, { x: Math.round((innerWidth - aw) / 2), y: 0, w: aw, h: ah + 12 });
+    }
+    if (ui.find) addSettled($('find'), null);
+    if (ui.ctxOpen) addSettled($('ctxmenu'), null);
+    return rects;
+  }
   function syncOverlay() {
     if (overlayQueued) return;
     overlayQueued = true;
     queueMicrotask(flushOverlay);
   }
-  function flushOverlay() {
+  function flushOverlay(isSettle) {
     overlayQueued = false;
-    const want = !!(ui.spot || ui.modal || ui.popover || ui.peek || ui.appbar || ui.find);
+    const wantModal = !!(ui.spot || ui.modal || ui.popover || ui.ctxOpen);
+    const want = !!(wantModal || ui.peek || ui.appbar || ui.find);
     const wantPeek = !!ui.peek;
-    if (want === overlayOpen && wantPeek === overlayPeek) return;
-    overlayOpen = want;
-    overlayPeek = wantPeek;
-    document.body.dataset.overlay = String(want);
-    call('native.overlay', { open: want, peek: wantPeek });
+    const rects = (want && !wantModal) ? collectOverlayRects() : [];
+    const key = JSON.stringify({ open: want, modal: wantModal, peek: wantPeek, find: !!ui.find, rects });
+    if (key !== overlayKey) {
+      overlayKey = key;
+      overlayOpen = want;
+      overlayPeek = wantPeek;
+      document.body.dataset.overlay = String(want);
+      call('native.overlay', { open: want, modal: wantModal, peek: wantPeek, find: !!ui.find, rects });
+    }
+    clearTimeout(overlaySettleTimer);
+    if (!isSettle && want && !wantModal) {
+      overlaySettleTimer = setTimeout(() => flushOverlay(true), 220);
+    }
   }
 
   // The exit animation is cosmetic: callers sync the overlay as soon as closing begins.
@@ -316,7 +348,7 @@
     $('star-btn').setAttribute('aria-pressed', String(bookmarked()));
 
     const host = pageHost();
-    const shieldOn = state.shield.enabled && !state.shield.disabledHosts.includes(host);
+    const shieldOn = state.shield.enabled && !(t && t.shieldPaused);
     const hostMatches = (h, list) => {
       if (!h) return false;
       const hl = h.toLowerCase();
@@ -838,7 +870,7 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
       const s = state.shield, host = pageHost(), t = tab();
       return ['Ad & Tracker Shield', [
         toggle('Shield', s.enabled, () => setShield({ op: 'toggleGlobal' })),
-        toggle(host ? 'On ' + bare(host) : 'On this site', s.enabled && !s.disabledHosts.includes(host), () => setShield({ op: 'toggleSite', host }), !host || !s.enabled),
+        toggle(host ? 'On ' + bare(host) : 'On this site', s.enabled && !(t && t.shieldPaused), () => setShield({ op: 'toggleSite', host }), !host || !s.enabled),
         line('Blocked on this page', (t && t.blockedCount) || 0),
         line('Native rules', Number(s.ruleCount || 0).toLocaleString('en-US'))
       ]];
@@ -1351,7 +1383,7 @@ bookmarks() {
     }
     if (e.key === 'Tab' && (ui.modal || ui.popover)) {
       const box = $(ui.modal ? 'modal' : 'popover');
-      const f = [...box.querySelectorAll('button:not(:disabled), input')];
+      const f = [...box.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')].filter(el => el.offsetParent !== null);
       const edge = e.shiftKey ? f[0] : f[f.length - 1];
       if (f.length && (document.activeElement === edge || !box.contains(document.activeElement))) { e.preventDefault(); f[e.shiftKey ? f.length - 1 : 0].focus(); }
       return;
@@ -1362,7 +1394,7 @@ bookmarks() {
     else if (SHORTCUTS[k]) { e.preventDefault(); MENU[SHORTCUTS[k]](); }
   });
 
-  new ResizeObserver(reportLayout).observe($('canvas'));
+  new ResizeObserver(() => { reportLayout(); if (overlayOpen && !(ui.spot || ui.modal || ui.popover)) flushOverlay(true); }).observe($('canvas'));
   addEventListener('resize', () => { reportLayout(); if (ui.popover) renderPopover(); });
 
   // ---------- mirror preview ----------
