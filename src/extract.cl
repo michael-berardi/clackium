@@ -95,6 +95,54 @@ fn is_hidden(doc: &Document, id: usize) -> bool {
     hidden_style(raw)
 }
 
+/// Words that ad code puts in a class or id and nothing else does.
+fn ad_vendor(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["adsbygoogle", "div-gpt-ad", "google_ads_iframe", "taboola", "outbrain", "ob-widget", "revcontent", "rc-widget", "zergnet-widget", "dianomi", "adthrive-ad", "mv-ad-box", "ezoic-ad"]
+        .iter().any(|v| n.starts_with(*v))
+}
+
+fn ad_label(text: &str) -> bool {
+    let t = squash(text).trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    matches!(t.as_str(), "advertisement" | "advertisements" | "ad feedback" | "report this ad" | "article continues below advertisement"
+        | "article continues below this ad" | "story continues below advertisement" | "article continues after advertisement"
+        | "publicité" | "publicidad" | "anzeige" | "werbung" | "advertentie" | "pubblicità")
+}
+
+/// Drops ad slots, recommendation widgets, ad labels, and everything the page cleaner marked.
+/// Works on static HTML too, where no script ran.
+pub fn strip_ads(doc: &mut Document) {
+    let mut gone: Vec<usize> = Vec::new();
+    for id in elements(doc, 0) {
+        let tag = doc.nodes[id].tag.clone();
+        if tag == "html" || tag == "body" || tag == "main" || tag == "article" { continue; }
+        let vendor = doc.has_attr(id, "data-ck-ad")
+            || ad_vendor(doc.get_attr_str(id, "id").unwrap_or(""))
+            || doc.get_attr_str(id, "class").unwrap_or("").split_whitespace().any(|c| ad_vendor(c));
+        // A label is a small element of its own, never a link, heading or part of a sentence.
+        let small = matches!(tag.as_str(), "div" | "span" | "p" | "small" | "figcaption" | "label" | "strong" | "em" | "aside" | "section");
+        if vendor || small && ad_label_node(doc, id) { gone.push(id); }
+    }
+    for id in gone {
+        if let Some(p) = doc.nodes[id].parent {
+            doc.nodes[p].children.retain(|c| *c != id);
+        }
+    }
+}
+
+fn ad_label_node(doc: &Document, id: usize) -> bool {
+    let n = doc.nodes[id].children.len();
+    if n == 0 || n > 6 { return false; }
+    // Inside running text the word belongs to the sentence.
+    if doc.nodes[id].tag == "span" || doc.nodes[id].tag == "strong" || doc.nodes[id].tag == "em" {
+        if let Some(p) = doc.nodes[id].parent {
+            if !ad_label(&doc.text_content(p)) && doc.nodes[p].children.iter().any(|c| doc.nodes[*c].kind == NodeKind::Text && !doc.nodes[*c].text.trim().is_empty()) { return false; }
+        }
+    }
+    let t = doc.text_content(id);
+    t.len() < 80 && ad_label(&t)
+}
+
 fn inside_hidden(doc: &Document, id: usize) -> bool {
     let mut cur = Some(id);
     while let Some(n) = cur {
@@ -1734,4 +1782,22 @@ mod tests {
         let path = "html > body > button";
         assert!(s.contains(path));
     }
+}
+
+#[test]
+fn ads_are_stripped_and_prose_about_ads_is_kept() {
+    let mut doc = crate::html::parse_html("<main><h1>Story</h1><p>First.</p><div class='slot'><span>ADVERTISEMENT</span></div><div id='taboola-below'><a href='/x'>One trick</a></div><p>The <em>advertisement</em> ran for a year.</p><h2>Advertisement</h2><p>Last.</p></main>");
+    strip_ads(&mut doc);
+    let text = to_text(&doc, false);
+    assert!(!text.contains("ADVERTISEMENT"));
+    assert!(!text.contains("One trick"));
+    assert!(text.contains("The advertisement ran for a year."));
+    assert!(text.contains("First.") && text.contains("Last."));
+}
+
+#[test]
+fn nodes_marked_by_the_page_cleaner_are_stripped() {
+    let mut doc = crate::html::parse_html("<main><p>Kept</p><div data-ck-ad='sponsored'><a href='/x'>Paid story</a></div></main>");
+    strip_ads(&mut doc);
+    assert_eq!(to_text(&doc, false).trim(), "Kept");
 }

@@ -10,6 +10,7 @@ Domains: Browser, Target, Page, Runtime, DOM, Network, Storage, Emulation, Input
 
 This is a compatible subset, not the whole protocol. Unsupported methods return error `-32601`.
 
+- Pages load as served, ads included. The ad shield is off for CDP and WebDriver.
 - Input events are dispatched from page script, so they are not trusted user gestures.
 - Network events, request interception, downloads, frames and workers are not reported.
 - Browser contexts are accepted but share one cookie jar.

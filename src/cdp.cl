@@ -38,7 +38,9 @@ pub fn new_state(address: &str, jar_path: &str) -> CdpState {
 
 fn new_target(st: &mut CdpState, url: &str, context_id: &str) -> usize {
     let id = crate::mcp::random_id().to_uppercase();
-    let b = crate::mcp::new_browser(st.jar_path.as_str());
+    let mut b = crate::mcp::new_browser(st.jar_path.as_str());
+    // Protocol clients test the page as served, ads included.
+    b.adblock = false;
     st.targets.push(Target {
         id: id, context_id: context_id.to_string(), browser: b, url: "about:blank".to_string(), title: String::new(),
         loader: 1, context: 1, worlds: Vec::new(),

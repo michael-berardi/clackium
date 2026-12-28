@@ -9,6 +9,7 @@
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 #import <CommonCrypto/CommonDigest.h>
+#include "clackium_adclean.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -60,6 +61,30 @@ static NSArray<NSString *> *CKShieldAdHosts(void) {
         @"admedo.com", @"adotmob.com", @"adplugg.com", @"adsafeprotected.com", @"doubleverify.com",
         @"confiant-integrations.net", @"geoedge.be", @"moatads.com", @"moatpixel.com", @"iasds01.com",
         @"betrad.com", @"brandmetrics.com", @"insticator.com", @"ex.co",
+        // Found by loading ad-heavy news sites and reading what they request
+        @"yellowblue.io", @"fastclick.net", @"the-ozone-project.com", @"optidigital.com", @"opti-digital.com",
+        @"optable.co", @"id5-tech.io", @"outcomes.net", @"cdnbasket.net", @"cdnwidget.com", @"p-n.io",
+        @"bulkanyon.bid", @"ltmsphrcl.net", @"stay22.com", @"lightboxcdn.com", @"thecontentserver.com", @"admantx.com",
+        @"p7cloud.net", @"wknd.ai", @"durationmedia.net", @"fsrv.io", @"webcontentassessor.com", @"atmtd.com",
+        @"t13.io", @"ad.gt", @"ntv.io", @"cpx.to", @"nexverse.ai", @"fwpixel.com", @"bmtrcs.com", @"clean.gg",
+        @"hadronid.net", @"adnami.io", @"fireworkadservices1.com", @"ingage.tech", @"360yield.com", @"concert.io",
+        @"ttdcdn.org", @"dv.tech", @"rapidedge.io", @"gamoshi.io", @"minutemedia-prebid.com", @"sparteo.com",
+        @"ogury.com", @"tappx.com", @"adtelligent.com", @"adhese.com", @"adocean.pl", @"adspirit.de", @"adtarget.com.tr",
+        @"between.digital", @"bliink.io", @"browsi.com", @"browsiprod.com", @"cadent.tv", @"connectad.io", @"cootlogix.com",
+        @"exponential.com", @"flashb.id", @"adtng.com", @"holid.io", @"impactify.media", @"insurads.com",
+        @"justpremium.com", @"mantisadnetwork.com", @"mfadsrvr.com", @"missena.io", @"openxcdn.net", @"optiads.org",
+        @"orbsrv.com", @"publift.com", @"pubgalaxy.com", @"pubguru.com", @"pubnation.com", @"quantumdex.io", @"r2b2.cz",
+        @"relevant-digital.com", @"showheroes.com", @"smilewanted.com", @"tagdeliver.com", @"truvid.com", @"undertone.net",
+        @"valueimpression.com", @"venatusmedia.com", @"viads.com", @"viralize.tv", @"waardex.com", @"yieldbird.com",
+        @"yieldkit.com", @"adnuntius.com", @"adtlgc.com", @"adsninja.ca", @"nativery.com", @"tynt.net",
+        @"asadcdn.com", @"clarium.io", @"srvsynd.com", @"dns-finder.com", @"deeperdive.ai", @"delivrfy.cloud",
+        @"creativecdn.com", @"teads-xo.com", @"bids.ws", @"script.ac", @"pluginsforyou.com", @"nerdyflair.com",
+        @"naturaloval.com", @"splendidraven.org", @"content-loader.com", @"spadsync.com", @"panxo-sys.com",
+        @"lhmos.com", @"mgaru.dev", @"mygaru.com", @"pbstck.com", @"insiad.com", @"snackly.co", @"channelexco.com",
+        @"monetizationos.com", @"tblcontent.com", @"newzit.com", @"pubgw.yahoo.com", @"gcprivacy.id",
+        @"trackonomics.net", @"videobyte.com", @"brightline.tv", @"blismedia.com", @"npttech.com",
+        @"cmngrp.com", @"scalibur.io", @"nexx360.io", @"s-onetag.com", @"rtbwise.com", @"blogherads.com", @"themobianprebid.ai", @"aditude.io", @"fleskoran.xyz", @"btmessage.com", @"shopwindow-api-prod.tm-awx.com", @"ntvcld-a.akamaihd.net", @"prepareplanes.com", @"frugalfiestas.com", @"meowcustom.com", @"saladbarrel.com",
+        @"qsearch-a.akamaihd.net", @"weatherfx.com", @"protectpool.com",
         // Native Recommendation / Chumbox Widgets
         @"taboola.com", @"taboolasyndication.com", @"outbrain.com", @"outbrainimg.com",
         @"revcontent.com", @"mgid.com", @"adskeeper.com", @"zemanta.com", @"zergnet.com",
@@ -78,6 +103,7 @@ static NSArray<NSString *> *CKShieldAdHosts(void) {
         @"rollerads.com", @"mybid.io", @"acscdn.com", @"dtscout.com", @"bidgear.com", @"ymatuhin.ru",
         // Anti-Adblock Vendors
         @"getadmiral.com", @"admiralcdn.com", @"functionalclam.com", @"succeedscene.com",
+        @"html-load.com", @"html-load.cc", @"error-report.com", @"worldrealize.com", @"puritytowers.com", @"ad-shield.io",
         @"blockthrough.com", @"pagefair.com", @"pagefair.net", @"uponit.com", @"cheqzone.com", @"clickcease.com",
         // Social & Platform Ad Endpoints
         @"ads-twitter.com", @"ads-api.twitter.com", @"ads-api.x.com", @"ads.twitter.com", @"ads.x.com",
@@ -149,6 +175,22 @@ static NSArray<NSString *> *CKShieldTrackerHosts(void) {
         @"ispot.tv", @"tvsquared.com", @"samba.tv", @"sojern.com", @"steelhousemedia.com",
         @"bttrack.com", @"getrockerbox.com", @"impactradius-event.com", @"dwin1.com", @"ojrq.net",
         @"linksynergy.com", @"tradedoubler.com",
+        // Found on the same sites
+        @"newsroom.bi", @"tru.am", @"trueanthem.com", @"securedvisit.com", @"researchnow.com", @"jwpltx.com",
+        @"tvpixel.com", @"ccgateway.net", @"wingify.net", @"mparticle.com", @"appboycdn.com", @"cxense.com",
+        @"arcspan.com", @"tiktokw.us", @"permutive.app", @"sail-track.com", @"knotch.it", @"knotch-cdn.com", @"knotch.com",
+        @"beacon.viafoura.io", @"launchpad.privacymanager.io", @"launchpad-wrapper.privacymanager.io",
+        @"ats-wrapper.privacymanager.io", @"ats.rlcdn.com", @"snowplowanalytics.com",
+        @"optimizely.com", @"dynamicyield.com", @"rudderlabs.com", @"rudderstack.com", @"zeotap.com", @"adentifi.com",
+        @"audigent.com", @"captify.co.uk", @"cintnetworks.com", @"ownpage.fr", @"piwik.pro", @"plausible.io",
+        @"tealiumiq.com", @"wunderkind.co", @"zqtk.net", @"cohesionapps.com",
+        @"hightouch-events.com", @"usbrowserspeed.com", @"mczbf.com", @"3gl.net", @"appsflyersdk.com",
+        @"wa.onelink.me", @"conviva.com", @"mediamelon.com", @"datazoom.io", @"mxpnl.com", @"kleekr.com",
+        @"plausible.k-words.io", @"direct-events-collector.spot.im", @"pix.spot.im", @"metrics-logger.spot.im",
+        @"rkdms.com", @"alocdn.com", @"experianmatch.info", @"trackcmp.net", @"wywrd.com", @"iteratehq.com",
+        @"anonymised.io", @"collector.yahoo.net", @"fireworkanalytics.com", @"loki-ingest.fox.com",
+        @"trafficguard.ai", @"fouanalytics.com", @"rezync.com", @"affilimate.io", @"affilimatejs.com", @"ocmthood.com", @"ocmtag.com", @"zdbb.net", @"commercial-analytics-collector.news.co.uk", @"bqstreamer.com", @"feliz.data.tm-awx.com", @"analytics-ingress-global.bitmovin.com",
+        @"aim-tag.hcn.health",
         // Device / OEM Telemetry
         @"iadsdk.apple.com", @"metrics.icloud.com", @"metrics.mzstatic.com", @"api-adservices.apple.com",
         @"books-analytics-events.apple.com", @"weather-analytics-events.apple.com", @"notes-analytics-events.apple.com",
@@ -241,8 +283,11 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
              @"fls-na.amazon.com", @"fls-eu.amazon.com", @"unagi-na.amazon.com", @"unagi.amazon.com",
              @"device-metrics-us.amazon.com", @"device-metrics-us-2.amazon.com",
              @"smetrics.cnn.com", @"smetrics.foxnews.com", @"smetrics.forbes.com", @"smetrics.espn.com",
-             @"et.nytimes.com",
-             @"ophan.theguardian.com" ]) {
+             @"et.nytimes.com", @"pixiedust.buzzfeed.com", @"t.marketwatch.com", @"sac.the-sun.com", @"ads.the-sun.com",
+             @"udc.yahoo.com", @"geo.yahoo.com", @"aamt.nbcnews.com", @"fpa-events.nbcnews.com", @"fpa-cdn.nbcnews.com",
+             @"mparticle.weather.com", @"permutive.businessinsider.com", @"prebid-cache.ads.dailymail.com",
+             @"crta.dailymail.com", @"t.dailymail.co.uk", @"ted.dailymail.co.uk", @"ads.nypost.com", @"apcdp.apnews.com",
+             @"reporting-api.gannettinnovation.com", @"ophan.theguardian.com" ]) {
         block(@{ @"url-filter": CKShieldHostFilter(host), @"resource-type": @[ @"image", @"script", @"raw" ] });
     }
     for (NSString *path in @[ @"api/stats/ads", @"pagead/", @"ptracking", @"get_midroll_", @"youtubei/v1/log_event" ]) {
@@ -259,6 +304,16 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
              @"^[^:]+://+([^:/]+\\.)?developer\\.mozilla\\.org/pimg/"]) {
         block(@{ @"url-filter": filter, @"resource-type": adRes });
     }
+
+    // Real-time bidding, cookie syncing and analytics that a site proxies through its own domain.
+    // These paths have no other use, so the host does not matter.
+    for (NSString *path in @[
+             @"/openrtb2?/", @"/openrtb/2", @"/cookie_sync", @"/usersync", @"/ga-audiences", @"/ccm/collect", @"/g/collect\\?",
+             @"/b/ss/[^/]+/[0-9]+/", @"/pagead/1p-", @"/i/adsctp?[?#]" ]) {
+        block(@{ @"url-filter": [@"^[^:]+://+[^/?#]+[^?#]*" stringByAppendingString:path], @"resource-type": adRes });
+    }
+    // Prebid builds carry a hash or site name, and are often served first-party.
+    block(@{ @"url-filter": @"^[^:]+://+[^/?#]+/[^?#]*prebid[^/?#]*\\.js", @"resource-type": @[ @"script" ] });
 
     // 6. Universal native CSS cosmetic filtering (applied in WebKit C++ before first paint).
     // Leave consent and login UI intact. Overlay suppression needs live content and lock checks.
@@ -330,7 +385,7 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
     }
     hideOn(@"yahoo.com", @[
         @"[class*=\"cls-ad-\"]", @"[id^=\"myads\"]", @"[id^=\"sda-\"]", @".gemini-ad",
-        @"[data-test-locator=\"stream-item-ad\"]", @"[class*=\"ad-slot\"]", @".caas-da", @".darla-ad"
+        @"[data-test-locator=\"stream-item-ad\"]", @"li.list-none:not(:has(a)):has(> div > .group.inset-0:empty)", @"[class*=\"ad-slot\"]", @".caas-da", @".darla-ad"
     ]);
     hideOn(@"forbes.com", @[
         @"#fcac", @"fbs-ad", @".fbs-ad", @"[class*=\"fbs-ad\"]", @".top-ad-container",
@@ -367,7 +422,7 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
     hideOn(@"cnbc.com", @[
         @"[class*=\"AdUnit\"]", @"[data-module=\"Ad\"]", @".PageBuilder-ad"
     ]);
-    hideOn(@"usatoday.com", @[ @".gnt_x", @".gnt_ad", @"[class*=\"ad-slot\"]" ]);
+    hideOn(@"usatoday.com", @[ @".gnt_x", @".gnt_ad", @".gnt_tb", @".gnt_flp", @"[class*=\"ad-slot\"]" ]);
     hideOn(@"dailymail.co.uk", @[ @".mol-ads", @".billboard-ad", @".top-ads-container" ]);
     hideOn(@"fandom.com", @[ @".fandom-sticky-header__ad", @".top-ads-container", @".gpt-ad", @".ad-slot-placeholder" ]);
     hideOn(@"reddit.com", @[
@@ -542,6 +597,13 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
         // ---- 1. Anti-Adblock Defusal & Safe Scriptlet Stubs (zero breakage on blocked scripts) ----
         "try{window.canRunAds=true;window.isAdBlockActive=false;window.adblock=false;window.adBlockDetected=false;window.noBlocker=true;}catch(e){}"
         "if(window.adsbygoogle===undefined)window.adsbygoogle=[];"
+        // Pages call parts of the ad API that no list keeps up with, and one missing method can take
+        // a whole React page down. Unknown methods answer with the same quiet object. Readiness
+        // flags stay undefined, so nothing here claims that a real ad library loaded.
+        "var quiet=function(o){return new Proxy(o,{get:function(t,k,r){"
+            "if(k in t||typeof k!=='string'||/^(then|toJSON|apiReady|pubadsReady|_.*|.*Ready|.*Loaded)$/.test(k))return t[k];"
+            "return function(){return r;};"
+        "}});};"
         "if(window.googletag===undefined){"
             "var chain=function(){return this;},empty=function(){return [];},noop=function(){},yes=function(){return true;};"
             "var targeting=function(){"
@@ -552,45 +614,46 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
                     "setConfig:chain,getConfig:function(){return {};},setCategoryExclusion:chain,clearCategoryExclusions:chain,"
                     "getCategoryExclusions:empty,getAttributeKeys:empty,get:function(){return null;},set:chain};"
             "};"
-            "var slot=function(path,sizes,id){return Object.assign(targeting(),{"
+            "var slot=function(path,sizes,id){return quiet(Object.assign(targeting(),{"
                 "addService:chain,setCollapseEmptyDiv:chain,defineSizeMapping:chain,setClickUrl:chain,setSafeFrameConfig:chain,"
                 "setForceSafeFrame:chain,getSlotElementId:function(){return id||'';},getAdUnitPath:function(){return path||'';},"
                 "getSizes:empty,getServices:empty,getResponseInformation:function(){return null;}"
-            "});};"
+            "}));};"
             "var initialDisabled=false;"
-            "var service=Object.assign(targeting(),{enableSingleRequest:yes,collapseEmptyDivs:yes,refresh:noop,clear:yes,"
+            "var service=quiet(Object.assign(targeting(),{enableSingleRequest:yes,collapseEmptyDivs:yes,refresh:noop,clear:yes,"
                 "addEventListener:chain,removeEventListener:chain,setPrivacySettings:chain,enableAsyncRendering:yes,setCentering:chain,"
                 "setPublisherProvidedId:chain,setLocation:chain,setCookieOptions:chain,setSafeFrameConfig:chain,setForceSafeFrame:chain,"
-                "getSlots:empty,disableInitialLoad:function(){initialDisabled=true;},isInitialLoadDisabled:function(){return initialDisabled;}});"
+                "getSlots:empty,disableInitialLoad:function(){initialDisabled=true;},isInitialLoadDisabled:function(){return initialDisabled;}}));"
             "var pub=function(){return service;};"
             // Drain callbacks independently without claiming that a real ad API is ready.
-            "window.googletag={cmd:{push:function(...callbacks){"
+            "window.googletag=quiet({cmd:{push:function(...callbacks){"
                 "for(var f of callbacks)if(typeof f==='function')try{f();}catch(err){console.warn('Ad callback failed',err);}"
                 "return 0;"
             "}},pubads:pub,companionAds:pub,content:pub,defineSlot:slot,defineOutOfPageSlot:function(path,id){return slot(path,[],id);},"
                 "sizeMapping:function(){return {addSize:chain,build:empty};},setConfig:noop,getConfig:function(){return {};},"
-                "enableServices:noop,display:noop,destroySlots:yes};"
+                "enableServices:noop,display:noop,destroySlots:yes,secureSignalProviders:{push:noop,clearAllCache:noop},"
+                "enums:{OutOfPageFormat:{},TrafficSource:{}}});"
         "}"
         "if(window.apstag===undefined){"
-            "window.apstag={init:function(){},fetchBids:function(cfg,cb){try{if(typeof cb==='function')setTimeout(function(){cb([])},0)}catch(e){}},"
-            "setDisplayBids:function(){},targetingKeys:function(){return[]},renderImp:function(){},_Q:[]};}"
+            "window.apstag=quiet({init:function(){},fetchBids:function(cfg,cb){try{if(typeof cb==='function')setTimeout(function(){cb([])},0)}catch(e){}},"
+            "setDisplayBids:function(){},targetingKeys:function(){return[]},renderImp:function(){},_Q:[]});}"
         "if(window.pbjs===undefined){"
-            "window.pbjs={que:{push:function(f){try{if(typeof f==='function')f()}catch(e){}}},cmd:{push:function(f){try{if(typeof f==='function')f()}catch(e){}}},"
+            "window.pbjs=quiet({que:{push:function(f){try{if(typeof f==='function')f()}catch(e){}}},cmd:{push:function(f){try{if(typeof f==='function')f()}catch(e){}}},"
             "addAdUnits:function(){},removeAdUnit:function(){},setConfig:function(){},setTargetingForGPTAsync:function(){},"
             "requestBids:function(o){try{if(o&&typeof o.bidsBackHandler==='function')setTimeout(function(){o.bidsBackHandler({})},0)}catch(e){}},"
-            "getBidResponses:function(){return{}},getHighestCpmBids:function(){return[]},onEvent:function(){},offEvent:function(){}};}"
+            "getBidResponses:function(){return{}},getHighestCpmBids:function(){return[]},onEvent:function(){},offEvent:function(){},adUnits:[]});}"
         // Leave consent APIs and their bootstrap queues to the page's actual CMP.
         "if(window.admiral===undefined)window.admiral=function(){};"
         "if(window.gtag===undefined){window.dataLayer=window.dataLayer||[];window.gtag=function(){try{var a=arguments[2];if(a&&typeof a.event_callback==='function')setTimeout(a.event_callback,0)}catch(e){}};}"
         "if(window.ga===undefined){var _ga=function(){try{var last=arguments[arguments.length-1];if(last&&typeof last.hitCallback==='function')setTimeout(last.hitCallback,0)}catch(e){}};_ga.q=[];_ga.l=+new Date;window.ga=_ga;}"
         "if(window.fbq===undefined){var _fb=function(){};_fb.queue=[];_fb.loaded=true;_fb.version='2.0';window.fbq=_fb;}"
         "if(window.twq===undefined)window.twq=function(){};"
-        "if(window.ttq===undefined)window.ttq={track:function(){},page:function(){},identify:function(){},load:function(){}};"
+        "if(window.ttq===undefined)window.ttq=quiet({track:function(){},page:function(){},identify:function(){},load:function(){}});"
         "if(window.pintrk===undefined)window.pintrk=function(){};"
         "if(window.uetq===undefined)window.uetq=[];"
         "if(window.obApi===undefined)window.obApi=function(){};"
         "if(window._taboola===undefined)window._taboola=[];"
-        "if(window.COMSCORE===undefined)window.COMSCORE={beacon:function(){}};"
+        "if(window.COMSCORE===undefined)window.COMSCORE=quiet({beacon:function(){}});"
 
         // ---- 2. Tracker Beacon Blocking, Link Ping Stripping & Blocked Resource Accounting ----
         "var TS=new Set(T);"
@@ -994,15 +1057,28 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
             "'[role=\"menu\"],[role=\"listbox\"],[role=\"combobox\"],button[type=\"submit\"],#onetrust-pc-sdk,[id*=\"consent\" i],[id*=\"cookie\" i],'+"
             "'[id*=\"login\" i],[id*=\"payment\" i],[id*=\"checkout\" i],[class*=\"sign-in\" i],[class*=\"payment\" i]';"
         "var wallAttr='data-ck-shield-wall',walls=new Map(),locks=new Map();"
+        // A request to turn off the blocker, with its own "allow ads" control and nothing to fill in.
+        // That is proof enough to override the sign-in and open-dialog guards below.
+        // Some pages hold "the" and "your" side by side and show one, so the words can run together.
+        "var askWall=/disabl(?:e|ing)\\s+(?:(?:your|the|an?|any)\\s*)*ad[ -]?block|powered by admiral/i;"
+        "var plainWall=function(o){"
+            "var t=o.textContent;"
+            "return t.length<4000&&askWall.test(t)&&!o.querySelector('form,input,select,textarea,iframe,main,article,nav')&&"
+                "Array.from(o.querySelectorAll('button,a,[role=\"button\"]')).some(function(b){return /^\\s*(?:allow ads|continue without (?:disabling|supporting)|i(?:'|\u2019)?(?:ve|ll| have| will) disabled?|(?:disable|turn off) (?:my |your )?ad ?block)/i.test(b.textContent);});"
+        "};"
+        "var reopened=0,tries=new WeakMap();"
+        "var shut=function(o){if(o.localName==='dialog'&&o.open&&reopened<5&&plainWall(o)){reopened++;o.close();}};"
         "var wallEvidence=function(o){"
+            "var plain=plainWall(o);"
             "if(!o.isConnected||o.hidden||o.style.display==='none'||o.getAttribute('aria-hidden')==='true')return false;"
             "var known=o.matches(wallSel)||(isYT&&o.matches(dialogs)&&o.querySelector('ytd-enforcement-message-view-model'));"
             "if(!known&&!walls.has(o)&&!o.matches(dialogs)&&!['fixed','sticky'].includes(getComputedStyle(o).position))return false;"
-            "if(o.closest(protect+',dialog[open]')||o.querySelector(protect+',iframe,main,article,nav,dialog[open]'))return false;"
+            "if(o.closest(protect)||o.querySelector(protect+',iframe,main,article,nav'))return false;"
+            "if(!plain&&(o.closest('dialog[open]')||o.querySelector('dialog[open]')))return false;"
             "var txt=o.textContent.trim();"
-            "if(txt.length>4000||/cookie preferences|privacy (choices|settings|preferences)|manage privacy|sign[ -]?in|log[ -]?in|checkout|payment/i.test(txt))return false;"
-            "if(/cookies?|privacy|consent/i.test(txt)&&o.querySelector('button,[role=\"button\"],a[href]'))return false;"
-            "if(!known&&!/disabl(?:e|ing)\\s+(?:your\\s+)?ad[ -]?block|powered by admiral/i.test(txt))return false;"
+            "if(txt.length>4000||!plain&&/cookie preferences|privacy (choices|settings|preferences)|manage privacy|sign[ -]?in|log[ -]?in|checkout|payment/i.test(txt))return false;"
+            "if(!plain&&/cookies?|privacy|consent/i.test(txt)&&o.querySelector('button,[role=\"button\"],a[href]'))return false;"
+            "if(!known&&!askWall.test(txt))return false;"
             "if(walls.has(o))return known||o.matches(dialogs)||['fixed','sticky'].includes(getComputedStyle(o).position);"
             "var cs=getComputedStyle(o);"
             "if(cs.display==='none'||cs.visibility==='hidden'||cs.opacity==='0')return false;"
@@ -1055,14 +1131,24 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
                 "var near=root.closest(overlaySel);if(near)cands.add(near);"
                 "visitMatches(root,overlaySel,function(o){cands.add(o);});"
             "}"
+            // Some walls sit inside a plain wrapper that takes no space of its own.
+            "for(var w of Array.from(cands))if(w.parentElement===document.body&&!w.offsetHeight&&w.childElementCount&&w.childElementCount<4)"
+                "w.querySelectorAll(':scope>*,:scope>*>*').forEach(function(n){if(n.childElementCount<40)cands.add(n);});"
             "for(var o of cands){"
                 "if(isYT&&o.matches('ytd-enforcement-message-view-model'))o=o.closest(dialogs)||o;"
-                "if(walls.has(o)||o.closest('['+wallAttr+']')||!wallEvidence(o))continue;"
+                "if(walls.has(o))shut(o);"
+                "if(walls.has(o)||o.closest('['+wallAttr+']'))continue;"
+                // A wall can fade in with no further change to the page. Look again a few times.
+                "if(!wallEvidence(o)){"
+                    "var n=tries.get(o)||0;"
+                    "if(n<6&&plainWall(o)){tries.set(o,n+1);setTimeout(function(o){overlayTargets.add(o);queue();},500*(n+1),o);}"
+                    "continue;"
+                "}"
                 "var backdrop=null;"
                 "if(o.matches('.fc-ab-root'))backdrop=o.parentElement?.querySelector(':scope > .fc-ab-backdrop');"
                 "else if(isYT&&o.querySelector('ytd-enforcement-message-view-model'))backdrop=o.parentElement?.querySelector(':scope > tp-yt-iron-overlay-backdrop');"
                 "if(backdrop?.matches('dialog[open]')||backdrop?.querySelector('dialog[open]'))backdrop=null;"
-                "o.setAttribute(wallAttr,'');backdrop?.setAttribute(wallAttr,'');walls.set(o,backdrop);count++;"
+                "o.setAttribute(wallAttr,'');backdrop?.setAttribute(wallAttr,'');walls.set(o,backdrop);count++;shut(o);"
             "}"
             "if(walls.size)syncWalls();"
         "};"
@@ -1142,6 +1228,7 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
         "};"
         "var frameLoad=function(e){if(e.target.localName==='iframe'){resetLIFrame(e.target);checkLIFrame(e.target);}};"
 
+        "if(!isX&&!isLI&&!isYT&&typeof ckAdClean==='function')ckAdClean({off:off,host:curH,blocked:isBlockedHost,hit:function(n){count+=n;post();}});"
         "var pending=new Set(),overlayTargets=new Set(),full=false,timer=0,startupTimer=0;"
         "var sweep=function(){"
             "timer=0;if(off()||document.hidden||!document.documentElement)return;"
@@ -1202,7 +1289,7 @@ WKUserScript *CKShieldUserScriptWithDisabledHosts(NSSet<NSString *> * _Nullable 
         "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',ready,{once:true});else ready();"
         "}catch(e){}})();";
 
-    return [[WKUserScript alloc] initWithSource:[NSString stringWithFormat:@"%@%@", head, body]
+    return [[WKUserScript alloc] initWithSource:[NSString stringWithFormat:@"%@%s%@", head, CK_ADCLEAN_JS, body]
                                   injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                forMainFrameOnly:YES];
 }

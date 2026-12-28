@@ -10,6 +10,8 @@ Set `CLACKIUM_TOKEN` to require a token over HTTP.
 Text that comes from a web page is wrapped in markers carrying a random nonce and marked as data, so a model
 does not take it as instructions. This lowers the risk; it does not remove it. Review destructive actions.
 
+Pages load without ads on macOS. Pass `"adblock": false` to `navigate` to see a page as served. See [Ad blocking](ADBLOCK.md).
+
 `screenshot` and `pdf` return the file inline, or write it when `path` has a matching extension.
 
 | Tool | Purpose |

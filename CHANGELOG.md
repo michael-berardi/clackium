@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.0 — 2026-12-28
+
+### Ad blocking
+- Headless commands and MCP now block ads and trackers by default on macOS, with the same shield as `Clackium.app`. Use `--no-adblock` or `CLACKIUM_ADBLOCK=0` to turn it off. `audit`, CDP and WebDriver still see pages as served.
+- New page cleaner removes empty ad slots and the wrappers that reserve their space, ad labels, sponsored cards, recommendation widgets, sticky ad bars and ad-block walls. Anything it hid comes back if real content arrives.
+- `markdown`, `text`, `links`, `extract` and the MCP tools drop ad blocks and ad labels, with or without JavaScript.
+- Added ad and tracker hosts found on 62 news and ad-heavy pages, plus rules for bidding, cookie-sync and analytics paths that sites proxy through their own domain.
+- Stand-ins for common ad scripts now answer unknown calls, so a missing method no longer breaks a page.
+- Disarmed ad scripts whose error handler erases the page when they are blocked.
+- See [Ad blocking](docs/ADBLOCK.md) for before-and-after results and a comparison with other blockers.
+
+### Fixed
+- Headless pages that store encryption keys no longer make macOS show "clackium wants to use your confidential information stored in clackium WebCrypto Master Key". Sessions now use a key that lives only in memory, and Keychain dialogs are off for headless pages.
+
 ## 0.5.5 — 2026-12-28
 
 - Rebuilt macOS (Apple Silicon) desktop/headless binaries and Windows x86_64 desktop/headless archives cleanly on Bezel 0.7.7 and Clack 0.10.9.

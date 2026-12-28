@@ -19,6 +19,8 @@ pub struct Browser {
     pub synced: Vec<crate::cookies::Cookie>,
     /// What the render session last held, so unchanged cookies it reports are ignored.
     pub engine_seen: Vec<crate::cookies::Cookie>,
+    /// Block ads and trackers and clean up after them. CDP and WebDriver turn this off.
+    pub adblock: bool,
 }
 
 pub struct ToolOutput {
@@ -51,6 +53,7 @@ pub fn new_browser(jar_path: &str) -> Browser {
         dpr: 1.0,
         user_agent: String::new(),
         headers: serde_json::json!({}),
+        adblock: std::env::var("CLACKIUM_ADBLOCK").map_or(true, |v| v != "0" && v != "off"),
     }
 }
 
@@ -62,6 +65,7 @@ impl Browser {
             "height": self.height,
             "dpr": self.dpr,
             "headers": self.headers.clone(),
+            "adblock": self.adblock,
             "want_cookies": true
         });
         if !self.user_agent.is_empty() {
@@ -371,6 +375,7 @@ pub fn call_tool(b: &mut Browser, name: &str, args: &serde_json::Value) -> Resul
             if !url_allowed(url.as_str()) {
                 return Err("only http, https, about and data URLs are allowed".to_string());
             }
+            if let Some(on) = args["adblock"].as_bool() { b.adblock = on; }
             let mut req = serde_json::json!({ "url": url, "wait_until": "load" });
             if let Some(w) = args["width"].as_i64() {
                 if w > 0 { b.width = w; req["width"] = serde_json::json!(w); }
@@ -392,6 +397,7 @@ pub fn call_tool(b: &mut Browser, name: &str, args: &serde_json::Value) -> Resul
             }
             let resp = b.run(&req)?;
             let mut out = serde_json::json!({ "url": resp["url"].clone(), "title": resp["title"].clone(), "status": resp["status"].clone() });
+            if resp["ads_removed"].is_number() { out["ads_removed"] = resp["ads_removed"].clone(); }
             if resp["timed_out"].as_bool() == Some(true) {
                 out["timed_out"] = serde_json::json!(true);
                 out["partial"] = serde_json::json!(true);
@@ -477,7 +483,8 @@ pub fn call_tool(b: &mut Browser, name: &str, args: &serde_json::Value) -> Resul
             Ok(text_output(resp["html"].as_str().unwrap_or("").to_string(), true))
         }
         "markdown" => {
-            let (doc, url) = b.document()?;
+            let (mut doc, url) = b.document()?;
+            if b.adblock { crate::extract::strip_ads(&mut doc); }
             let opts = crate::extract::ExtractOptions {
                 base_url: url,
                 main_only: args["main_only"].as_bool().unwrap_or(false),
@@ -487,11 +494,13 @@ pub fn call_tool(b: &mut Browser, name: &str, args: &serde_json::Value) -> Resul
             Ok(text_output(crate::extract::to_markdown(&doc, &opts), true))
         }
         "text" => {
-            let (doc, _url) = b.document()?;
+            let (mut doc, _url) = b.document()?;
+            if b.adblock { crate::extract::strip_ads(&mut doc); }
             Ok(text_output(crate::extract::to_text(&doc, args["main_only"].as_bool().unwrap_or(false)), true))
         }
         "links" => {
-            let (doc, url) = b.document()?;
+            let (mut doc, url) = b.document()?;
+            if b.adblock { crate::extract::strip_ads(&mut doc); }
             Ok(text_output(crate::extract::extract_links_json(&doc, url.as_str()), true))
         }
         "extract" => {
@@ -499,7 +508,8 @@ pub fn call_tool(b: &mut Browser, name: &str, args: &serde_json::Value) -> Resul
             if args["spec"].is_null() {
                 return Err("missing required argument 'spec'".to_string());
             }
-            let (doc, url) = b.document()?;
+            let (mut doc, url) = b.document()?;
+            if b.adblock { crate::extract::strip_ads(&mut doc); }
             Ok(text_output(crate::extract::extract_spec_json(&doc, spec.as_str(), url.as_str())?, true))
         }
         "audio" => audio(b, args),
@@ -564,7 +574,7 @@ pub fn call_tool(b: &mut Browser, name: &str, args: &serde_json::Value) -> Resul
 /// name|description|properties (name:type, '!' marks required)|flags (r read-only, d destructive, o open world)
 pub fn tool_table() -> Vec<String> {
     let rows = [
-        "navigate|Open a URL and wait for it to load|url:string!,wait_until:string,timeout_ms:integer,wait_selector:string,wait_ms:integer|o",
+        "navigate|Open a URL and wait for it to load|url:string!,wait_until:string,timeout_ms:integer,wait_selector:string,wait_ms:integer,adblock:boolean|o",
         "snapshot|Accessibility snapshot with element refs such as @e1||r",
         "click|Click an element by ref or CSS selector|target:string!|d",
         "fill|Replace the value of an input|target:string!,value:string!|d",

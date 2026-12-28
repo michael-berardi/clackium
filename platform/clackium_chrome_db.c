@@ -195,7 +195,15 @@ static OSStatus safe_storage(CFDataRef *out) {
     CFDictionaryRef q = CFDictionaryCreate(NULL, keys, vals, count, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     if (!q) return errSecAllocate;
     CFTypeRef item = NULL;
+    /* Page sessions switch Keychain dialogs off for the whole process. This one is asked for, so allow it for this call only. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    Boolean shown = true;
+    SecKeychainGetUserInteractionAllowed(&shown);
+    if (count == 5 && !shown) SecKeychainSetUserInteractionAllowed(true);
     OSStatus st = SecItemCopyMatching(q, &item);
+    if (count == 5 && !shown) SecKeychainSetUserInteractionAllowed(false);
+#pragma clang diagnostic pop
     CFRelease(q);
     if (st == errSecSuccess) *out = (CFDataRef)item;
     return st;

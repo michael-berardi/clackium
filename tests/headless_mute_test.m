@@ -1,7 +1,7 @@
 // A headless page must never reach the speakers, while its own audio keeps running.
 // Build & run:
-//   clang -fobjc-arc -Iplatform -framework Cocoa -framework WebKit -framework JavaScriptCore \
-//     tests/headless_mute_test.m -o "$TMPDIR/ck_mute_test" && "$TMPDIR/ck_mute_test"
+//   clang -fobjc-arc -Iplatform -framework Cocoa -framework WebKit -framework JavaScriptCore -framework Security \
+//     tests/headless_mute_test.m desktop/native/clackium_shield.m -Idesktop/native -o "$TMPDIR/ck_mute_test" && "$TMPDIR/ck_mute_test"
 // WebKit zeroes the output of a muted page after rendering it, so `_isPlayingAudio` stays true either way;
 // the page's mute flag is what decides. Everything here plays at -80 dB, so the test itself cannot be heard.
 #import "../platform/macos/clackium_webkit.m"
