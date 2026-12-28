@@ -94,7 +94,7 @@ if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
     cp "$DIST/clackium-x64.exe" "$STAGE_WIN_CLI/clackium.exe"
     cp LICENSE PRIVACY.md README.md "$STAGE_WIN_CLI/"
     cp -R chrome-bridge "$STAGE_WIN_CLI/chrome-bridge"
-    (cd "$STAGE_WIN_CLI" && COPYFILE_DISABLE=1 ditto -c -k . "$DIST/clackium-${VERSION}-windows-x86_64.zip")
+    (cd "$STAGE_WIN_CLI" && COPYFILE_DISABLE=1 ditto -c -k . "$DIST/clackium-headless-${VERSION}-windows-x86_64.zip")
     rm -rf "$STAGE_WIN_CLI"
     STAGE_WIN_APP="$DIST/stage-win-app"
     mkdir -p "$STAGE_WIN_APP"
@@ -106,6 +106,6 @@ if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
 fi
 
 echo "==> Generating SHA256SUMS"
-(cd "$DIST" && shasum -a 256 clackium-headless-*.tar.gz clackium-*-windows-*.zip Clackium-*.zip 2>/dev/null > SHA256SUMS || shasum -a 256 clackium-headless-*.tar.gz > SHA256SUMS)
+(cd "$DIST" && shasum -a 256 clackium-headless-*.tar.gz clackium-headless-*-windows-*.zip Clackium-*.zip 2>/dev/null > SHA256SUMS || shasum -a 256 clackium-headless-*.tar.gz > SHA256SUMS)
 cat "$DIST/SHA256SUMS"
 echo "==> Release artifacts ready in $DIST"
