@@ -21,7 +21,7 @@ mod webapp;
 
 use serde_json::{json, Value};
 
-const VERSION: &str = "0.5.6";
+const VERSION: &str = "0.6.0";
 
 fn print_help() {
     println!("Clackium {} — fast native browser in Clack (desktop + headless QA/agent engine)", VERSION);
@@ -56,6 +56,15 @@ fn print_help() {
     if cfg!(target_os = "macos") {
         println!("  macOS screenshot step:     {{\"op\":\"screenshot\",\"path\":\"step.png\"}} (optional target selector)");
     }
+    println!("");
+    println!("AD BLOCKING:");
+    if cfg!(target_os = "macos") {
+        println!("  Rendered pages load without ads, trackers and the gaps they leave. Extraction drops ad blocks too.");
+    } else {
+        println!("  Extraction drops ad blocks and ad labels. Rendered pages are left as served on this system.");
+    }
+    println!("  --no-adblock turns this off; CLACKIUM_ADBLOCK=0 turns it off everywhere.");
+    println!("  `audit`, CDP and WebDriver always see the page as served.");
     println!("");
     println!("PERSISTENT SESSIONS & PROTOCOLS:");
     println!("  session start|open|snapshot|click|fill|type|select|press|scroll|eval|screenshot|pdf|audit|stop");
@@ -152,6 +161,17 @@ fn positionals(args: &[String]) -> Vec<String> {
     out
 }
 
+/// `--adblock` and `--no-adblock` win over CLACKIUM_ADBLOCK=0|1, which wins over the command's own default.
+fn wants_adblock(args: &[String], default: bool) -> bool {
+    if has_flag(args, "--no-adblock", "") { return false; }
+    if has_flag(args, "--adblock", "") { return true; }
+    match std::env::var("CLACKIUM_ADBLOCK").unwrap_or_default().as_str() {
+        "0" | "off" => false,
+        "1" | "on" => true,
+        _ => default,
+    }
+}
+
 fn first_positional(args: &[String]) -> Option<String> {
     positionals(args).into_iter().next()
 }
@@ -208,6 +228,7 @@ fn load_page_html(url: &str, use_js: bool, composed: bool, args: &[String], jar:
         "cookies": url_cookies,
         "user_agent": get_flag_val(args, "--user-agent", "").unwrap_or_default(),
         "composed_html": composed,
+        "adblock": wants_adblock(args, true),
         "want_html": true,
         "want_cookies": true
     });
@@ -272,7 +293,8 @@ fn cmd_extract_family(cmd: &str, args: &[String]) -> i32 {
         return 0;
     }
 
-    let doc = html::parse_html(&body);
+    let mut doc = html::parse_html(&body);
+    if wants_adblock(args, true) { extract::strip_ads(&mut doc); }
     match cmd {
         "markdown" => {
             let opts = extract::ExtractOptions {
@@ -426,6 +448,7 @@ fn cmd_render_family(cmd: &str, args: &[String]) -> i32 {
         "wait_selector": wait_selector,
         "timeout_ms": timeout_ms,
         "cookies": url_cookies,
+        "adblock": wants_adblock(args, cmd != "audit"),
         "want_cookies": true
     });
 
@@ -882,6 +905,9 @@ fn cmd_session(args: &[String]) -> i32 {
                 "width": get_flag_val(rest, "--width", "").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1280),
                 "height": get_flag_val(rest, "--height", "").and_then(|s| s.parse::<i64>().ok()).unwrap_or(720)
             });
+            if has_flag(rest, "--no-adblock", "") || has_flag(rest, "--adblock", "") {
+                cmd["adblock"] = json!(wants_adblock(rest, true));
+            }
             if let Some(w) = get_flag_val(rest, "--wait-until", "") {
                 cmd["wait_until"] = json!(w);
             }

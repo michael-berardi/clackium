@@ -298,7 +298,7 @@ static DWORD WINAPI ck_fav_thread(LPVOID arg)
     whost = ck_utf8_to_wide(job->host);
     if (!whost) goto done;
 
-    hSession = WinHttpOpen(L"Clackium/" L"0.5.6",
+    hSession = WinHttpOpen(L"Clackium/" L"0.6.0",
                            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession || ck_fav_is_shutting_down()) goto done;

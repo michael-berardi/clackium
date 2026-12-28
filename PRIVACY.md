@@ -10,4 +10,6 @@ Network traffic consists of the pages you or your tools open, address-bar web se
 - **Chrome bridge:** cookies move strictly locally between your Chrome profile and Clackium over a user-only Unix socket (mode `0600` with a random token and peer-UID verification) or a loopback-only CDP port (`127.0.0.1` / `localhost` / `[::1]`), and only when you invoke or enable it.
 - **Agents and automation clients:** any local client you connect to `serve`, `session`, or `mcp` can read the pages and cookies it requests.
 
-Local files: cookie jar, bookmarks, and history under `~/.local/share/clackium/` (mode `0600`), update preferences under `~/.config/clackium/`, and bounded update cache/logs under the platform cache directory.
+Headless pages never read or write the login Keychain. The Chrome bridge is the one exception: it asks for Chrome's cookie key when you run it.
+
+Local files: compiled ad-block rules under `~/Library/Caches/dev.clackium.browser/` (macOS), cookie jar, bookmarks, and history under `~/.local/share/clackium/` (mode `0600`), update preferences under `~/.config/clackium/`, and bounded update cache/logs under the platform cache directory.

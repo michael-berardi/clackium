@@ -349,7 +349,9 @@ fn dispatch(st: &mut DriverState, req: &crate::server::HttpRequest) -> Result<se
             return Err(fail(500, "session not created", "too many open sessions"));
         }
         let id = crate::mcp::random_id();
-        st.sessions.push(DriverSession { id: id.clone(), browser: crate::mcp::new_browser(st.jar_path.as_str()), implicit_ms: 0, page_load_ms: 30000, script_ms: 30000 });
+        let mut browser = crate::mcp::new_browser(st.jar_path.as_str());
+        browser.adblock = false;
+        st.sessions.push(DriverSession { id: id.clone(), browser: browser, implicit_ms: 0, page_load_ms: 30000, script_ms: 30000 });
         return Ok(serde_json::json!({ "sessionId": id, "capabilities": {
             "browserName": "clackium", "browserVersion": crate::update::VERSION, "platformName": std::env::consts::OS,
             "acceptInsecureCerts": false, "pageLoadStrategy": "normal", "setWindowRect": true,

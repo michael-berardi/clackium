@@ -4,12 +4,17 @@
 #import <WebKit/WebKit.h>
 #import <JavaScriptCore/JavaScriptCore.h>
 #import <ImageIO/ImageIO.h>
+#import <Security/Security.h>
 #define CK_WANT_PAGE_SCRIPTS
 #include "clackium_platform.h"
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* The desktop app's ad and tracker shield, shared as is. */
+extern void CKShieldCompileRuleList(NSArray<NSString *> *disabledHosts, void (^done)(WKContentRuleList *list, NSError *err));
+extern WKUserScript *CKShieldUserScript(void);
 
 static const NSUInteger CKMaxLog = 2000;
 static const NSUInteger CKMaxLogBytes = 2 * 1024 * 1024;       /* 2 MiB per log buffer */
@@ -108,6 +113,8 @@ static void CKSleep(double ms) {
 @property (nonatomic, assign) BOOL navDone;
 @property (nonatomic, assign) BOOL navCommitted, navSalvaged, allowFileNav;
 @property (nonatomic, assign) BOOL persistent, parked, userPausedMedia;
+@property (nonatomic, strong) WKUserScript *shield;
+@property (nonatomic, assign) long long shieldHits;
 @property (nonatomic, assign) NSInteger status;
 @property (nonatomic, assign) double width, height, dpr, timeoutMs;
 @end
@@ -232,6 +239,11 @@ static NSString *CKLogURL(NSURL *url) {
         CKWake();
         return;
     }
+    if ([m.name isEqual:@"clackiumShield"]) {
+        id n = [m.body isKindOfClass:[NSDictionary class]] ? m.body[@"blocked"] : nil;
+        if (m.frameInfo.isMainFrame && [n isKindOfClass:[NSNumber class]]) self.shieldHits = MAX(0, [n longLongValue]);
+        return;
+    }
     if (![m.body isKindOfClass:[NSString class]]) return;
     NSString *raw = (NSString *)m.body;
     NSUInteger msgBytes = [raw lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
@@ -326,6 +338,7 @@ static void CKDestroy(CKSession *s) {
     if (!s) return;
     [s.web stopLoading];
     [s.web.configuration.userContentController removeScriptMessageHandlerForName:@"ck"];
+    if (s.shield) [s.web.configuration.userContentController removeScriptMessageHandlerForName:@"clackiumShield"];
     [s.web.configuration.userContentController removeScriptMessageHandlerForName:@"ckTraversal" contentWorld:WKContentWorld.defaultClientWorld];
     s.web.navigationDelegate = nil;
     s.web.UIDelegate = nil;
@@ -362,6 +375,39 @@ static void CKUnparkSession(CKSession *s, NSDictionary *req) {
     }
 }
 
+/* WebKit wraps CryptoKeys that a page stores with a master key it keeps in the login Keychain. Any
+ * build whose signature differs from the one that made that item gets a permission dialog, on
+ * screen, from a headless process. Sessions keep nothing on disk, so a key that lives as long as
+ * the process does the same job: hand WebKit that one and it never opens the Keychain. */
+@interface CKStoreDelegate : NSObject
+@end
+@implementation CKStoreDelegate
+- (void)webCryptoMasterKey:(void (^)(NSData *))done {
+    static NSData *key;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        uint8_t raw[16]; /* WebKit's wrapping format takes a 128-bit key */
+        if (SecRandomCopyBytes(kSecRandomDefault, sizeof raw, raw) == errSecSuccess) key = [NSData dataWithBytes:raw length:sizeof raw];
+    });
+    done(key);
+}
+@end
+
+static void CKKeepOutOfKeychain(WKWebsiteDataStore *store) {
+    static CKStoreDelegate *delegate; /* the store holds it weakly */
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        delegate = [CKStoreDelegate new];
+        /* Second lock, for a WebKit without the hook: a Keychain call that needs a dialog fails instead. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        SecKeychainSetUserInteractionAllowed(false);
+#pragma clang diagnostic pop
+    });
+    SEL set = NSSelectorFromString(@"set_delegate:");
+    if ([store respondsToSelector:set]) ((void (*)(id, SEL, id))[store methodForSelector:set])(store, set, delegate);
+}
+
 static CKSession *CKCreate(void) {
     [NSApplication sharedApplication];
     if (!NSApp.running) [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
@@ -376,6 +422,7 @@ static CKSession *CKCreate(void) {
 
     WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
     cfg.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+    CKKeepOutOfKeychain(cfg.websiteDataStore);
     cfg.applicationNameForUserAgent = @"Version/18.0 Safari/605.1.15";
     if (@available(macOS 14.0, *)) cfg.preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicyNone;
     [cfg.userContentController addScriptMessageHandler:s name:@"ck"];
@@ -788,6 +835,36 @@ static NSString *CKNavigate(CKSession *s, NSDictionary *req, NSDate *deadline) {
 
 static NSString *CKScreenshot(CKSession *s, NSDictionary *req, NSDate *deadline, NSMutableDictionary *resp);
 
+/* Turns the ad shield on or off for later page loads. Rules are compiled once per machine and
+ * looked up after that. A failure is an error: a page must not load unprotected by surprise. */
+static NSString *CKSetShield(CKSession *s, BOOL on) {
+    if (on == (s.shield != nil)) return nil;
+    WKUserContentController *c = s.web.configuration.userContentController;
+    if (!on) {
+        [c removeAllContentRuleLists];
+        [c removeScriptMessageHandlerForName:@"clackiumShield"];
+        NSArray<WKUserScript *> *all = [c.userScripts copy];
+        [c removeAllUserScripts];
+        for (WKUserScript *u in all) if (u != s.shield) [c addUserScript:u];
+        s.shield = nil;
+        return nil;
+    }
+    __block BOOL done = NO;
+    __block WKContentRuleList *rules = nil;
+    __block NSString *failure = nil;
+    CKShieldCompileRuleList(@[], ^(WKContentRuleList *list, NSError *e) {
+        rules = list; failure = e.localizedDescription; done = YES;
+        CKWake();
+    });
+    CKPump([NSDate dateWithTimeIntervalSinceNow:30], ^BOOL { return done; });
+    if (!rules) return [@"adblock: " stringByAppendingString:failure ?: @"rules were not ready in time"];
+    s.shield = CKShieldUserScript();
+    [c addContentRuleList:rules];
+    [c addScriptMessageHandler:s name:@"clackiumShield"];
+    [c addUserScript:s.shield];
+    return nil;
+}
+
 static NSString *CKValidateRequest(NSDictionary *req) {
     if (CKFlag(req, @"full_page", NO) && CKStr(req, @"screenshot_selector").length)
         return @"screenshot: full_page and screenshot_selector are mutually exclusive";
@@ -976,6 +1053,7 @@ static CGImageRef CKCaptureCGImage(CKSession *s, NSRect rect, NSDate *deadline, 
     }
 }
 
+static void CKWaitForImages(CKSession *s, double cap, NSDate *deadline);
 static CGImageRef CKTiledFullPageCGImage(CKSession *s, double fullHeight, double viewH, double *capturedOut, NSString **truncReasonOut, NSDate *deadline, NSString **err) CF_RETURNS_RETAINED {
     double maxFullH = CKMaxHeightForBudget(s.width, s.dpr, CKMaxFullPagePixels, CKMaxTiledPagePoints);
     double targetH = MIN(fullHeight, maxFullH);
@@ -1004,6 +1082,7 @@ static CGImageRef CKTiledFullPageCGImage(CKSession *s, double fullHeight, double
             else {
                 CKEval(s, [NSString stringWithFormat:@"scrollTo({left: 0, top: %f, behavior: 'instant'})", docY], deadline, NULL);
                 CKSleep(35);
+                if (docY > 0) CKWaitForImages(s, 1.5, deadline);
                 NSNumber *syNum = CKEval(s, @"scrollY", deadline, NULL);
                 double actualY = [syNum isKindOfClass:[NSNumber class]] ? [syNum doubleValue] : docY;
                 if (docY > 0 && actualY + viewH <= docY + 0.5) { stopLoop = YES; }
@@ -1091,6 +1170,23 @@ static NSString *CKDeliverCGImage(CGImageRef cg, NSString *path, BOOL base64, BO
     return CKDeliver(d, path, base64, @"screenshot", resp);
 }
 
+/* A taller viewport brings lazy images into view, and they start loading only then. Wait for the ones
+ * that will be in the picture, up to `cap` seconds, so a slow image does not come out as a white box. */
+static void CKWaitForImages(CKSession *s, double cap, NSDate *deadline) {
+    NSDate *end = [[NSDate dateWithTimeIntervalSinceNow:cap] earlierDate:deadline];
+    for (int quiet = 0; quiet < 2 && end.timeIntervalSinceNow > 0;) {
+        NSNumber *n = CKEval(s, @"[...document.images].filter(i => { if (i.complete) return false; const r = i.getBoundingClientRect();"
+            @" return r.width > 20 && r.height > 20 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth; }).length", end, NULL);
+        quiet = [n isKindOfClass:[NSNumber class]] && n.intValue > 0 ? 0 : quiet + 1;
+        CKSleep(quiet ? 60 : 100);
+    }
+    // Loaded is not drawn: a picture that decodes in the background still paints as an empty box.
+    double left = MIN(1.0, end.timeIntervalSinceNow);
+    if (left > 0.05) CKEval(s, [NSString stringWithFormat:@"await Promise.race([new Promise(r => setTimeout(r, %d)), Promise.allSettled([...document.images].filter(i => {"
+        @" const r = i.getBoundingClientRect(); return i.naturalWidth > 0 && r.width > 20 && r.height > 20 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth; })"
+        @".map(i => i.decode()))]); return 1", (int)(left * 1000)], end, NULL);
+}
+
 static NSString *CKScreenshot(CKSession *s, NSDictionary *req, NSDate *deadline, NSMutableDictionary *resp) {
     NSString *path = CKStr(req, @"screenshot"), *element = CKStr(req, @"screenshot_selector");
     BOOL full = CKFlag(req, @"full_page", NO), b64 = CKFlag(req, @"screenshot_base64", NO);
@@ -1148,8 +1244,9 @@ static NSString *CKScreenshot(CKSession *s, NSDictionary *req, NSDate *deadline,
             tiled = YES;
             CKSleep(120);
             CKWaitReadyToPaint(s, deadline);
+            CKWaitForImages(s, 4, deadline);
         } else {
-            if (targetH > s.height) { CKResize(s, s.width, targetH); grown = YES; CKSleep(120); CKWaitReadyToPaint(s, deadline); }
+            if (targetH > s.height) { CKResize(s, s.width, targetH); grown = YES; CKSleep(120); CKWaitReadyToPaint(s, deadline); CKWaitForImages(s, 4, deadline); }
             rect.size.height = targetH;
         }
     } else {
@@ -1241,6 +1338,11 @@ static NSDictionary *CKRun(CKSession *s, NSDictionary *req) {
         if (!CKDeleteCookies(s, req[@"delete_cookies"], deadline)) return @{@"ok": @NO, @"error": @"timeout: cookie deletion"};
         resp[@"cookies_deleted"] = @YES;
     }
+    if (req[@"adblock"]) {
+        NSString *shieldError = CKSetShield(s, CKFlag(req, @"adblock", NO));
+        if (shieldError) return @{@"ok": @NO, @"error": shieldError};
+    }
+    if (s.shield && (req[@"navigation"] || req[@"url"] || req[@"html"])) s.shieldHits = 0;
     if (req[@"navigation"]) resp[@"navigation_handled"] = @YES;
     CKSetCookies(s, req[@"cookies"], deadline);
     NSUInteger document = s.documentGeneration;
@@ -1357,6 +1459,7 @@ static NSDictionary *CKRun(CKSession *s, NSDictionary *req) {
     resp[@"url"] = s.web.URL.absoluteString ?: @"";
     resp[@"status"] = @(s.status);
     resp[@"action_results"] = results;
+    if (s.shield) resp[@"ads_removed"] = @(s.shieldHits);
     resp[@"elapsed_ms"] = @((long long)(-start.timeIntervalSinceNow * 1000));
     resp[@"ok"] = error ? @NO : @YES;
     resp[@"error"] = error ?: @"";
