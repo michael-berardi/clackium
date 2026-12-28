@@ -44,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/michael-berardi/clackium/main/insta
 curl -fsSL https://raw.githubusercontent.com/michael-berardi/clackium/main/install.sh | sh -s -- --app
 ```
 
-Build from source (requires Clack 0.10.7+ and Bezel 0.7.5+):
+Build from source (requires Clack 0.10.9+ and Bezel 0.7.7+):
 
 ```sh
 git clone https://github.com/michael-berardi/clackium.git

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.5 — 2026-12-28
+
+- Rebuilt macOS (Apple Silicon) desktop/headless binaries and Windows x86_64 desktop/headless archives cleanly on Bezel 0.7.7 and Clack 0.10.9.
+- Aligned Windows desktop/favicon and macOS WebApp fallback version constants with `0.5.5`.
+
 ## 0.5.4 — 2026-12-28
 
 Multi-site and SPA audit across 65+ live URLs, 345+ CLI checks, and synthetic LinkedIn/SPA/edge-case suites, followed by targeted root-cause fixes across Ad Shield, Smart Dark Mode, the desktop browser, and the headless/WebKit engine.
