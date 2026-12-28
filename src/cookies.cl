@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(not(target_os = "windows"))]
 use std::os::unix::fs::PermissionsExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -390,9 +391,18 @@ impl CookieJar {
                 return p;
             }
         }
-        match std::env::var("HOME") {
-            Ok(h) => format!("{}/.local/share/clackium/cookies.json", h),
-            Err(_) => ".clackium-cookies.json".to_string(),
+        let home = std::env::var("HOME").ok().filter(|v| !v.is_empty())
+            .or_else(|| std::env::var("USERPROFILE").ok().filter(|v| !v.is_empty()));
+        match home {
+            Some(h) => if std::env::consts::OS == "windows" {
+                if let Ok(la) = std::env::var("LOCALAPPDATA") {
+                    if !la.is_empty() { return format!("{}\\Clackium\\cookies.json", la); }
+                }
+                format!("{}\\.local\\share\\clackium\\cookies.json", h)
+            } else {
+                format!("{}/.local/share/clackium/cookies.json", h)
+            },
+            None => ".clackium-cookies.json".to_string(),
         }
     }
 
@@ -718,12 +728,14 @@ fn merge_on_disk(path: &str, updates: &[Cookie], removals: &[Cookie]) -> Result<
 
 /// Exclusive lock file next to the jar; one left behind by a dead process expires.
 fn lock_jar(path: &str) -> Result<String, String> {
-    if let Some((dir, _)) = path.rsplit_once('/') {
+    let dir_opt = path.rfind('/').or_else(|| path.rfind('\\')).map(|i| &path[..i]);
+    if let Some(dir) = dir_opt {
         if !dir.is_empty() && !std::path::Path::new(dir).exists() {
             if let Err(e) = std::fs::create_dir_all(dir) {
                 return Err(format!("cannot create {}: {}", dir, e));
             }
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            #[cfg(not(target_os = "windows"))]
+            { let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)); }
         }
     }
     let lock = format!("{}.lock", path);
@@ -895,8 +907,14 @@ fn json_netscape_and_file_round_trip() {
     let back = CookieJar::load(&path);
     assert_eq!(back.cookies.len(), 1);
     assert!(back.cookies[0].http_only);
-    let mode = std::process::Command::new("ls").arg("-l").arg(&path).output().unwrap();
-    assert!(String::from_utf8_lossy(&mode.stdout).starts_with("-rw-------"));
+    #[cfg(not(target_os = "windows"))]
+    {
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mode = std::process::Command::new("ls").arg("-l").arg(&path).output().unwrap();
+            assert!(String::from_utf8_lossy(&mode.stdout).starts_with("-rw-------"));
+        }
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

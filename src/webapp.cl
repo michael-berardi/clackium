@@ -49,12 +49,22 @@ pub fn safe_app_name(raw: &str) -> String {
     }
 }
 
+fn home_dir() -> String {
+    std::env::var("HOME").ok().filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| std::env::temp_dir().display().to_string())
+}
+
 fn data_dir() -> String {
     if let Ok(d) = std::env::var("CLACKIUM_DATA_DIR") {
         if !d.is_empty() { return d; }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    format!("{}/.local/share/clackium", home)
+    if std::env::consts::OS == "windows" {
+        if let Ok(la) = std::env::var("LOCALAPPDATA") {
+            if !la.is_empty() { return format!("{}\\Clackium", la); }
+        }
+    }
+    format!("{}/.local/share/clackium", home_dir())
 }
 
 fn registry_path() -> String {
@@ -62,18 +72,38 @@ fn registry_path() -> String {
 }
 
 pub fn install_dir() -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    format!("{}/Applications/Clackium Apps", home)
+    if std::env::consts::OS == "windows" {
+        if let Ok(la) = std::env::var("LOCALAPPDATA") {
+            if !la.is_empty() { return format!("{}\\Clackium\\WebApps", la); }
+        }
+        return format!("{}\\Clackium WebApps", home_dir());
+    }
+    format!("{}/Applications/Clackium Apps", home_dir())
 }
 
 pub fn find_desktop_binary() -> Option<String> {
+    let win = std::env::consts::OS == "windows";
     if let Some(exe) = std::env::args().next() {
-        if let Some(idx) = exe.rfind('/') {
-            let sib = format!("{}/clackium-desktop", &exe[..idx]);
-            if std::fs::metadata(&sib).is_ok() {
-                return Some(sib);
+        if let Some(idx) = exe.rfind('/').or_else(|| exe.rfind('\\')) {
+            let names: &[&str] = if win { &["clackium-desktop.exe", "Clackium.exe"] } else { &["clackium-desktop"] };
+            for name in names {
+                let sib = format!("{}/{}", &exe[..idx], name);
+                if std::fs::metadata(&sib).is_ok() {
+                    return Some(sib);
+                }
             }
         }
+    }
+    if win {
+        if let Ok(la) = std::env::var("LOCALAPPDATA") {
+            if !la.is_empty() {
+                for sub in ["Clackium\\Clackium.exe", "Clackium\\clackium-desktop.exe"] {
+                    let p = format!("{}\\{}", la, sub);
+                    if std::fs::metadata(&p).is_ok() { return Some(p); }
+                }
+            }
+        }
+        return None;
     }
     let std_path = "/Applications/Clackium.app/Contents/MacOS/clackium-desktop".to_string();
     if std::fs::metadata(&std_path).is_ok() {
@@ -82,20 +112,63 @@ pub fn find_desktop_binary() -> Option<String> {
     None
 }
 
+fn entry_path(a: &Value) -> Option<&str> {
+    a.get("appPath")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| a.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+}
+
+fn entry_icon(a: &Value) -> Option<&str> {
+    a.get("iconUrl")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| a.get("iconDataUrl").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+}
+
+/// Synchronizes CLI (`appPath`/`iconUrl`) and Windows Desktop (`path`/`iconDataUrl`)
+/// aliases while preserving every field on the entry losslessly.
+fn normalize_registry_entry(mut v: Value) -> Value {
+    if let Some(obj) = v.as_object_mut() {
+        let app_path = obj.get("appPath").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let path = obj.get("path").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let canonical_path = if !app_path.is_empty() { app_path.clone() } else { path.clone() };
+        if !canonical_path.is_empty() {
+            if app_path.is_empty() {
+                obj.insert("appPath".to_string(), Value::String(canonical_path.clone()));
+            }
+            if path.is_empty() {
+                obj.insert("path".to_string(), Value::String(canonical_path));
+            }
+        }
+
+        let icon_url = obj.get("iconUrl").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let icon_data = obj.get("iconDataUrl").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if icon_url.is_empty() && !icon_data.is_empty() {
+            obj.insert("iconUrl".to_string(), Value::String(icon_data.clone()));
+        }
+        if icon_data.is_empty() && !icon_url.is_empty() {
+            obj.insert("iconDataUrl".to_string(), Value::String(icon_url));
+        }
+    }
+    v
+}
+
 fn load_registry() -> Vec<Value> {
     let raw = std::fs::read_to_string(&registry_path()).unwrap_or_default();
     if raw.is_empty() {
         return Vec::new();
     }
     match serde_json::from_str::<Value>(&raw) {
-        Ok(Value::Array(arr)) => arr,
+        Ok(Value::Array(arr)) => arr.into_iter().map(normalize_registry_entry).collect(),
         _ => Vec::new(),
     }
 }
 
 fn save_registry(apps: &[Value]) -> Result<(), String> {
     let _ = std::fs::create_dir_all(&data_dir());
-    let text = serde_json::to_string_pretty(&Value::Array(apps.to_vec()))
+    let normalized: Vec<Value> = apps.iter().cloned().map(normalize_registry_entry).collect();
+    let text = serde_json::to_string_pretty(&Value::Array(normalized))
         .map_err(|e| format!("encode webapps.json: {}", e))?;
     std::fs::write(&registry_path(), text).map_err(|e| format!("write webapps.json: {}", e))
 }
@@ -535,10 +608,12 @@ pub fn run_webapp_cli(args: &[String]) -> i32 {
             let apps = load_registry();
             let mut active: Vec<Value> = Vec::new();
             for a in apps {
-                if let Some(p) = a.get("appPath").and_then(|v| v.as_str()) {
+                if let Some(p) = entry_path(&a) {
                     if std::fs::metadata(p).is_ok() {
                         active.push(a);
                     }
+                } else if std::env::consts::OS == "windows" && !a.get("url").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+                    active.push(a);
                 }
             }
             if has_flag(rest, "--json") {
@@ -549,7 +624,7 @@ pub fn run_webapp_cli(args: &[String]) -> i32 {
                 for a in &active {
                     let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
                     let url = a.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                    let path = a.get("appPath").and_then(|v| v.as_str()).unwrap_or("");
+                    let path = entry_path(a).unwrap_or("");
                     println!("{} — {} ({})", name, url, path);
                 }
             }
@@ -589,6 +664,54 @@ pub fn run_webapp_cli(args: &[String]) -> i32 {
             let mut slug = slugify(&info.name);
             let dir = install_dir();
             let _ = std::fs::create_dir_all(&dir);
+            if std::env::consts::OS == "windows" {
+                let app_dir = format!("{}\\{}", dir, slug);
+                if let Err(e) = std::fs::create_dir_all(&app_dir) {
+                    eprintln!("error: cannot create web app folder: {}", e);
+                    return 1;
+                }
+                let launcher = format!("{}\\{}.cmd", app_dir, info.name);
+                let cfg_path = format!("{}\\webapp.json", app_dir);
+                let mut list = load_registry();
+                let existing_icon_data = list.iter()
+                    .find(|e| e.get("id").and_then(|v| v.as_str()) == Some(slug.as_str()))
+                    .and_then(|e| e.get("iconDataUrl").and_then(|v| v.as_str()))
+                    .unwrap_or("")
+                    .to_string();
+                let icon_url = info.icon_urls.first().cloned().unwrap_or_default();
+                let icon_data_url = if !existing_icon_data.is_empty() && existing_icon_data.starts_with("data:") {
+                    existing_icon_data
+                } else {
+                    icon_url.clone()
+                };
+                let cfg = json!({
+                    "id": slug,
+                    "name": info.name,
+                    "url": info.url,
+                    "scope": info.scope,
+                    "host": info.host,
+                    "iconUrl": if !icon_url.is_empty() { icon_url } else { icon_data_url.clone() },
+                    "iconDataUrl": icon_data_url,
+                    "themeColor": info.theme_color,
+                    "clackiumVersion": crate::VERSION,
+                    "engine": "bezel",
+                    "appPath": app_dir,
+                    "path": app_dir
+                });
+                let _ = std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap_or_default());
+                let _ = std::fs::write(&launcher, format!("@echo off\r\nstart \"\" \"{}\" \"{}\"\r\n", desktop_bin, info.url));
+                list.retain(|e| {
+                    e.get("id").and_then(|v| v.as_str()) != Some(slug.as_str()) &&
+                    entry_path(e) != Some(app_dir.as_str())
+                });
+                list.push(cfg.clone());
+                let _ = save_registry(&list);
+                if has_flag(rest, "--open") {
+                    let _ = std::process::Command::new("cmd.exe").args(["/C", &launcher]).status();
+                }
+                println!("{}", serde_json::to_string_pretty(&cfg).unwrap_or_default());
+                return 0;
+            }
             let mut app_path = format!("{}/{}.app", dir, info.name);
             if let Ok(old_raw) = std::fs::read_to_string(format!("{}/Contents/Resources/webapp.json", app_path)) {
                 if let Ok(old_v) = serde_json::from_str::<Value>(&old_raw) {
@@ -690,7 +813,7 @@ pub fn run_webapp_cli(args: &[String]) -> i32 {
             let mut list = load_registry();
             list.retain(|e| {
                 e.get("id").and_then(|v| v.as_str()) != Some(slug.as_str()) &&
-                e.get("appPath").and_then(|v| v.as_str()) != Some(app_path.as_str())
+                entry_path(e) != Some(app_path.as_str())
             });
             list.push(cfg.clone());
             let _ = save_registry(&list);
@@ -717,7 +840,21 @@ pub fn run_webapp_cli(args: &[String]) -> i32 {
                 let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
                 let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
                 if id == target || name == target {
-                    if let Some(p) = a.get("appPath").and_then(|v| v.as_str()) {
+                    if std::env::consts::OS == "windows" {
+                        let url = a.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                        let ok = if !url.is_empty() {
+                            if let Some(bin) = find_desktop_binary() {
+                                std::process::Command::new(&bin).arg(url).spawn().is_ok()
+                            } else {
+                                false
+                            }
+                        } else if let Some(p) = entry_path(&a) {
+                            std::process::Command::new("cmd.exe").args(["/C", "start", "", p]).spawn().is_ok()
+                        } else {
+                            false
+                        };
+                        return if ok { 0 } else { 1 };
+                    } else if let Some(p) = entry_path(&a) {
                         let ok = std::process::Command::new("/usr/bin/open")
                             .args(["-a", p])
                             .status()
@@ -739,7 +876,7 @@ pub fn run_webapp_cli(args: &[String]) -> i32 {
             let mut list = load_registry();
             let mut match_idx: Option<usize> = list.iter().position(|a| {
                 let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-                let path = a.get("appPath").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                let path = entry_path(a).unwrap_or("").to_lowercase();
                 id == target || path == target
             });
             if match_idx.is_none() {
@@ -756,8 +893,14 @@ pub fn run_webapp_cli(args: &[String]) -> i32 {
             let mut removed = false;
             if let Some(idx) = match_idx {
                 let a = list.remove(idx);
-                if let Some(p) = a.get("appPath").and_then(|v| v.as_str()) {
-                    let _ = std::fs::remove_dir_all(p);
+                if let Some(p) = entry_path(&a) {
+                    if let Ok(meta) = std::fs::metadata(p) {
+                        if meta.is_dir() {
+                            let _ = std::fs::remove_dir_all(p);
+                        } else {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
                 }
                 removed = true;
             }
@@ -781,7 +924,7 @@ pub fn run_webapp_cli(args: &[String]) -> i32 {
             let mut count = 0;
             for a in load_registry() {
                 let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("app");
-                let ap = a.get("appPath").and_then(|v| v.as_str()).unwrap_or("");
+                let ap = entry_path(&a).unwrap_or("");
                 if ap.is_empty() || std::fs::metadata(ap).is_err() { continue; }
                 let dst = format!("{}/Contents/MacOS/clackium-webapp-{}", ap, id);
                 let _ = std::fs::remove_file(&dst);
@@ -831,4 +974,37 @@ fn webapp_xml_escape_and_same_origin_block_injection() {
     assert!(!same_origin_http_url("https://app.example.com/home", "https://other.example.com/start"));
     assert!(!same_origin_http_url("https://app.example.com/home", "file:///etc/passwd"));
     assert!(!same_origin_http_url("https://app.example.com/home", "javascript:alert(1)"));
+}
+
+#[test]
+fn webapp_registry_normalizes_cli_and_desktop_aliases() {
+    let desktop_entry = json!({
+        "id": "docs",
+        "name": "Docs",
+        "url": "https://docs.example.com",
+        "path": "C:\\Users\\demo\\Desktop\\Docs.lnk",
+        "iconDataUrl": "data:image/png;base64,AAAA",
+        "customField": true
+    });
+    let norm_d = normalize_registry_entry(desktop_entry);
+    assert_eq!(entry_path(&norm_d), Some("C:\\Users\\demo\\Desktop\\Docs.lnk"));
+    assert_eq!(norm_d["appPath"].as_str(), Some("C:\\Users\\demo\\Desktop\\Docs.lnk"));
+    assert_eq!(norm_d["path"].as_str(), Some("C:\\Users\\demo\\Desktop\\Docs.lnk"));
+    assert_eq!(entry_icon(&norm_d), Some("data:image/png;base64,AAAA"));
+    assert_eq!(norm_d["iconUrl"].as_str(), Some("data:image/png;base64,AAAA"));
+    assert_eq!(norm_d["iconDataUrl"].as_str(), Some("data:image/png;base64,AAAA"));
+    assert_eq!(norm_d["customField"].as_bool(), Some(true));
+
+    let cli_entry = json!({
+        "id": "mail",
+        "name": "Mail",
+        "url": "https://mail.example.com",
+        "appPath": "C:\\Users\\demo\\Clackium Apps\\mail",
+        "iconUrl": "https://mail.example.com/icon.png"
+    });
+    let norm_c = normalize_registry_entry(cli_entry);
+    assert_eq!(entry_path(&norm_c), Some("C:\\Users\\demo\\Clackium Apps\\mail"));
+    assert_eq!(norm_c["path"].as_str(), Some("C:\\Users\\demo\\Clackium Apps\\mail"));
+    assert_eq!(norm_c["iconDataUrl"].as_str(), Some("https://mail.example.com/icon.png"));
+    assert_eq!(entry_icon(&norm_c), Some("https://mail.example.com/icon.png"));
 }

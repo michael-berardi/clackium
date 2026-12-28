@@ -1,6 +1,6 @@
 [app]
 name = "Clackium"
-version = "0.4.0"
+version = "0.5.0"
 web = "web"
 
 [window]
@@ -40,17 +40,27 @@ capabilities = [
 csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; font-src 'self' data:; object-src 'none'"
 
 [native]
-c_sources = [
+macos_c_sources = [
     "native/clackium_shield.m",
     "native/clackium_darkmode.m",
     "native/clackium_webapps.m",
     "native/clackium_passkeys.m",
     "native/clackium_updater.m",
     "native/clackium_favicons.m",
+    "native/clackium_metal.m",
     "native/clackium_bezel.m"
 ]
-macos_frameworks = ["Cocoa", "WebKit", "JavaScriptCore", "QuartzCore", "CoreImage", "Security", "CoreFoundation", "AuthenticationServices", "LocalAuthentication"]
-link_libs = ["sqlite3"]
+macos_frameworks = ["Cocoa", "WebKit", "JavaScriptCore", "QuartzCore", "CoreImage", "Metal", "VideoToolbox", "CoreMedia", "ImageIO", "UniformTypeIdentifiers", "Security", "CoreFoundation", "AuthenticationServices", "LocalAuthentication"]
+macos_link_libs = ["sqlite3"]
+windows_c_sources = [
+    "native/windows/clackium_shield_win.c",
+    "native/windows/clackium_darkmode_win.c",
+    "native/windows/clackium_favicons_win.c",
+    "native/windows/clackium_updater_win.c",
+    "native/windows/clackium_webapps_win.c",
+    "native/windows/clackium_bezel_win.c"
+]
+windows_link_libs = ["winhttp", "ole32", "oleaut32", "shlwapi", "shell32", "uuid", "advapi32", "bcrypt", "dwmapi", "gdi32", "user32"]
 
 [updates]
 repo = "michael-berardi/clackium"

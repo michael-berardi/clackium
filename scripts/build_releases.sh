@@ -85,7 +85,27 @@ if [ "$OS" = "macos" ] && [ -x "$ROOT/scripts/bundle_macos_app.sh" ]; then
     rm -rf "$STAGE_APP"
 fi
 
+if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+    echo "==> Cross-compiling Windows x86_64 CLI & Desktop"
+    clack build --target x86_64-pc-windows-gnu --release -o "$DIST/clackium-x64.exe" .
+    bezel build --target x86_64-pc-windows-gnu --release --no-bundle -o "$DIST/Clackium-win-x64.exe" desktop
+    STAGE_WIN_CLI="$DIST/stage-win-cli"
+    mkdir -p "$STAGE_WIN_CLI"
+    cp "$DIST/clackium-x64.exe" "$STAGE_WIN_CLI/clackium.exe"
+    cp LICENSE PRIVACY.md README.md "$STAGE_WIN_CLI/"
+    cp -R chrome-bridge "$STAGE_WIN_CLI/chrome-bridge"
+    (cd "$STAGE_WIN_CLI" && COPYFILE_DISABLE=1 ditto -c -k . "$DIST/clackium-${VERSION}-windows-x86_64.zip")
+    rm -rf "$STAGE_WIN_CLI"
+    STAGE_WIN_APP="$DIST/stage-win-app"
+    mkdir -p "$STAGE_WIN_APP"
+    cp "$DIST/Clackium-win-x64.exe" "$STAGE_WIN_APP/Clackium.exe"
+    cp "$DIST/clackium-x64.exe" "$STAGE_WIN_APP/clackium.exe"
+    cp LICENSE PRIVACY.md README.md "$STAGE_WIN_APP/"
+    (cd "$STAGE_WIN_APP" && COPYFILE_DISABLE=1 ditto -c -k . "$DIST/Clackium-${VERSION}-windows-x86_64.zip")
+    rm -rf "$STAGE_WIN_APP"
+fi
+
 echo "==> Generating SHA256SUMS"
-(cd "$DIST" && shasum -a 256 clackium-headless-*.tar.gz Clackium-*.zip 2>/dev/null > SHA256SUMS || shasum -a 256 clackium-headless-*.tar.gz > SHA256SUMS)
+(cd "$DIST" && shasum -a 256 clackium-headless-*.tar.gz clackium-*-windows-*.zip Clackium-*.zip 2>/dev/null > SHA256SUMS || shasum -a 256 clackium-headless-*.tar.gz > SHA256SUMS)
 cat "$DIST/SHA256SUMS"
 echo "==> Release artifacts ready in $DIST"

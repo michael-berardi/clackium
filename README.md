@@ -1,25 +1,25 @@
 # Clackium
 
-A minimalist native macOS browser and headless agent engine — together in 2.4 MB.
+A minimalist native macOS browser and headless agent engine — together in 2.6 MB.
 
-**625× smaller than Chrome** (2.4 MB vs. 1.5 GB). **2.6× faster cold screenshots** (461 ms vs. 1,184 ms) using **56% less RAM** (29.7 MiB vs. 67.2 MiB). **~1,600 pages/sec** pure-Clack crawler. One-click standalone Web Apps with zero Chromium.
+**575× smaller than Chrome** (2.6 MB vs. 1.5 GB). **1.9× faster cold screenshots** (324 ms vs. 620 ms) using **53% less RAM** (30.1 MiB vs. 64.3 MiB). **65 ms warm session shots** and **~2,270 pages/sec** pure-Clack crawling. Native macOS and Windows desktop apps with zero Chromium.
 
 [Website](https://paretocybernetics.com/projects/clackium/) · [Benchmarks](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Chrome Bridge](docs/CHROME_BRIDGE.md) · [CDP & WebDriver](docs/CDP.md) · [MCP Tools](docs/MCP.md) · [Releases](https://github.com/michael-berardi/clackium/releases)
 
-Automated QA, site crawls, and AI agents normally burn 1.5 GB of disk and hundreds of megabytes of RAM on headless Chrome — and still cannot access your signed-in sessions. Clackium replaces both with a **1.0 MB Liquid Glass desktop browser** powered by [Bezel](https://github.com/michael-berardi/bezel) and a **1.4 MB headless binary** written in [Clack](https://github.com/michael-berardi/clack), combining offscreen native WebKit rendering with a pure-Clack HTML5/CSS4 extraction engine.
+Automated QA, site crawls, and AI agents normally burn 1.5 GB of disk and hundreds of megabytes of RAM on headless Chrome — and still cannot access your signed-in sessions. Clackium replaces both with a **1.2 MB Liquid Glass desktop browser** powered by [Bezel](https://github.com/michael-berardi/bezel) and a **1.4 MB headless binary** written in [Clack](https://github.com/michael-berardi/clack), combining offscreen native WebKit rendering with a pure-Clack HTML5/CSS4 extraction engine.
 
 ## Benchmarks: Clackium vs. Stock Headless Chrome
 
-Measured on Apple silicon (December 27, 2026) via `bench/run_bench.sh` against stock Google Chrome (`--headless=new`, local fixtures, median of 5 runs):
+Measured on Apple silicon (December 28, 2026) via `bench/run_bench.sh` against stock Google Chrome (`--headless=new`, local fixtures, median of 5 runs):
 
-| Workload | Clackium 0.4.0 | Headless Chrome | Advantage |
+| Workload | Clackium 0.5.0 | Headless Chrome | Advantage |
 |---|---:|---:|---:|
-| Size on disk | **2.4 MB** (1.4 MB CLI + 1.0 MB UI) | 1.5 GB | **625× smaller** |
-| Cold 1280×720 PNG (JS on) | **461 ms** (29.7 MiB) | 1,184 ms (67.2 MiB) | **2.6× faster, 56% less RAM** |
-| Single-page HTML (JS on) | **381 ms** (28.6 MiB) | 701 ms (59.0 MiB) | **1.8× faster, 52% less RAM** |
-| Warm session screenshot | **103 ms** | — | Persistent offscreen session |
-| Fast Markdown (no JS) | **29 ms** (13.1 MiB) | — | Pure-Clack HTML5/CSS4 |
-| 200-page crawl (8 workers) | **124 ms** (21.0 MiB) | — | ~1,600 pages/sec |
+| Size on disk | **2.6 MB** (1.4 MB CLI + 1.2 MB UI) | 1.5 GB | **575× smaller** |
+| Cold 1280×720 PNG (JS on) | **324 ms** (30.1 MiB) | 620 ms (64.3 MiB) | **1.9× faster, 53% less RAM** |
+| Single-page HTML (JS on) | **283 ms** (28.7 MiB) | 546 ms (59.9 MiB) | **1.9× faster, 52% less RAM** |
+| Warm session screenshot | **65 ms** | — | Persistent offscreen session |
+| Fast Markdown (no JS) | **25 ms** (13.5 MiB) | — | Pure-Clack HTML5/CSS4 |
+| 200-page crawl (8 workers) | **88 ms** (21.3 MiB) | — | ~2,270 pages/sec |
 
 [Full benchmarks and reproduction script](docs/BENCHMARKS.md)
 
@@ -34,7 +34,7 @@ Measured on Apple silicon (December 27, 2026) via `bench/run_bench.sh` against s
 
 ## Install
 
-Prebuilt macOS Apple silicon binaries are Developer ID signed, notarized, and SHA-256 verified. On Linux and Intel Macs, build from source below.
+Prebuilt macOS Apple silicon binaries are Developer ID signed, notarized, and SHA-256 verified, alongside prebuilt Windows x86_64 CLI and Desktop archives on GitHub Releases. On Linux and Intel Macs, build from source below.
 
 ```sh
 # Headless CLI (~1.2 MB download)
@@ -44,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/michael-berardi/clackium/main/insta
 curl -fsSL https://raw.githubusercontent.com/michael-berardi/clackium/main/install.sh | sh -s -- --app
 ```
 
-Build from source (requires Clack 0.10.7+ and Bezel 0.7.4+):
+Build from source (requires Clack 0.10.7+ and Bezel 0.7.5+):
 
 ```sh
 git clone https://github.com/michael-berardi/clackium.git

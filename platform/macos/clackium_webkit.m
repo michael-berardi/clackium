@@ -3,14 +3,34 @@
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 #import <JavaScriptCore/JavaScriptCore.h>
+#import <ImageIO/ImageIO.h>
 #define CK_WANT_PAGE_SCRIPTS
 #include "clackium_platform.h"
+#include <dlfcn.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
 static const NSUInteger CKMaxLog = 2000;
+static const NSUInteger CKMaxLogBytes = 2 * 1024 * 1024;       /* 2 MiB per log buffer */
+static const NSUInteger CKMaxLogMsgBytes = 16384;              /* 16 KiB single message cap */
 static const double CKMaxPagePoints = 16000;
 static const double CKMaxTiledPagePoints = 48000;
+static const double CKMaxTilePixels = 8388608.0;               /* 8 MiP (~32 MiB RGBA8) max per tile */
+static const double CKMaxFullPagePixels = 33554432.0;          /* 32 MiP (~128 MiB RGBA8) max full-page output */
+
+typedef CGImageRef (*CKMetalDownscaleFn)(CGImageRef src, size_t dstW, size_t dstH);
+static CGImageRef CKTryMetalDownscale(CGImageRef src, size_t dstW, size_t dstH) {
+    if (!src || dstW == 0 || dstH == 0) return NULL;
+    size_t sw = CGImageGetWidth(src), sh = CGImageGetHeight(src);
+    if ((uint64_t)sw * (uint64_t)sh < 1000000ULL) return NULL;
+    static CKMetalDownscaleFn fn = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fn = (CKMetalDownscaleFn)dlsym(RTLD_DEFAULT, "CKMetalDownscaleCGImage");
+    });
+    return fn ? fn(src, dstW, dstH) : NULL;
+}
 
 #pragma mark - JSON and run loop
 
@@ -50,11 +70,14 @@ static void CKSpin(NSTimeInterval s) {
     }
 }
 static BOOL CKPump(NSDate *deadline, BOOL (^ready)(void)) {
+    NSTimeInterval slice = 0.002;
     while (!ready()) {
-        if (deadline.timeIntervalSinceNow <= 0) return NO;
+        NSTimeInterval rem = deadline.timeIntervalSinceNow;
+        if (rem <= 0) return NO;
         CKPumping++;
-        CKSpin(0.005);
+        CKSpin(MIN(slice, rem));
         CKPumping--;
+        if (slice < 0.050) slice = MIN(0.050, slice * 1.6);
     }
     return YES;
 }
@@ -70,10 +93,13 @@ static void CKSleep(double ms) {
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSMutableArray *console;
 @property (nonatomic, strong) NSMutableArray *network;
+@property (nonatomic, assign) NSUInteger consoleBytes;
+@property (nonatomic, assign) NSUInteger networkBytes;
 @property (nonatomic, strong) WKNavigation *pending;
 @property (nonatomic, copy) NSString *navError;
 @property (nonatomic, assign) BOOL navDone;
 @property (nonatomic, assign) BOOL navCommitted, navSalvaged, allowFileNav;
+@property (nonatomic, assign) BOOL persistent, parked, userPausedMedia;
 @property (nonatomic, assign) NSInteger status;
 @property (nonatomic, assign) double width, height, dpr, timeoutMs;
 @end
@@ -127,13 +153,29 @@ static void CKSleep(double ms) {
     return nil;
 }
 - (void)userContentController:(WKUserContentController *)u didReceiveScriptMessage:(WKScriptMessage *)m {
-    NSDictionary *d = CKDecode(m.body);
+    (void)u;
+    if (![m.body isKindOfClass:[NSString class]]) return;
+    NSString *raw = (NSString *)m.body;
+    NSUInteger msgBytes = [raw lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    if (msgBytes == 0 || msgBytes > CKMaxLogMsgBytes) return;
+    BOOL isConsole = [raw containsString:@"\"k\":\"console\""] || [raw containsString:@"\"k\": \"console\""];
+    if (isConsole) {
+        if (self.console.count >= CKMaxLog || self.consoleBytes + msgBytes > CKMaxLogBytes) return;
+    } else {
+        if (self.network.count >= CKMaxLog || self.networkBytes + msgBytes > CKMaxLogBytes) return;
+    }
+    NSDictionary *d = CKDecode(raw);
     if (![d isKindOfClass:[NSDictionary class]]) return;
-    NSMutableDictionary *entry = [d mutableCopy];
     NSString *kind = CKStr(d, @"k");
+    BOOL consoleKind = [kind isEqualToString:@"console"];
+    NSMutableArray *log = consoleKind ? self.console : self.network;
+    NSUInteger curBytes = consoleKind ? self.consoleBytes : self.networkBytes;
+    if (log.count >= CKMaxLog || curBytes + msgBytes > CKMaxLogBytes) return;
+    NSMutableDictionary *entry = [d mutableCopy];
     [entry removeObjectForKey:@"k"];
-    NSMutableArray *log = [kind isEqualToString:@"console"] ? self.console : self.network;
-    if (log.count < CKMaxLog) [log addObject:entry];
+    [log addObject:entry];
+    if (consoleKind) self.consoleBytes += msgBytes;
+    else self.networkBytes += msgBytes;
 }
 @end
 
@@ -163,21 +205,79 @@ static BOOL CKMute(WKWebView *web) {
     return YES;
 }
 
+static double CKEffectiveScale(CKSession *s) {
+    double backing = s.window.backingScaleFactor > 0 ? s.window.backingScaleFactor : 1.0;
+    return MAX(MAX(s.dpr, backing), 1.0);
+}
+
+static double CKMaxHeightForBudget(double width, double scale, double maxPixels, double maxPts) {
+    double denom = MAX(1.0, width * scale * scale);
+    double h = floor(maxPixels / denom);
+    return MAX(1.0, MIN(maxPts, h));
+}
+
 static void CKResize(CKSession *s, double w, double h) {
-    [s.window setContentSize:NSMakeSize(w, h)];
-    s.web.frame = NSMakeRect(0, 0, w, h);
+    double cw = MIN(MAX(w, 1.0), 8192.0);
+    double maxH = CKMaxHeightForBudget(cw, CKEffectiveScale(s), CKMaxTilePixels, CKMaxPagePoints);
+    double ch = MIN(MAX(h, 1.0), maxH);
+    [s.window setContentSize:NSMakeSize(cw, ch)];
+    s.web.frame = NSMakeRect(0, 0, cw, ch);
 }
 
 static void CKApplyViewport(CKSession *s, NSDictionary *req) {
     double w = MIN(MAX(CKNum(req, @"width", s.width), 1), 8192);
-    double h = MIN(MAX(CKNum(req, @"height", s.height), 1), 8192);
     double dpr = MIN(MAX(CKNum(req, @"dpr", s.dpr), 0.5), 4);
+    double scale = MAX(MAX(dpr, s.window.backingScaleFactor > 0 ? s.window.backingScaleFactor : 1.0), 1.0);
+    double maxH = CKMaxHeightForBudget(w, scale, CKMaxTilePixels, 8192.0);
+    double h = MIN(MAX(CKNum(req, @"height", s.height), 1), maxH);
+    if (dpr != s.dpr) {
+        s.dpr = dpr;
+        CKPrivateDouble(s.web, @"_setOverrideDeviceScaleFactor:", dpr);
+    }
     if (w != s.width || h != s.height) CKResize(s, w, h);
-    if (dpr != s.dpr) CKPrivateDouble(s.web, @"_setOverrideDeviceScaleFactor:", dpr);
-    s.width = w; s.height = h; s.dpr = dpr;
+    s.width = w; s.height = h;
     s.timeoutMs = MAX(CKNum(req, @"timeout_ms", s.timeoutMs), 1);
     NSString *ua = CKStr(req, @"user_agent");
     if (ua.length) s.web.customUserAgent = ua;
+}
+
+static void CKDestroy(CKSession *s) {
+    if (!s) return;
+    [s.web stopLoading];
+    [s.web.configuration.userContentController removeScriptMessageHandlerForName:@"ck"];
+    s.web.navigationDelegate = nil;
+    s.web.UIDelegate = nil;
+    [s.web removeFromSuperview];
+    [s.window close];
+    s.web = nil;
+    s.window = nil;
+    CKSpin(0.001);
+}
+
+static void CKParkSession(CKSession *s) {
+    if (!s || !s.persistent || s.parked || !s.web) return;
+    s.parked = YES;
+    if (@available(macOS 14.0, *)) {
+        s.web.configuration.preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicySuspend;
+    }
+    if (@available(macOS 12.0, *)) {
+        [s.web setAllMediaPlaybackSuspended:YES completionHandler:nil];
+    }
+}
+
+static void CKUnparkSession(CKSession *s, NSDictionary *req) {
+    if (!s || !s.parked || !s.web) return;
+    s.parked = NO;
+    if (@available(macOS 14.0, *)) {
+        s.web.configuration.preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicyNone;
+    }
+    if (@available(macOS 12.0, *)) {
+        if (CKFlag(req, @"pause_media", NO)) s.userPausedMedia = YES;
+        else if (CKFlag(req, @"resume_media", NO)) s.userPausedMedia = NO;
+        if (!s.userPausedMedia) {
+            [s.web setAllMediaPlaybackSuspended:NO completionHandler:nil];
+        }
+    }
 }
 
 static CKSession *CKCreate(void) {
@@ -207,22 +307,12 @@ static CKSession *CKCreate(void) {
     CKPrivateDouble(s.web, @"_setOverrideDeviceScaleFactor:", s.dpr);
     if (!ck_sound_wanted() && !CKMute(s.web)) {
         fputs("clackium: this WebKit cannot mute a page; refusing to open one that could be heard (--sound allows it)\n", stderr);
+        /* Clean up script message handler and delegates to prevent retain cycle on failure. */
+        CKDestroy(s);
         return nil;
     }
     [s.window.contentView addSubview:s.web];
     return s;
-}
-
-static void CKDestroy(CKSession *s) {
-    [s.web stopLoading];
-    [s.web.configuration.userContentController removeScriptMessageHandlerForName:@"ck"];
-    s.web.navigationDelegate = nil;
-    s.web.UIDelegate = nil;
-    [s.web removeFromSuperview];
-    [s.window close];
-    s.web = nil;
-    s.window = nil;
-    CKSpin(0.001);
 }
 
 #pragma mark - JavaScript
@@ -261,11 +351,59 @@ static id CKHelper(CKSession *s, NSString *expr, NSDictionary *args, NSDate *dea
     return CKWithHelpers(s, [@"__h." stringByAppendingString:expr], args, deadline, err);
 }
 static BOOL CKWaitSelector(CKSession *s, NSString *target, NSDate *deadline) {
+    NSString *waitBody =
+        @"if (!window.__ckh) return 'no_helpers';"
+        @"const __h = window.__ckh;"
+        @"if (__h.exists(t)) return 'found';"
+        @"const ms = Math.max(0, Math.floor(timeoutMs));"
+        @"if (ms <= 0) return 'timeout';"
+        @"return await new Promise((resolve) => {"
+        @"  let settled = false, mo = null, timer = 0, poll = 0;"
+        @"  const finish = (v) => {"
+        @"    if (settled) return; settled = true;"
+        @"    if (mo) { try { mo.disconnect(); } catch (e) {} mo = null; }"
+        @"    if (timer) { clearTimeout(timer); timer = 0; }"
+        @"    if (poll) { clearInterval(poll); poll = 0; }"
+        @"    window.removeEventListener('pagehide', onNav);"
+        @"    window.removeEventListener('beforeunload', onNav);"
+        @"    resolve(v);"
+        @"  };"
+        @"  const onNav = () => finish('nav');"
+        @"  const check = () => { try { if (__h.exists(t)) finish('found'); } catch (e) {} };"
+        @"  window.addEventListener('pagehide', onNav, { once: true });"
+        @"  window.addEventListener('beforeunload', onNav, { once: true });"
+        @"  try {"
+        @"    const root = document.documentElement || document;"
+        @"    mo = new MutationObserver(check);"
+        @"    mo.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });"
+        @"  } catch (e) { finish('timeout'); return; }"
+        @"  poll = setInterval(check, 100);"
+        @"  timer = setTimeout(() => { check(); finish('timeout'); }, ms);"
+        @"  check();"
+        @"});";
+
     for (;;) {
-        id r = CKHelper(s, @"exists(t)", @{@"t": target}, deadline, NULL);
-        if ([r isKindOfClass:[NSNumber class]] && [r boolValue]) return YES;
+        NSTimeInterval rem = deadline.timeIntervalSinceNow;
+        if (rem <= 0) return NO;
+        NSString *err = nil;
+        id raw = CKCallRaw(s, waitBody, @{@"t": target, @"timeoutMs": @(rem * 1000.0)}, WKContentWorld.defaultClientWorld, deadline, &err);
+        if ([raw isKindOfClass:[NSString class]]) {
+            if ([raw isEqualToString:@"found"]) return YES;
+            if ([raw isEqualToString:@"timeout"]) return NO;
+            if ([raw isEqualToString:@"no_helpers"]) {
+                NSString *inject = [NSString stringWithFormat:@"%s\nreturn 1;", CK_JS_HELPERS];
+                CKCallRaw(s, inject, @{}, WKContentWorld.defaultClientWorld, deadline, NULL);
+                continue;
+            }
+            if ([raw isEqualToString:@"nav"]) {
+                CKPump(deadline, ^BOOL { return !s.web.loading; });
+                continue;
+            }
+        }
+        /* If navigation tore down the JS context mid-wait, wait for load to settle and re-attach observer. */
         if (deadline.timeIntervalSinceNow <= 0) return NO;
-        CKSleep(25);
+        CKPump(deadline, ^BOOL { return !s.web.loading; });
+        CKSleep(MIN(40.0, MAX(0.0, deadline.timeIntervalSinceNow * 1000.0)));
     }
 }
 static int js_syntax_ok(const char *script) {
@@ -376,19 +514,29 @@ static NSArray *CKCookieJSON(NSArray<NSHTTPCookie *> *cookies) {
 static BOOL CKWaitIdle(CKSession *s, NSDate *deadline) {
     NSDate *quietSince = [NSDate date];
     double last = -1;
+    double sleepMs = 25.0;
     while (deadline.timeIntervalSinceNow > 0) {
         /* The counter lives in the page world and state() in ours: ask both at once. */
         __block id busy = nil;
         [s.web callAsyncJavaScript:@"return window.__ckNet ? (window.__ckNet.activeCount ? window.__ckNet.activeCount() : window.__ckNet.inflight) : 0;" arguments:@{} inFrame:nil
-                    inContentWorld:WKContentWorld.pageWorld completionHandler:^(id r, NSError *e) { busy = r ?: @0; CKWake(); }];
+                    inContentWorld:WKContentWorld.pageWorld completionHandler:^(id r, NSError *e) { (void)e; busy = r ?: @0; CKWake(); }];
         NSDictionary *st = CKHelper(s, @"state()", @{}, deadline, NULL);
         CKPump(deadline, ^BOOL { return busy != nil; });
         id inflight = busy;
         double count = [st isKindOfClass:[NSDictionary class]] ? CKNum(st, @"resources", 0) : 0;
-        if (count != last || [inflight doubleValue] > 0 || s.web.loading) quietSince = [NSDate date];
+        BOOL active = (count != last || [inflight doubleValue] > 0 || s.web.loading);
+        if (active) {
+            quietSince = [NSDate date];
+            sleepMs = MIN(100.0, sleepMs * 1.4);
+        } else {
+            sleepMs = 40.0;
+        }
         last = count;
-        if (-quietSince.timeIntervalSinceNow >= 0.5) return YES;
-        CKSleep(25);
+        double quietSec = -quietSince.timeIntervalSinceNow;
+        if (quietSec >= 0.5) return YES;
+        double toQuietMs = (0.5 - quietSec) * 1000.0 + 5.0;
+        double waitMs = active ? sleepMs : MIN(sleepMs, toQuietMs);
+        CKSleep(MIN(waitMs, MAX(0.0, deadline.timeIntervalSinceNow * 1000.0)));
     }
     return NO;
 }
@@ -403,6 +551,8 @@ static NSString *CKNavigate(CKSession *s, NSDictionary *req, NSDate *deadline) {
 
     [s.console removeAllObjects];
     [s.network removeAllObjects];
+    s.consoleBytes = 0;
+    s.networkBytes = 0;
     s.navDone = NO;
     s.navCommitted = NO;
     s.navError = nil;
@@ -502,11 +652,24 @@ static void CKWaitReadyToPaint(CKSession *s, NSDate *deadline) {
     CKWithHelpers(s, @"await __h.readyToPaint(ms)", @{@"ms": @(capMs)}, paintDeadline, NULL);
 }
 
+static CGColorSpaceRef CKCaptureColorSpace(void) {
+    static CGColorSpaceRef cs = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+    });
+    return cs;
+}
+
 static NSImage *CKSnapshotImage(CKSession *s, NSRect rect, NSDate *deadline, NSString **err) {
-    double scale = s.window.backingScaleFactor > 0 ? s.window.backingScaleFactor : 1;
+    /* Enforce 8 MiP tile ceiling BEFORE asking WebKit to allocate a snapshot backing store. */
+    double backing = s.window.backingScaleFactor > 0 ? s.window.backingScaleFactor : 1.0;
+    double maxTileH = CKMaxHeightForBudget(MAX(1.0, rect.size.width), MAX(s.dpr, backing), CKMaxTilePixels, CKMaxPagePoints);
+    if (rect.size.height > maxTileH) rect.size.height = maxTileH;
     WKSnapshotConfiguration *cfg = [WKSnapshotConfiguration new];
     cfg.rect = rect;
-    cfg.snapshotWidth = @(rect.size.width * s.dpr / scale);
+    cfg.snapshotWidth = @(rect.size.width * s.dpr / backing);
     cfg.afterScreenUpdates = YES;
     __block BOOL done = NO;
     __block NSImage *image = nil;
@@ -522,88 +685,160 @@ static NSImage *CKSnapshotImage(CKSession *s, NSRect rect, NSDate *deadline, NSS
     return image;
 }
 
-/* Snapshot `rect` (view points) at exactly rect * dpr pixels. */
-static NSData *CKImage(CKSession *s, NSRect rect, BOOL jpeg, double quality, NSDate *deadline, NSString **err) {
-    NSImage *image = CKSnapshotImage(s, rect, deadline, err);
-    CGImageRef cg = image ? [image CGImageForProposedRect:NULL context:nil hints:nil] : NULL;
-    if (!cg) { if (err && !*err) *err = @"no image"; return nil; }
-
-    NSInteger w = MAX(1, llround(rect.size.width * s.dpr)), h = MAX(1, llround(rect.size.height * s.dpr));
-    NSBitmapImageFileType type = jpeg ? NSBitmapImageFileTypeJPEG : NSBitmapImageFileTypePNG;
-    NSDictionary *props = jpeg ? @{NSImageCompressionFactor: @(quality)} : @{};
-    /* A snapshot already at the asked size is encoded as it is, without a redraw. */
-    if ((NSInteger)CGImageGetWidth(cg) == w && (NSInteger)CGImageGetHeight(cg) == h)
-        return [[[NSBitmapImageRep alloc] initWithCGImage:cg] representationUsingType:type properties:props];
-    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:w pixelsHigh:h
-        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
-    NSGraphicsContext *gc = rep ? [NSGraphicsContext graphicsContextWithBitmapImageRep:rep] : nil;
-    if (!gc) { *err = @"bitmap allocation failed"; return nil; }
-    CGContextSetInterpolationQuality(gc.CGContext, kCGInterpolationHigh);
-    CGContextDrawImage(gc.CGContext, CGRectMake(0, 0, w, h), cg);
-    [gc flushGraphics];
-    return [rep representationUsingType:type properties:props];
+static NSData *CKEncodeCGImageData(CGImageRef cg, BOOL jpeg, double quality) {
+    if (!cg) return nil;
+    NSMutableData *out = [NSMutableData data];
+    CFStringRef uti = jpeg ? CFSTR("public.jpeg") : CFSTR("public.png");
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)out, uti, 1, NULL);
+    if (!dest) return nil;
+    NSDictionary *props = jpeg ? @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(quality)} : nil;
+    CGImageDestinationAddImage(dest, cg, (__bridge CFDictionaryRef)props);
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    return ok ? out : nil;
 }
 
-static NSData *CKTiledFullPage(CKSession *s, double fullHeight, double *capturedOut, BOOL jpeg, double quality, NSDate *deadline, NSString **err) {
-    double viewH = CKMaxPagePoints;
-    double maxPixels = 64000000.0; /* ~256 MiB RGBA ceiling */
-    double maxHByMem = floor(maxPixels / MAX(1.0, s.width * s.dpr * s.dpr));
-    double safeSingleH = MAX(1.0, MIN(CKMaxPagePoints, maxHByMem));
-    double targetH = MIN(MIN(fullHeight, CKMaxTiledPagePoints), MAX(1.0, maxHByMem));
-    if (targetH <= safeSingleH) {
+static NSString *CKWriteCGImageAtomically(CGImageRef cg, NSString *path, BOOL jpeg, double quality) {
+    if (!cg || !path.length) return @"invalid image output";
+    NSString *dir = path.stringByDeletingLastPathComponent;
+    NSString *tmp = [NSString stringWithFormat:@"%@/.cktmp-%d-%u", dir.length ? dir : @".", (int)getpid(), arc4random()];
+    NSURL *tmpURL = [NSURL fileURLWithPath:tmp];
+    CFStringRef uti = jpeg ? CFSTR("public.jpeg") : CFSTR("public.png");
+    CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)tmpURL, uti, 1, NULL);
+    if (!dest) return @"screenshot write: image destination creation failed";
+    NSDictionary *props = jpeg ? @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(quality)} : nil;
+    CGImageDestinationAddImage(dest, cg, (__bridge CFDictionaryRef)props);
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    if (!ok) {
+        unlink(tmp.fileSystemRepresentation);
+        return @"screenshot write: image encode failed";
+    }
+    if (rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) != 0) {
+        unlink(tmp.fileSystemRepresentation);
+        return [NSString stringWithFormat:@"screenshot write: %s", strerror(errno)];
+    }
+    return nil;
+}
+
+/* Snapshot `rect` (view points) returning a retained CGImageRef at exactly rect * dpr pixels.
+ * Uses Metal box downscale when downscaling snapshots >= 1,000,000 source pixels, with CPU fallback. */
+static CGImageRef CKCaptureCGImage(CKSession *s, NSRect rect, NSDate *deadline, NSString **err) CF_RETURNS_RETAINED {
+    @autoreleasepool {
+        NSImage *image = CKSnapshotImage(s, rect, deadline, err);
+        CGImageRef cg = image ? [image CGImageForProposedRect:NULL context:nil hints:nil] : NULL;
+        if (!cg) { if (err && !*err) *err = @"no image"; return NULL; }
+
+        size_t w = (size_t)MAX(1LL, llround(rect.size.width * s.dpr));
+        size_t h = (size_t)MAX(1LL, llround(rect.size.height * s.dpr));
+        size_t srcW = CGImageGetWidth(cg), srcH = CGImageGetHeight(cg);
+        if (srcW == w && srcH == h) {
+            return CGImageRetain(cg);
+        }
+        if (w <= srcW && h <= srcH && (w < srcW || h < srcH)) {
+            CGImageRef metalScaled = CKTryMetalDownscale(cg, w, h);
+            if (metalScaled) return metalScaled;
+        }
+        CGColorSpaceRef cs = CKCaptureColorSpace();
+        CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
+        CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, w * 4, cs, bi);
+        if (!ctx) { if (err) *err = @"bitmap allocation failed"; return NULL; }
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cg);
+        CGImageRef out = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        if (!out && err) *err = @"bitmap image creation failed";
+        return out;
+    }
+}
+
+static CGImageRef CKTiledFullPageCGImage(CKSession *s, double fullHeight, double viewH, double *capturedOut, NSString **truncReasonOut, NSDate *deadline, NSString **err) CF_RETURNS_RETAINED {
+    double maxFullH = CKMaxHeightForBudget(s.width, s.dpr, CKMaxFullPagePixels, CKMaxTiledPagePoints);
+    double targetH = MIN(fullHeight, maxFullH);
+    if (targetH <= viewH) {
         *capturedOut = targetH;
-        return CKImage(s, NSMakeRect(0, 0, s.width, targetH), jpeg, quality, deadline, err);
+        return CKCaptureCGImage(s, NSMakeRect(0, 0, s.width, targetH), deadline, err);
     }
-    NSInteger totalW = MAX(1, llround(s.width * s.dpr));
-    NSInteger totalH = MAX(1, llround(targetH * s.dpr));
-    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:totalW pixelsHigh:totalH
-        bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
-    NSGraphicsContext *gc = rep ? [NSGraphicsContext graphicsContextWithBitmapImageRep:rep] : nil;
-    if (!gc) {
-        *capturedOut = safeSingleH;
-        return CKImage(s, NSMakeRect(0, 0, s.width, safeSingleH), jpeg, quality, deadline, err);
+    size_t totalW = (size_t)MAX(1LL, llround(s.width * s.dpr));
+    size_t totalH = (size_t)MAX(1LL, llround(targetH * s.dpr));
+    CGColorSpaceRef cs = CKCaptureColorSpace();
+    CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
+    CGContextRef ctx = CGBitmapContextCreate(NULL, totalW, totalH, 8, totalW * 4, cs, bi);
+    if (!ctx) {
+        if (err) *err = @"full-page bitmap allocation failed";
+        return NULL;
     }
-    CGContextSetInterpolationQuality(gc.CGContext, kCGInterpolationHigh);
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
     double docY = 0;
     int iter = 0;
     while (docY < targetH && iter++ < 64 && deadline.timeIntervalSinceNow > 0) {
-        double takeH = MIN(viewH, targetH - docY);
-        if (takeH < 1.0) break;
-        CKEval(s, [NSString stringWithFormat:@"scrollTo({left: 0, top: %f, behavior: 'instant'})", docY], deadline, NULL);
-        CKSleep(35);
-        NSNumber *syNum = CKEval(s, @"scrollY", deadline, NULL);
-        double actualY = [syNum isKindOfClass:[NSNumber class]] ? [syNum doubleValue] : docY;
-        if (docY > 0 && actualY + viewH <= docY + 0.5) break; /* scroll cannot reach docY */
-        double viewY = MAX(0.0, docY - actualY);
-        if (viewY >= viewH) break;
-        if (viewY + takeH > viewH) takeH = viewH - viewY;
-        if (takeH < 1.0) break;
-        NSString *snapErr = nil;
-        NSImage *strip = CKSnapshotImage(s, NSMakeRect(0, viewY, s.width, takeH), deadline, &snapErr);
-        CGImageRef cg = strip ? [strip CGImageForProposedRect:NULL context:nil hints:nil] : NULL;
-        if (!cg) {
-            if (err) *err = snapErr ?: @"tile capture failed";
-            return nil;
+        BOOL tileFailed = NO;
+        BOOL stopLoop = NO;
+        @autoreleasepool {
+            double takeH = MIN(viewH, targetH - docY);
+            if (takeH < 1.0) { stopLoop = YES; }
+            else {
+                CKEval(s, [NSString stringWithFormat:@"scrollTo({left: 0, top: %f, behavior: 'instant'})", docY], deadline, NULL);
+                CKSleep(35);
+                NSNumber *syNum = CKEval(s, @"scrollY", deadline, NULL);
+                double actualY = [syNum isKindOfClass:[NSNumber class]] ? [syNum doubleValue] : docY;
+                if (docY > 0 && actualY + viewH <= docY + 0.5) { stopLoop = YES; }
+                else {
+                    double viewY = MAX(0.0, docY - actualY);
+                    if (viewY >= viewH) { stopLoop = YES; }
+                    else {
+                        if (viewY + takeH > viewH) takeH = viewH - viewY;
+                        if (takeH < 1.0) { stopLoop = YES; }
+                        else {
+                            NSString *snapErr = nil;
+                            NSImage *strip = CKSnapshotImage(s, NSMakeRect(0, viewY, s.width, takeH), deadline, &snapErr);
+                            CGImageRef cg = strip ? [strip CGImageForProposedRect:NULL context:nil hints:nil] : NULL;
+                            if (!cg) {
+                                if (err) *err = snapErr ?: @"tile capture failed";
+                                tileFailed = YES;
+                            } else {
+                                NSInteger topPx = llround(docY * s.dpr);
+                                NSInteger stripPxH = MAX(1, MIN((NSInteger)totalH - topPx, llround(takeH * s.dpr)));
+                                CGContextDrawImage(ctx, CGRectMake(0, (CGFloat)((NSInteger)totalH - topPx - stripPxH), (CGFloat)totalW, (CGFloat)stripPxH), cg);
+                                docY += takeH;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        NSInteger topPx = llround(docY * s.dpr);
-        NSInteger stripPxH = MAX(1, MIN(totalH - topPx, llround(takeH * s.dpr)));
-        CGContextDrawImage(gc.CGContext, CGRectMake(0, totalH - topPx - stripPxH, totalW, stripPxH), cg);
-        docY += takeH;
+        if (tileFailed) {
+            CGContextRelease(ctx);
+            return NULL;
+        }
+        if (stopLoop) break;
     }
-    [gc flushGraphics];
     *capturedOut = docY;
-    NSBitmapImageFileType type = jpeg ? NSBitmapImageFileTypeJPEG : NSBitmapImageFileTypePNG;
-    NSDictionary *props = jpeg ? @{NSImageCompressionFactor: @(quality)} : @{};
-    NSInteger actualPxH = MAX(1, MIN(totalH, llround(docY * s.dpr)));
-    if (actualPxH < totalH && rep.CGImage) {
-        CGImageRef cropped = CGImageCreateWithImageInRect(rep.CGImage, CGRectMake(0, 0, totalW, actualPxH));
+    if (truncReasonOut && docY + 0.5 < fullHeight) {
+        if (deadline.timeIntervalSinceNow <= 0) *truncReasonOut = @"timeout";
+        else if (iter >= 64 && docY + 0.5 < targetH) *truncReasonOut = @"max_tiles";
+        else if (docY + 0.5 < targetH) *truncReasonOut = @"scroll_stalled";
+    }
+    if (docY < 1.0) {
+        CGContextRelease(ctx);
+        if (err) *err = (deadline.timeIntervalSinceNow <= 0) ? @"full-page capture timed out" : @"full-page capture produced no tiles";
+        return NULL;
+    }
+    CGImageRef stitched = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!stitched) {
+        if (err) *err = @"tile stitch failed";
+        return NULL;
+    }
+    size_t actualPxH = (size_t)MAX(1LL, MIN((long long)totalH, llround(docY * s.dpr)));
+    if (actualPxH < totalH) {
+        CGImageRef cropped = CGImageCreateWithImageInRect(stitched, CGRectMake(0, 0, (CGFloat)totalW, (CGFloat)actualPxH));
         if (cropped) {
-            NSData *out = [[[NSBitmapImageRep alloc] initWithCGImage:cropped] representationUsingType:type properties:props];
-            CGImageRelease(cropped);
-            return out;
+            CGImageRelease(stitched);
+            return cropped;
         }
     }
-    return [rep representationUsingType:type properties:props];
+    return stitched;
 }
 
 static NSString *CKDeliver(NSData *data, NSString *path, BOOL base64, NSString *kind, NSMutableDictionary *resp) {
@@ -617,6 +852,19 @@ static NSString *CKDeliver(NSData *data, NSString *path, BOOL base64, NSString *
     return nil;
 }
 
+static NSString *CKDeliverCGImage(CGImageRef cg, NSString *path, BOOL base64, BOOL jpeg, double quality, NSMutableDictionary *resp) {
+    if (!cg) return @"screenshot: encode failed";
+    if (path.length && !base64) {
+        NSString *wErr = CKWriteCGImageAtomically(cg, path, jpeg, quality);
+        if (wErr) return wErr;
+        resp[@"screenshot_path"] = path;
+        return nil;
+    }
+    NSData *d = CKEncodeCGImageData(cg, jpeg, quality);
+    if (!d) return @"screenshot: encode failed";
+    return CKDeliver(d, path, base64, @"screenshot", resp);
+}
+
 static NSString *CKScreenshot(CKSession *s, NSDictionary *req, NSDate *deadline, NSMutableDictionary *resp) {
     NSString *path = CKStr(req, @"screenshot"), *element = CKStr(req, @"screenshot_selector");
     BOOL full = CKFlag(req, @"full_page", NO), b64 = CKFlag(req, @"screenshot_base64", NO);
@@ -628,6 +876,8 @@ static NSString *CKScreenshot(CKSession *s, NSDictionary *req, NSDate *deadline,
     BOOL grown = NO;
     BOOL tiled = NO;
     double fullH = s.height;
+    double tileH = CKMaxHeightForBudget(s.width, CKEffectiveScale(s), CKMaxTilePixels, CKMaxPagePoints);
+    double maxFullH = CKMaxHeightForBudget(s.width, s.dpr, CKMaxFullPagePixels, CKMaxTiledPagePoints);
     NSDictionary *scroll = nil;
     NSString *error = nil;
     if (element.length) {
@@ -639,11 +889,13 @@ static NSString *CKScreenshot(CKSession *s, NSDictionary *req, NSDate *deadline,
             double viewH = s.height;
             double eh = CKNum(r, @"height", 0);
             if (eh > s.height) {
-                viewH = MIN(ceil(eh) + 20.0, CKMaxPagePoints);
-                CKResize(s, s.width, viewH);
-                grown = YES;
-                CKSleep(80);
-                r = CKHelper(s, @"scrollRect(t)", @{@"t": element}, deadline, NULL);
+                viewH = MIN(ceil(eh) + 20.0, tileH);
+                if (viewH > s.height) {
+                    CKResize(s, s.width, viewH);
+                    grown = YES;
+                    CKSleep(80);
+                    r = CKHelper(s, @"scrollRect(t)", @{@"t": element}, deadline, NULL);
+                }
             }
             if (![r isKindOfClass:[NSDictionary class]]) error = [@"screenshot: element not found: " stringByAppendingString:element];
             else {
@@ -659,38 +911,45 @@ static NSString *CKScreenshot(CKSession *s, NSDictionary *req, NSDate *deadline,
         CKWaitReadyToPaint(s, deadline);
         NSDictionary *size = CKHelper(s, @"size()", @{}, deadline, NULL);
         fullH = [size isKindOfClass:[NSDictionary class]] ? MAX(CKNum(size, @"h", s.height), s.height) : s.height;
-        if (fullH > CKMaxPagePoints) {
-            CKResize(s, s.width, CKMaxPagePoints);
-            grown = YES;
+        double targetH = MIN(fullH, maxFullH);
+        if (targetH > tileH) {
+            if (tileH > s.height) { CKResize(s, s.width, tileH); grown = YES; }
             tiled = YES;
             CKSleep(120);
             CKWaitReadyToPaint(s, deadline);
         } else {
-            double capH = MIN(fullH, MAX(1.0, floor(64000000.0 / MAX(1.0, s.width * s.dpr * s.dpr))));
-            if (capH > s.height) { CKResize(s, s.width, capH); grown = YES; CKSleep(120); CKWaitReadyToPaint(s, deadline); }
-            rect.size.height = capH;
+            if (targetH > s.height) { CKResize(s, s.width, targetH); grown = YES; CKSleep(120); CKWaitReadyToPaint(s, deadline); }
+            rect.size.height = targetH;
         }
     } else {
         CKWaitReadyToPaint(s, deadline);
     }
     if (!error) {
         NSString *imgErr = nil;
-        NSData *d = nil;
+        CGImageRef cg = NULL;
+        double capturedH = rect.size.height;
+        NSString *tileTruncReason = nil;
         if (tiled) {
-            double capturedH = CKMaxPagePoints;
-            d = CKTiledFullPage(s, fullH, &capturedH, jpeg, quality, deadline, &imgErr);
+            capturedH = tileH;
+            cg = CKTiledFullPageCGImage(s, fullH, tileH, &capturedH, &tileTruncReason, deadline, &imgErr);
+        } else {
+            cg = CKCaptureCGImage(s, rect, deadline, &imgErr);
+        }
+        if (full) {
+            BOOL trunc = (capturedH + 0.5 < fullH);
             resp[@"full_height"] = @(llround(fullH));
             resp[@"captured_height"] = @(llround(capturedH));
-            resp[@"truncated"] = (capturedH + 0.5 < fullH) ? @YES : @NO;
-        } else {
-            d = CKImage(s, rect, jpeg, quality, deadline, &imgErr);
-            if (full) {
-                resp[@"full_height"] = @(llround(fullH));
-                resp[@"captured_height"] = @(llround(rect.size.height));
-                resp[@"truncated"] = (rect.size.height + 0.5 < fullH) ? @YES : @NO;
+            resp[@"truncated"] = trunc ? @YES : @NO;
+            if (trunc) {
+                resp[@"truncation_reason"] = tileTruncReason ?: ((maxFullH < CKMaxTiledPagePoints) ? @"max_pixel_budget" : @"max_page_height");
             }
         }
-        error = d ? CKDeliver(d, path, b64, @"screenshot", resp) : [@"screenshot: " stringByAppendingString:imgErr ?: @"encode failed"];
+        if (cg) {
+            error = CKDeliverCGImage(cg, path, b64, jpeg, quality, resp);
+            CGImageRelease(cg);
+        } else {
+            error = [@"screenshot: " stringByAppendingString:imgErr ?: @"encode failed"];
+        }
     }
     if (grown) CKResize(s, s.width, s.height);
     if ([scroll isKindOfClass:[NSDictionary class]])
@@ -846,12 +1105,14 @@ int64_t ck_session_open(const char *opts_json) {
         if (!opts) return -1;
         CKSession *s = CKCreate();
         if (!s) return -1;
+        s.persistent = YES;
         NSMutableDictionary *first = [opts mutableCopy];
         if (!CKStr(first, @"url").length && ![first[@"html"] isKindOfClass:[NSString class]]) first[@"html"] = @"";
         first[@"want_html"] = @NO;
         first[@"want_cookies"] = @NO;
         /* A failed first load leaves a usable session; the next command reports the page. */
         CKRun(s, first);
+        CKParkSession(s);
         if (!CKSessions) CKSessions = [NSMutableDictionary new];
         int64_t sid = CKNextId++;
         CKSessions[@(sid)] = s;
@@ -871,7 +1132,10 @@ char *ck_session_cmd(int64_t sid, const char *cmd_json) {
             wrapped[@"actions"] = @[req];
             req = wrapped;
         }
-        return CKEncode(CKRun(s, req));
+        CKUnparkSession(s, req);
+        char *out = CKEncode(CKRun(s, req));
+        CKParkSession(s);
+        return out;
     }
 }
 

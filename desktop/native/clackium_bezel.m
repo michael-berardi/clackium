@@ -7,6 +7,8 @@
 #import <WebKit/WebKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <CoreImage/CoreImage.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <objc/runtime.h>
 #include <fcntl.h>
@@ -59,6 +61,10 @@ extern void CKFaviconPrefetchForURL(NSString *urlStr, void (^completion)(NSStrin
 extern void CKFaviconWarmLoadAsync(void);
 extern void CKFaviconPinHosts(NSArray<NSString *> * _Nullable hosts);
 extern NSDictionary<NSString *, NSString *> *CKFaviconCacheSnapshot(void);
+extern BOOL CKMetalIsAvailable(void);
+extern NSString *CKMetalDeviceName(void);
+extern NSDictionary *CKHardwareDecodeCapabilities(void);
+extern CGImageRef _Nullable CKMetalCompositeLayers(CGImageRef _Nullable pageImg, CGRect pageRectPx, CGImageRef _Nullable chromeImg, size_t outW, size_t outH, float cornerRadiusPx, BOOL darkBackdrop, BOOL chromeOnTop);
 extern void CKUpdaterInstallAndRelaunch(NSString *repo, NSString *version, void (^onStatus)(NSString *stage, double progress, NSString *status), void (^onBeforeRelaunch)(void), void (^onError)(NSString *errMsg));
 
 static NSString *CKSafariUserAgent(void) {
@@ -78,7 +84,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKFallbackVersion = @"0.4.0";
+static NSString *const CKFallbackVersion = @"0.5.0";
 static NSString *CKCurrentVersion(void) {
     static NSString *cached = nil;
     static dispatch_once_t onceToken;
@@ -228,16 +234,26 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
     double _fracX;
     double _lastTickTime;
     NSTimer *_smoothTimer;
+    id _displayLink;
     NSPoint _lastWinLoc;
     CGEventFlags _lastCGFlags;
 }
 
 - (void)stopSmoothScroll {
     _pendingY = 0; _pendingX = 0; _fracY = 0; _fracX = 0; _lastTickTime = 0;
+    if (_displayLink) {
+        if (@available(macOS 14.0, *)) { [(CADisplayLink *)_displayLink invalidate]; }
+        _displayLink = nil;
+    }
     if (_smoothTimer) {
         [_smoothTimer invalidate];
         _smoothTimer = nil;
     }
+}
+
+- (void)ckDisplayLinkTick:(id)sender {
+    (void)sender;
+    [self ckTickSmoothScroll];
 }
 
 - (void)viewWillMoveToWindow:(NSWindow * _Nullable)newWindow {
@@ -285,8 +301,17 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
         _lastCGFlags &= ~kCGEventFlagMaskShift;
     }
 
-    if (!_smoothTimer) {
+    if (!_displayLink && !_smoothTimer) {
         _lastTickTime = CACurrentMediaTime() - (1.0 / 120.0);
+        if (@available(macOS 14.0, *)) {
+            CADisplayLink *dl = [self displayLinkWithTarget:self selector:@selector(ckDisplayLinkTick:)];
+            if (dl) {
+                _displayLink = dl;
+                [dl addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+                [self ckTickSmoothScroll];
+                return;
+            }
+        }
         __weak CKWebView *wself = self;
         _smoothTimer = [NSTimer timerWithTimeInterval:(1.0 / 120.0) repeats:YES block:^(__unused NSTimer *t) {
             [wself ckTickSmoothScroll];
@@ -370,9 +395,24 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
 
 // ---- Tab Model ----
 
+typedef NS_ENUM(NSInteger, CKTabLifecycleState) {
+    CKTabStateForeground = 0,
+    CKTabStateBackgroundWarm = 1,
+    CKTabStateBackgroundCold = 2,
+    CKTabStateDiscarded = 3
+};
+
 @interface CKBezelTab : NSObject
 @property(nonatomic, copy) NSString *tabId;
-@property(nonatomic, strong) WKWebView *webView;
+@property(nonatomic, strong, nullable) WKWebView *webView;
+@property(nonatomic) CKTabLifecycleState lifecycleState;
+@property(nonatomic) CFAbsoluteTime lastActiveTime;
+@property(nonatomic, strong, nullable) NSData *savedInteractionState;
+@property(nonatomic) BOOL mediaSuspendedByBrowser;
+@property(nonatomic) BOOL hasMediaCapture;
+@property(nonatomic) NSUInteger lifecycleGen;
+@property(nonatomic) BOOL darkModeDirty;
+@property(nonatomic) BOOL kvoAttached;
 @property(nonatomic, copy) NSString *title;
 @property(nonatomic, copy) NSString *url;
 @property(nonatomic, copy) NSString *favicon;
@@ -485,6 +525,13 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
 @property(nonatomic, strong) dispatch_queue_t ioQueue;
 @property(nonatomic, strong, nullable) NSTimer *settingsDebounceTimer;
 @property(nonatomic) BOOL tabEmitScheduled;
+@property(nonatomic, strong) NSMutableSet<NSString *> *dirtyTabIds;
+@property(nonatomic, strong, nullable) NSTimer *lifecycleTimer;
+@property(nonatomic, strong, nullable) dispatch_source_t memoryPressureSource;
+@property(nonatomic, strong) dispatch_queue_t captureQueue;
+@property(nonatomic) BOOL windowOccluded;
+@property(nonatomic) BOOL lowPowerMode;
+@property(nonatomic) BOOL reduceTransparency;
 - (BOOL)chromeWantsHitAtSuperviewPoint:(NSPoint)point;
 @end
 
@@ -551,6 +598,11 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
     _downloadProgressMap = [NSMapTable strongToStrongObjectsMapTable];
     _homepage = @"";
     _ioQueue = dispatch_queue_create("dev.clackium.io", DISPATCH_QUEUE_SERIAL);
+    _captureQueue = dispatch_queue_create("dev.clackium.capture", DISPATCH_QUEUE_SERIAL);
+    _dirtyTabIds = [NSMutableSet new];
+    _lowPowerMode = NSProcessInfo.processInfo.isLowPowerModeEnabled;
+    _reduceTransparency = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
+    [self startPerformanceGuards];
     for (NSString *arg in NSProcessInfo.processInfo.arguments) {
         if ([arg isEqualToString:@"--private"] || [arg isEqualToString:@"--incognito"]) { _privateMode = YES; break; }
     }
@@ -1239,6 +1291,11 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
     [nc addObserver:self selector:@selector(windowDidResignKey:) name:NSWindowDidResignKeyNotification object:win];
     [nc addObserver:self selector:@selector(windowWillEnterFullScreen:) name:NSWindowWillEnterFullScreenNotification object:win];
     [nc addObserver:self selector:@selector(windowDidExitFullScreen:) name:NSWindowDidExitFullScreenNotification object:win];
+    [nc addObserver:self selector:@selector(windowOcclusionChanged:) name:NSWindowDidChangeOcclusionStateNotification object:win];
+    [nc addObserver:self selector:@selector(windowDidMiniaturize:) name:NSWindowDidMiniaturizeNotification object:win];
+    [nc addObserver:self selector:@selector(windowDidDeminiaturize:) name:NSWindowDidDeminiaturizeNotification object:win];
+    [nc addObserver:self selector:@selector(powerStateChanged:) name:NSProcessInfoPowerStateDidChangeNotification object:nil];
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(accessibilityDisplayChanged:) name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
 
     // Update App menu titles for standalone Web Apps (e.g. "Quit X" instead of "Quit Clackium")
     if (self.selfWebApp) {
@@ -1733,6 +1790,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     self.bridgeTimer = [NSTimer scheduledTimerWithTimeInterval:5.0 repeats:YES block:^(__unused NSTimer *timer) {
         [wself checkJarChangeLight];
     }];
+    self.bridgeTimer.tolerance = 0.5;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [wself pollBridgeStatusAsync:nil];
     });
@@ -1921,8 +1979,17 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         }
         NSURL *u = t.webView.URL ?: [NSURL URLWithString:t.url ?: @""];
         BOOL active = [self isDarkActiveForHost:u.host];
-        [self applyDarkBackdropToWebView:t.webView dark:active];
-        [t.webView evaluateJavaScript:CKDarkModeToggleJS(active) completionHandler:nil];
+        if (t.webView) {
+            [self applyDarkBackdropToWebView:t.webView dark:active];
+            if ([t.tabId isEqualToString:self.activeTabId] && !t.webView.hidden) {
+                t.darkModeDirty = NO;
+                [t.webView evaluateJavaScript:CKDarkModeToggleJS(active) completionHandler:nil];
+            } else {
+                t.darkModeDirty = YES;
+            }
+        } else {
+            t.darkModeDirty = YES;
+        }
     }
     [self emitPartialState:@{
         @"appearance": self.systemIsDark ? @"dark" : @"light",
@@ -1964,14 +2031,17 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     [self installUserScriptsOnController:ucc];
 }
 
-- (WKWebViewConfiguration *)makeTabConfigForHost:(NSString * _Nullable)host {
+- (WKWebViewConfiguration *)makeTabConfigForHost:(NSString * _Nullable)host background:(BOOL)isBackground {
     WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
     cfg.processPool = self.sharedProcessPool;
     cfg.preferences.javaScriptCanOpenWindowsAutomatically = NO;
     cfg.websiteDataStore = self.store;
     cfg.allowsAirPlayForMediaPlayback = YES;
-    cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+    cfg.mediaTypesRequiringUserActionForPlayback = (isBackground || self.lowPowerMode) ? WKAudiovisualMediaTypeAll : WKAudiovisualMediaTypeNone;
     cfg.preferences.elementFullscreenEnabled = YES;
+    if (@available(macOS 14.0, *)) {
+        cfg.preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicyThrottle;
+    }
     [cfg.preferences setValue:@YES forKey:@"developerExtrasEnabled"];
 
     WKUserContentController *ucc = [WKUserContentController new];
@@ -1980,13 +2050,17 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     return cfg;
 }
 
+- (WKWebViewConfiguration *)makeTabConfigForHost:(NSString * _Nullable)host {
+    return [self makeTabConfigForHost:host background:NO];
+}
+
 - (CKBezelTab *)createTabWithConfiguration:(WKWebViewConfiguration * _Nullable)existingCfg
                                 initialURL:(NSString *)rawUrl
                                     select:(BOOL)select
                            loadImmediately:(BOOL)loadImmediately {
     NSString *urlStr = rawUrl.length ? (loadImmediately ? CKResolveInputURL(rawUrl) : rawUrl) : @"about:blank";
     NSURL *u = [NSURL URLWithString:urlStr];
-    WKWebViewConfiguration *cfg = existingCfg ?: [self makeTabConfigForHost:u.host];
+    WKWebViewConfiguration *cfg = existingCfg ?: [self makeTabConfigForHost:u.host background:(!select && self.activeTabId.length > 0)];
     if (existingCfg) {
         if (!cfg.userContentController) {
             cfg.userContentController = [WKUserContentController new];
@@ -2000,7 +2074,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     wv.navigationDelegate = self;
     wv.UIDelegate = self;
     wv.allowsBackForwardNavigationGestures = YES;
-    wv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    wv.autoresizingMask = select ? (NSViewWidthSizable | NSViewHeightSizable) : NSViewNotSizable;
     wv.customUserAgent = CKSafariUserAgent();
     if (@available(macOS 13.3, *)) wv.inspectable = YES;
     __weak CKBezelController *wCtx = self;
@@ -2056,7 +2130,15 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     [wv addObserver:self forKeyPath:@"URL" options:NSKeyValueObservingOptionNew context:(__bridge void *)tab];
     [wv addObserver:self forKeyPath:@"estimatedProgress" options:NSKeyValueObservingOptionNew context:(__bridge void *)tab];
     [wv addObserver:self forKeyPath:@"loading" options:NSKeyValueObservingOptionNew context:(__bridge void *)tab];
-
+    tab.kvoAttached = YES;
+    tab.lastActiveTime = CFAbsoluteTimeGetCurrent();
+    tab.lifecycleState = select ? CKTabStateForeground : CKTabStateBackgroundWarm;
+    if (!select && self.activeTabId.length > 0) {
+        if (@available(macOS 12.0, *)) {
+            tab.mediaSuspendedByBrowser = YES;
+            [wv setAllMediaPlaybackSuspended:YES completionHandler:nil];
+        }
+    }
     [self.tabs addObject:tab];
     if (self.pageContainer) {
         wv.frame = self.pageContainer.bounds;
@@ -2078,26 +2160,345 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     return [self createTabWithConfiguration:nil initialURL:rawUrl select:select loadImmediately:YES];
 }
 
+- (void)startPerformanceGuards {
+    if (!self.memoryPressureSource) {
+        __weak CKBezelController *wself = self;
+        dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, dispatch_get_main_queue());
+        if (src) {
+            dispatch_source_set_event_handler(src, ^{
+                unsigned long flags = dispatch_source_get_data(src);
+                [wself handleMemoryPressure:(flags & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0];
+            });
+            dispatch_resume(src);
+            self.memoryPressureSource = src;
+        }
+    }
+    if (!self.lifecycleTimer) {
+        __weak CKBezelController *wself = self;
+        self.lifecycleTimer = [NSTimer scheduledTimerWithTimeInterval:30.0 repeats:YES block:^(__unused NSTimer *t) {
+            [wself sweepTabLifecycle];
+        }];
+        self.lifecycleTimer.tolerance = 5.0;
+    }
+}
+
+- (void)teardownWebViewForTab:(CKBezelTab *)tab {
+    WKWebView *wv = tab.webView;
+    if (!wv) return;
+    if ([wv isKindOfClass:CKWebView.class]) [(CKWebView *)wv stopSmoothScroll];
+    if (tab.kvoAttached) {
+        tab.kvoAttached = NO;
+        @try { [wv removeObserver:self forKeyPath:@"title"]; } @catch (__unused NSException *e) {}
+        @try { [wv removeObserver:self forKeyPath:@"URL"]; } @catch (__unused NSException *e) {}
+        @try { [wv removeObserver:self forKeyPath:@"estimatedProgress"]; } @catch (__unused NSException *e) {}
+        @try { [wv removeObserver:self forKeyPath:@"loading"]; } @catch (__unused NSException *e) {}
+    }
+    wv.navigationDelegate = nil;
+    wv.UIDelegate = nil;
+    [wv stopLoading];
+    [wv removeFromSuperview];
+    tab.webView = nil;
+    tab.hasMediaCapture = NO;
+    tab.mediaSuspendedByBrowser = NO;
+    tab.lifecycleGen++;
+}
+
+- (BOOL)isTabEligibleForColdOrDiscard:(CKBezelTab *)tab {
+    if (!tab || [tab.tabId isEqualToString:self.activeTabId]) return NO;
+    if (self.selfWebApp) return NO;
+    if (@available(macOS 12.0, *)) {
+        if (tab.webView && (tab.webView.cameraCaptureState != WKMediaCaptureStateNone ||
+                            tab.webView.microphoneCaptureState != WKMediaCaptureStateNone)) {
+            return NO;
+        }
+    } else if (tab.hasMediaCapture) {
+        return NO;
+    }
+    if (!tab.url.length || [tab.url isEqualToString:@"about:blank"]) return NO;
+    return YES;
+}
+
+- (void)transitionTabToColdIfIdle:(CKBezelTab *)tab {
+    if (![self isTabEligibleForColdOrDiscard:tab] || !tab.webView || tab.lifecycleState >= CKTabStateBackgroundCold) return;
+    WKWebView *wv = tab.webView;
+    NSUInteger gen = tab.lifecycleGen;
+    __weak CKBezelController *wself = self;
+    __weak CKBezelTab *wtab = tab;
+    void (^doCold)(void) = ^{
+        CKBezelController *st = wself;
+        CKBezelTab *t = wtab;
+        if (!st || !t || t.webView != wv || t.lifecycleGen != gen || ![st isTabEligibleForColdOrDiscard:t]) return;
+        if ([t.webView isKindOfClass:CKWebView.class]) [(CKWebView *)t.webView stopSmoothScroll];
+        t.webView.autoresizingMask = NSViewNotSizable;
+        t.webView.hidden = YES;
+        [t.webView removeFromSuperview];
+        if (@available(macOS 12.0, *)) {
+            t.mediaSuspendedByBrowser = YES;
+            [t.webView setAllMediaPlaybackSuspended:YES completionHandler:nil];
+        }
+        t.lifecycleState = CKTabStateBackgroundCold;
+    };
+    if (@available(macOS 12.0, *)) {
+        [wv requestMediaPlaybackStateWithCompletionHandler:^(WKMediaPlaybackState state) {
+            if (state == WKMediaPlaybackStatePlaying) return;
+            doCold();
+        }];
+    } else {
+        doCold();
+    }
+}
+
+- (void)discardTabIfEligible:(CKBezelTab *)tab {
+    if (![self isTabEligibleForColdOrDiscard:tab] || !tab.webView || tab.lifecycleState == CKTabStateDiscarded) return;
+    WKWebView *wv = tab.webView;
+    NSUInteger gen = tab.lifecycleGen;
+    __weak CKBezelController *wself = self;
+    __weak CKBezelTab *wtab = tab;
+    void (^doDiscard)(void) = ^{
+        CKBezelController *st = wself;
+        CKBezelTab *t = wtab;
+        if (!st || !t || t.webView != wv || t.lifecycleGen != gen || ![st isTabEligibleForColdOrDiscard:t]) return;
+        if (@available(macOS 12.0, *)) {
+            id stateObj = t.webView.interactionState;
+            if ([stateObj isKindOfClass:NSData.class]) t.savedInteractionState = (NSData *)stateObj;
+        }
+        [st teardownWebViewForTab:t];
+        t.loading = NO;
+        t.progress = 1.0;
+        t.lifecycleState = CKTabStateDiscarded;
+    };
+    if (@available(macOS 12.0, *)) {
+        [wv requestMediaPlaybackStateWithCompletionHandler:^(WKMediaPlaybackState state) {
+            if (state == WKMediaPlaybackStatePlaying) return;
+            doDiscard();
+        }];
+    } else {
+        doDiscard();
+    }
+}
+
+- (void)sweepTabLifecycle {
+    if (self.selfWebApp || self.tabs.count <= 1) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    double warmToColdSec = self.lowPowerMode ? 45.0 : 120.0;
+    double coldToDiscardSec = self.lowPowerMode ? 300.0 : 900.0;
+    NSMutableArray<CKBezelTab *> *liveBg = [NSMutableArray array];
+    for (CKBezelTab *t in [self.tabs copy]) {
+        if (![self isTabEligibleForColdOrDiscard:t] || !t.webView) continue;
+        double idle = now - t.lastActiveTime;
+        if (t.lifecycleState == CKTabStateBackgroundCold && idle >= coldToDiscardSec) {
+            [self discardTabIfEligible:t];
+        } else if (t.lifecycleState == CKTabStateBackgroundWarm && idle >= warmToColdSec) {
+            [self transitionTabToColdIfIdle:t];
+        } else if (t.webView) {
+            [liveBg addObject:t];
+        }
+    }
+    if (liveBg.count > 10) {
+        [liveBg sortUsingComparator:^NSComparisonResult(CKBezelTab *a, CKBezelTab *b) {
+            if (a.lastActiveTime < b.lastActiveTime) return NSOrderedAscending;
+            if (a.lastActiveTime > b.lastActiveTime) return NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+        NSUInteger toTrim = liveBg.count - 8;
+        for (NSUInteger i = 0; i < toTrim; i++) {
+            [self discardTabIfEligible:liveBg[i]];
+        }
+    }
+}
+
+- (void)handleMemoryPressure:(BOOL)critical {
+    if (self.selfWebApp || self.tabs.count <= 1) return;
+    NSMutableArray<CKBezelTab *> *cands = [NSMutableArray array];
+    for (CKBezelTab *t in [self.tabs copy]) {
+        if ([self isTabEligibleForColdOrDiscard:t] && t.webView) [cands addObject:t];
+    }
+    [cands sortUsingComparator:^NSComparisonResult(CKBezelTab *a, CKBezelTab *b) {
+        if (a.lastActiveTime < b.lastActiveTime) return NSOrderedAscending;
+        if (a.lastActiveTime > b.lastActiveTime) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    if (critical) {
+        for (CKBezelTab *t in cands) [self discardTabIfEligible:t];
+    } else {
+        NSUInteger discarded = 0;
+        for (CKBezelTab *t in cands) {
+            if (t.lifecycleState == CKTabStateBackgroundCold && discarded < 2) {
+                [self discardTabIfEligible:t];
+                discarded++;
+            } else {
+                [self transitionTabToColdIfIdle:t];
+            }
+        }
+    }
+}
+
+- (void)windowOcclusionChanged:(NSNotification *)n {
+    (void)n;
+    if (!self.bezelWindow) return;
+    BOOL occ = ((self.bezelWindow.occlusionState & NSWindowOcclusionStateVisible) == 0);
+    if (occ == self.windowOccluded) return;
+    self.windowOccluded = occ;
+    if (occ) {
+        CKBezelTab *act = [self activeTab];
+        if (act && [act.webView isKindOfClass:CKWebView.class]) [(CKWebView *)act.webView stopSmoothScroll];
+        [self hideLinkPreviewAnimated:NO];
+    }
+    [self emitPartialState:@{@"occluded": @(occ)}];
+}
+
+- (void)windowDidMiniaturize:(NSNotification *)n {
+    (void)n;
+    self.windowOccluded = YES;
+    CKBezelTab *act = [self activeTab];
+    if (act && [act.webView isKindOfClass:CKWebView.class]) [(CKWebView *)act.webView stopSmoothScroll];
+    [self hideLinkPreviewAnimated:NO];
+    [self emitPartialState:@{@"occluded": @YES}];
+}
+
+- (void)windowDidDeminiaturize:(NSNotification *)n {
+    (void)n;
+    self.windowOccluded = NO;
+    [self emitPartialState:@{@"occluded": @NO}];
+}
+
+- (void)powerStateChanged:(NSNotification *)n {
+    (void)n;
+    BOOL lp = NSProcessInfo.processInfo.isLowPowerModeEnabled;
+    if (lp == self.lowPowerMode) return;
+    self.lowPowerMode = lp;
+    [self emitPartialState:@{@"lowPower": @(lp)}];
+    if (lp) [self sweepTabLifecycle];
+}
+
+- (void)accessibilityDisplayChanged:(NSNotification *)n {
+    (void)n;
+    BOOL rt = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
+    if (rt == self.reduceTransparency) return;
+    self.reduceTransparency = rt;
+    [self emitPartialState:@{@"reduceTransparency": @(rt)}];
+}
+
+- (void)ensureWebViewForTab:(CKBezelTab *)tab {
+    if (tab.webView) return;
+    NSURL *u = [NSURL URLWithString:tab.url ?: @"about:blank"];
+    WKWebViewConfiguration *cfg = [self makeTabConfigForHost:u.host background:NO];
+    CKWebView *wv = [[CKWebView alloc] initWithFrame:self.pageContainer ? self.pageContainer.bounds : NSMakeRect(0, 0, 1000, 800) configuration:cfg];
+    wv.navigationDelegate = self;
+    wv.UIDelegate = self;
+    wv.allowsBackForwardNavigationGestures = YES;
+    wv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    wv.customUserAgent = CKSafariUserAgent();
+    if (@available(macOS 13.3, *)) wv.inspectable = YES;
+    __weak CKBezelController *wCtx = self;
+    wv.onCtxOpenNewTab = ^(NSString *linkUrl) {
+        CKBezelController *st = wCtx;
+        if (!st) return;
+        if (st.selfWebApp) [st openURLInMainClackium:linkUrl];
+        else {
+            [st createTabWithURL:linkUrl select:YES];
+            [st emitPartialState:@{@"tabs": [st tabsSnapshot], @"activeTabId": st.activeTabId ?: @""}];
+        }
+    };
+    wv.onCtxOpenPrivate = ^(NSString *linkUrl) {
+        NSString *exe = NSProcessInfo.processInfo.arguments.firstObject;
+        if (exe.length) {
+            NSTask *t = [NSTask new];
+            t.executableURL = [NSURL fileURLWithPath:exe];
+            t.arguments = @[@"--private", linkUrl];
+            @try { [t launchAndReturnError:nil]; } @catch (__unused NSException *e) {}
+        }
+    };
+    wv.onCtxSaveImage = ^(NSString *imgUrl) {
+        CKBezelController *st = wCtx;
+        NSURL *iu = [NSURL URLWithString:imgUrl];
+        if (!st || !iu) return;
+        CKBezelTab *at = [st activeTab];
+        if (at && at.webView) {
+            [at.webView startDownloadUsingRequest:[NSURLRequest requestWithURL:iu] completionHandler:^(WKDownload *dl) {
+                dl.delegate = st;
+            }];
+        }
+    };
+    [self applyDarkBackdropToWebView:wv dark:[self isDarkActiveForHost:u.host]];
+    tab.webView = wv;
+    [wv addObserver:self forKeyPath:@"title" options:NSKeyValueObservingOptionNew context:(__bridge void *)tab];
+    [wv addObserver:self forKeyPath:@"URL" options:NSKeyValueObservingOptionNew context:(__bridge void *)tab];
+    [wv addObserver:self forKeyPath:@"estimatedProgress" options:NSKeyValueObservingOptionNew context:(__bridge void *)tab];
+    [wv addObserver:self forKeyPath:@"loading" options:NSKeyValueObservingOptionNew context:(__bridge void *)tab];
+    tab.kvoAttached = YES;
+    if (self.pageContainer) [self.pageContainer addSubview:wv];
+    BOOL restored = NO;
+    if (@available(macOS 12.0, *)) {
+        if (tab.savedInteractionState.length > 0) {
+            wv.interactionState = tab.savedInteractionState;
+            tab.savedInteractionState = nil;
+            restored = YES;
+        }
+    }
+    if (!restored && u && ![tab.url isEqualToString:@"about:blank"]) {
+        NSURL *clean = (self.shieldEnabled && ![self isShieldPausedForHost:u.host]) ? CKShieldStripURL(u) : u;
+        [wv loadRequest:[NSURLRequest requestWithURL:clean]];
+    }
+}
+
 - (void)selectTab:(NSString *)tabId {
     CKBezelTab *target = [self tabWithId:tabId];
     if (!target) return;
     [self hideLinkPreviewAnimated:NO];
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     self.activeTabId = target.tabId;
-    for (CKBezelTab *t in self.tabs) {
-        if (t != target && [t.webView isKindOfClass:CKWebView.class]) [(CKWebView *)t.webView stopSmoothScroll];
-        t.webView.hidden = (t != target);
+    target.lastActiveTime = now;
+    target.lifecycleGen++;
+    if (!target.webView) {
+        [self ensureWebViewForTab:target];
     }
-    if (self.pageContainer) target.webView.frame = self.pageContainer.bounds;
+    for (CKBezelTab *t in self.tabs) {
+        if (t != target) {
+            if (t.webView) {
+                if ([t.webView isKindOfClass:CKWebView.class]) [(CKWebView *)t.webView stopSmoothScroll];
+                t.webView.autoresizingMask = NSViewNotSizable;
+                t.webView.hidden = YES;
+                if (t.lifecycleState == CKTabStateForeground) {
+                    t.lifecycleState = CKTabStateBackgroundWarm;
+                    t.lastActiveTime = now;
+                }
+            }
+        }
+    }
+    if (target.webView) {
+        if (self.pageContainer && target.webView.superview != self.pageContainer) {
+            [self.pageContainer addSubview:target.webView];
+        }
+        target.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        target.webView.hidden = NO;
+        if (self.pageContainer) target.webView.frame = self.pageContainer.bounds;
+        if (target.mediaSuspendedByBrowser) {
+            target.mediaSuspendedByBrowser = NO;
+            if (@available(macOS 12.0, *)) {
+                [target.webView setAllMediaPlaybackSuspended:NO completionHandler:nil];
+            }
+        }
+        target.lifecycleState = CKTabStateForeground;
+    }
     BOOL isBlank = (!target.url.length || [target.url isEqualToString:@"about:blank"]) && !target.loading;
     self.canvasVisible = !isBlank;
     [self applyContainerLayout];
     NSURL *tu = target.webView.URL ?: [NSURL URLWithString:target.url ?: @""];
-    [self applyDarkBackdropToWebView:target.webView dark:[self isDarkActiveForHost:tu.host]];
+    BOOL darkOn = [self isDarkActiveForHost:tu.host];
+    if (target.webView) {
+        [self applyDarkBackdropToWebView:target.webView dark:darkOn];
+        if (target.darkModeDirty) {
+            target.darkModeDirty = NO;
+            [target.webView evaluateJavaScript:CKDarkModeToggleJS(darkOn) completionHandler:nil];
+        }
+    }
     if (self.bezelWindow) {
         if (!self.selfWebApp) {
             self.bezelWindow.title = target.title.length ? [NSString stringWithFormat:@"%@ — Clackium", target.title] : @"Clackium";
         }
-        if (!self.overlayOpen && !isBlank && !target.webView.hidden) {
+        if (!self.overlayOpen && !isBlank && target.webView && !target.webView.hidden) {
             [self.bezelWindow makeFirstResponder:target.webView];
         }
     }
@@ -2129,14 +2530,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     }];
     if (idx == NSNotFound) return;
     CKBezelTab *tab = self.tabs[idx];
-    @try {
-        [tab.webView removeObserver:self forKeyPath:@"title"];
-        [tab.webView removeObserver:self forKeyPath:@"URL"];
-        [tab.webView removeObserver:self forKeyPath:@"estimatedProgress"];
-        [tab.webView removeObserver:self forKeyPath:@"loading"];
-    } @catch (__unused NSException *e) {}
-    [tab.webView stopLoading];
-    [tab.webView removeFromSuperview];
+    [self teardownWebViewForTab:tab];
     [self.tabs removeObjectAtIndex:idx];
 
     if (self.tabs.count == 0) {
@@ -2191,6 +2585,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
                 tab.url = nu;
                 tab.installableApp = nil;
                 tab.blockedCount = 0;
+                tab.hasMediaCapture = NO;
             }
         } else if ([keyPath isEqualToString:@"estimatedProgress"]) {
             double np = wv.estimatedProgress;
@@ -2200,20 +2595,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
             tab.loading = wv.isLoading;
             if (!wv.isLoading) tab.progress = 1.0;
         }
-        if (!self.tabEmitScheduled) {
-            self.tabEmitScheduled = YES;
-            __weak CKBezelController *wself = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                if (!wself) return;
-                wself.tabEmitScheduled = NO;
-                NSDictionary *patch = @{@"tabs": [wself tabsSnapshot], @"activeTabId": wself.activeTabId ?: @""};
-                NSString *json = CKToJSONString(patch);
-                if (![json isEqualToString:wself.lastTabsEmitJSON]) {
-                    wself.lastTabsEmitJSON = json;
-                    if (wself.readyForEvents) bezel_emit_event_to("main", "state", json.UTF8String);
-                }
-            });
-        }
+        [self scheduleDeltaEmitForTab:tab];
     }
 }
 
@@ -2280,20 +2662,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         } else if ([message.body isKindOfClass:NSNumber.class]) {
             tab.blockedCount = MAX(tab.blockedCount, [(NSNumber *)message.body integerValue]);
         }
-        if (!self.tabEmitScheduled) {
-            self.tabEmitScheduled = YES;
-            __weak CKBezelController *wself = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                if (!wself) return;
-                wself.tabEmitScheduled = NO;
-                NSDictionary *patch = @{@"tabs": [wself tabsSnapshot], @"activeTabId": wself.activeTabId ?: @""};
-                NSString *json = CKToJSONString(patch);
-                if (![json isEqualToString:wself.lastTabsEmitJSON]) {
-                    wself.lastTabsEmitJSON = json;
-                    if (wself.readyForEvents) bezel_emit_event_to("main", "state", json.UTF8String);
-                }
-            });
-        }
+        [self scheduleDeltaEmitForTab:tab];
     } else if ([message.name isEqualToString:@"clackiumWebApp"]) {
         if (!message.frameInfo || !message.frameInfo.isMainFrame || ![message.body isKindOfClass:NSDictionary.class]) return;
         WKSecurityOrigin *so = message.frameInfo.securityOrigin;
@@ -2546,13 +2915,14 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     }
 
     // Record history
+    NSDictionary *histEntry = nil;
     if (u.scheme && ([u.scheme isEqualToString:@"http"] || [u.scheme isEqualToString:@"https"])) {
-        NSDictionary *entry = @{
+        histEntry = @{
             @"title": tab.title.length ? tab.title : u.absoluteString,
             @"url": u.absoluteString,
             @"ts": @((long long)NSDate.date.timeIntervalSince1970)
         };
-        [self.history insertObject:entry atIndex:0];
+        [self.history insertObject:histEntry atIndex:0];
         if (self.history.count > 1000) [self.history removeLastObject];
         [self saveHistory];
     }
@@ -2561,20 +2931,25 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         NSString *hostNow = u.host;
         NSString *origNow = [NSString stringWithFormat:@"%@://%@%@", u.scheme, u.host, u.port ? [NSString stringWithFormat:@":%@", u.port] : @""];
         NSString *cachedNow = CKFaviconCachedForHost(hostNow);
-        if (cachedNow.length) tab.favicon = cachedNow;
-        __weak CKBezelController *wFav = self;
-        NSString *extractJS = @"(()=>{try{const links=[...document.querySelectorAll('link[rel*=\"icon\" i]')].map(l=>{const sz=parseInt((l.getAttribute('sizes')||'').split('x')[0],10)||0;const rel=(l.rel||'').toLowerCase();const med=(l.media||'').trim();const medBonus=med?(matchMedia(med).matches?80:-120):0;if(rel.includes('mask-icon'))return{href:'',sc:-999};const sc=(rel.includes('apple-touch')?20:0)+(rel.includes('icon')?50:0)+(/svg/i.test(l.type||l.href)?40:0)+Math.min(sz,128)+medBonus;return{href:l.href,sc};}).filter(x=>x.href&&/^https?:|^data:image\\//i.test(x.href));links.sort((a,b)=>b.sc-a.sc);return links.slice(0,5).map(x=>x.href);}catch(_){return [];}})()";
-        [webView evaluateJavaScript:extractJS completionHandler:^(id res, NSError *err) {
-            (void)err;
-            NSArray *cands = [res isKindOfClass:NSArray.class] ? (NSArray *)res : @[];
-            CKFaviconResolveForHost(hostNow, origNow, cands, !cachedNow.length, ^(NSString * _Nullable dataUrl) {
-                CKBezelController *st = wFav;
-                if (!st || !dataUrl.length) return;
-                [st applyFavicon:dataUrl forHost:hostNow];
-            });
-        }];
+        if (cachedNow.length) {
+            tab.favicon = cachedNow;
+        } else {
+            __weak CKBezelController *wFav = self;
+            NSString *extractJS = @"(()=>{try{const links=[...document.querySelectorAll('link[rel*=\"icon\" i]')].map(l=>{const sz=parseInt((l.getAttribute('sizes')||'').split('x')[0],10)||0;const rel=(l.rel||'').toLowerCase();const med=(l.media||'').trim();const medBonus=med?(matchMedia(med).matches?80:-120):0;if(rel.includes('mask-icon'))return{href:'',sc:-999};const sc=(rel.includes('apple-touch')?20:0)+(rel.includes('icon')?50:0)+(/svg/i.test(l.type||l.href)?40:0)+Math.min(sz,128)+medBonus;return{href:l.href,sc};}).filter(x=>x.href&&/^https?:|^data:image\\//i.test(x.href));links.sort((a,b)=>b.sc-a.sc);return links.slice(0,5).map(x=>x.href);}catch(_){return [];}})()";
+            [webView evaluateJavaScript:extractJS completionHandler:^(id res, NSError *err) {
+                (void)err;
+                NSArray *cands = [res isKindOfClass:NSArray.class] ? (NSArray *)res : @[];
+                CKFaviconResolveForHost(hostNow, origNow, cands, YES, ^(NSString * _Nullable dataUrl) {
+                    CKBezelController *st = wFav;
+                    if (!st || !dataUrl.length) return;
+                    [st applyFavicon:dataUrl forHost:hostNow];
+                });
+            }];
+        }
     }
-    [self emitPartialState:@{@"tabs": [self tabsSnapshot], @"history": [self historySnapshot]}];
+    NSMutableDictionary *navPatch = [@{@"tabDelta": [self tabSnapshot:tab]} mutableCopy];
+    if (histEntry) navPatch[@"historyAdd"] = histEntry;
+    [self emitPartialState:navPatch];
 }
 
 - (WKWebView * _Nullable)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)windowFeatures {
@@ -2745,6 +3120,15 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     CKBezelTab *t = [self tabForWebView:webView];
     if (t) {
+        if (![t.tabId isEqualToString:self.activeTabId] && !self.selfWebApp) {
+            // Background tab killed by memory pressure: defer reload until user selects it.
+            [self teardownWebViewForTab:t];
+            t.loading = NO;
+            t.progress = 1.0;
+            t.lifecycleState = CKTabStateDiscarded;
+            [self scheduleDeltaEmitForTab:t];
+            return;
+        }
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
         if (now - t.lastTerminateTime < 10.0) t.terminateCount++;
         else t.terminateCount = 1;
@@ -2753,7 +3137,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
             t.loading = NO;
             t.progress = 1.0;
             [self revealWebView:webView expectedGen:t.navGen force:YES];
-            [self emitPartialState:@{@"tabs": [self tabsSnapshot]}];
+            [self scheduleDeltaEmitForTab:t];
             [self emitToast:@"Page crashed repeatedly — press Cmd+R to reload" kind:@"error"];
             return;
         }
@@ -2783,12 +3167,17 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
     [al addButtonWithTitle:@"Allow"];
     [al addButtonWithTitle:@"Deny"];
     NSWindow *w = webView.window ?: self.bezelWindow;
+    CKBezelTab *capTab = [self tabForWebView:webView];
     if (w) {
         [al beginSheetModalForWindow:w completionHandler:^(NSModalResponse r) {
-            decisionHandler(r == NSAlertFirstButtonReturn ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
+            BOOL granted = (r == NSAlertFirstButtonReturn);
+            if (granted && capTab) capTab.hasMediaCapture = YES;
+            decisionHandler(granted ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
         }];
     } else {
-        decisionHandler([al runModal] == NSAlertFirstButtonReturn ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
+        BOOL granted = ([al runModal] == NSAlertFirstButtonReturn);
+        if (granted && capTab) capTab.hasMediaCapture = YES;
+        decisionHandler(granted ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
     }
 }
 
@@ -2937,28 +3326,61 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
 
 // ---- Snapshots & Events ----
 
+- (NSDictionary *)tabSnapshot:(CKBezelTab *)t {
+    NSURL *u = [NSURL URLWithString:t.url ?: @""];
+    NSString *host = u.host ?: @"";
+    NSMutableDictionary *d = [@{
+        @"id": t.tabId ?: @"",
+        @"title": t.title.length ? t.title : (host.length ? host : @"New Tab"),
+        @"url": t.url ?: @"about:blank",
+        @"host": host,
+        @"loading": @(t.loading),
+        @"progress": @(t.progress),
+        @"canGoBack": @(t.webView ? t.webView.canGoBack : NO),
+        @"canGoForward": @(t.webView ? t.webView.canGoForward : NO),
+        @"favicon": @"",
+        @"blockedCount": @(t.blockedCount),
+        @"discarded": @(t.lifecycleState == CKTabStateDiscarded),
+        @"shieldPaused": @([self isShieldPausedForHost:host]),
+        @"darkModeActive": @([self isDarkActiveForHost:host]),
+        @"darkModeSiteOff": @(host.length && [self.darkDisabledHosts containsObject:CKShieldNormalizeHost(host) ?: @""])
+    } mutableCopy];
+    if (t.installableApp) d[@"installableApp"] = t.installableApp;
+    return d;
+}
+
+- (void)scheduleDeltaEmitForTab:(CKBezelTab *)tab {
+    if (tab.tabId.length) [self.dirtyTabIds addObject:tab.tabId];
+    if (self.tabEmitScheduled) return;
+    self.tabEmitScheduled = YES;
+    __weak CKBezelController *wself = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        if (!wself) return;
+        wself.tabEmitScheduled = NO;
+        NSSet<NSString *> *dirty = [wself.dirtyTabIds copy];
+        [wself.dirtyTabIds removeAllObjects];
+        if (!wself.readyForEvents) return;
+        if (dirty.count == 1) {
+            CKBezelTab *single = [wself tabWithId:dirty.anyObject];
+            if (single) {
+                NSString *json = CKToJSONString(@{@"tabDelta": [wself tabSnapshot:single]});
+                bezel_emit_event_to("main", "state", json.UTF8String);
+                return;
+            }
+        }
+        NSDictionary *patch = @{@"tabs": [wself tabsSnapshot], @"activeTabId": wself.activeTabId ?: @""};
+        NSString *json = CKToJSONString(patch);
+        if (![json isEqualToString:wself.lastTabsEmitJSON]) {
+            wself.lastTabsEmitJSON = json;
+            bezel_emit_event_to("main", "state", json.UTF8String);
+        }
+    });
+}
+
 - (NSArray<NSDictionary *> *)tabsSnapshot {
-    NSMutableArray *arr = [NSMutableArray new];
+    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:self.tabs.count];
     for (CKBezelTab *t in self.tabs) {
-        NSURL *u = [NSURL URLWithString:t.url ?: @""];
-        NSString *host = u.host ?: @"";
-        NSMutableDictionary *d = [@{
-            @"id": t.tabId ?: @"",
-            @"title": t.title.length ? t.title : (host.length ? host : @"New Tab"),
-            @"url": t.url ?: @"about:blank",
-            @"host": host,
-            @"loading": @(t.loading),
-            @"progress": @(t.progress),
-            @"canGoBack": @(t.webView.canGoBack),
-            @"canGoForward": @(t.webView.canGoForward),
-            @"favicon": @"",
-            @"blockedCount": @(t.blockedCount),
-            @"shieldPaused": @([self isShieldPausedForHost:host]),
-            @"darkModeActive": @([self isDarkActiveForHost:host]),
-            @"darkModeSiteOff": @(host.length && [self.darkDisabledHosts containsObject:CKShieldNormalizeHost(host) ?: @""])
-        } mutableCopy];
-        if (t.installableApp) d[@"installableApp"] = t.installableApp;
-        [arr addObject:d];
+        [arr addObject:[self tabSnapshot:t]];
     }
     return arr;
 }
@@ -3057,7 +3479,15 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         @"downloads": [self.downloads copy],
         @"webapps": CKWebAppList(),
         @"update": [self.updateState copy],
-        @"passwords": @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount()), @"icloud": CKPasskeyProvisioningStatus()}
+        @"passwords": @{@"count": @(CKPasswordTotalCount()), @"passkeys": @(CKPasskeyCount()), @"icloud": CKPasskeyProvisioningStatus()},
+        @"occluded": @(self.windowOccluded),
+        @"lowPower": @(self.lowPowerMode),
+        @"reduceTransparency": @(self.reduceTransparency),
+        @"perf": @{
+            @"metal": @(CKMetalIsAvailable()),
+            @"metalDevice": CKMetalDeviceName() ?: @"",
+            @"hwDecode": CKHardwareDecodeCapabilities() ?: @{}
+        }
     } mutableCopy];
     if (self.selfWebApp) m[@"webapp"] = self.selfWebApp;
     return m;
@@ -3136,77 +3566,123 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         bezel_ipc_reject(ticket, "window not ready");
         return;
     }
+    // Freeze immutable geometry and tab identity before async snapshots
+    CGSize capSize = self.bezelWindow.contentView.bounds.size;
+    CGRect capLayout = self.layoutRect;
+    CGFloat capRadius = self.layoutRadius;
+    BOOL capOverlay = self.overlayOpen;
+    BOOL capDark = self.systemIsDark;
+    CKBezelTab *tab = [self activeTab];
+    NSString *capTabId = [tab.tabId copy];
+    NSUInteger capNavGen = tab ? tab.navGen : 0;
+    BOOL hasPage = (self.canvasVisible && !self.pageContainer.hidden && tab && tab.webView && capLayout.size.width > 10 && capLayout.size.height > 10);
+
     WKSnapshotConfiguration *chromeConf = [WKSnapshotConfiguration new];
     chromeConf.afterScreenUpdates = YES;
     [chrome takeSnapshotWithConfiguration:chromeConf completionHandler:^(NSImage * _Nullable chromeImg, NSError * _Nullable err) {
+        (void)err;
         if (!chromeImg) {
             bezel_ipc_reject(ticket, "chrome snapshot failed");
             return;
         }
-        CKBezelTab *tab = [self activeTab];
-        BOOL hasPage = (self.canvasVisible && !self.pageContainer.hidden && tab && tab.webView && self.layoutRect.size.width > 10 && self.layoutRect.size.height > 10);
         void (^finish)(NSImage * _Nullable) = ^(NSImage * _Nullable pageImg) {
-            CGSize sz = self.bezelWindow.contentView.bounds.size;
-            NSInteger pw = (NSInteger)(sz.width * 2);
-            NSInteger ph = (NSInteger)(sz.height * 2);
-            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
-                                                                            pixelsWide:pw pixelsHigh:ph
-                                                                         bitsPerSample:8 samplesPerPixel:4
-                                                                              hasAlpha:YES isPlanar:NO
-                                                                        colorSpaceName:NSDeviceRGBColorSpace
-                                                                           bytesPerRow:0 bitsPerPixel:0];
-            rep.size = sz;
-            [NSGraphicsContext saveGraphicsState];
-            NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
-            ctx.imageInterpolation = NSImageInterpolationHigh;
-            [NSGraphicsContext setCurrentContext:ctx];
-
-            // Backdrop dark/light glass base (since NSVisualEffectView isn't included in WKWebView snapshot)
-            NSColor *base = self.systemIsDark
-                ? [NSColor colorWithSRGBRed:0.085 green:0.090 blue:0.115 alpha:1.0]
-                : [NSColor colorWithSRGBRed:0.925 green:0.935 blue:0.955 alpha:1.0];
-            [base setFill];
-            NSRectFill(NSMakeRect(0, 0, sz.width, sz.height));
-
-            NSRect pageRect = NSMakeRect(self.layoutRect.origin.x,
-                                         sz.height - self.layoutRect.origin.y - self.layoutRect.size.height,
-                                         self.layoutRect.size.width,
-                                         self.layoutRect.size.height);
-
-            if (!self.overlayOpen) {
-                [chromeImg drawInRect:NSMakeRect(0, 0, sz.width, sz.height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
-                if (pageImg) {
-                    CGContextSaveGState(ctx.CGContext);
-                    NSBezierPath *clip = [NSBezierPath bezierPathWithRoundedRect:pageRect xRadius:self.layoutRadius yRadius:self.layoutRadius];
-                    [clip addClip];
-                    [pageImg drawInRect:pageRect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
-                    CGContextRestoreGState(ctx.CGContext);
+            CGImageRef chromeCG = [chromeImg CGImageForProposedRect:NULL context:nil hints:nil];
+            CGImageRef pageCG = pageImg ? [pageImg CGImageForProposedRect:NULL context:nil hints:nil] : NULL;
+            if (chromeCG) CGImageRetain(chromeCG);
+            if (pageCG) CGImageRetain(pageCG);
+            NSString *pathCopy = [outPath copy];
+            dispatch_async(self.captureQueue, ^{
+                @autoreleasepool {
+                    size_t pw = (size_t)MAX(1, llround(capSize.width * 2.0));
+                    size_t ph = (size_t)MAX(1, llround(capSize.height * 2.0));
+                    CGRect pagePx = CGRectMake(capLayout.origin.x * 2.0, capLayout.origin.y * 2.0,
+                                               capLayout.size.width * 2.0, capLayout.size.height * 2.0);
+                    CGImageRef finalCG = NULL;
+                    if (chromeCG) {
+                        finalCG = CKMetalCompositeLayers(pageCG, pagePx, chromeCG, pw, ph, (float)(capRadius * 2.0), capDark, capOverlay);
+                    }
+                    if (!finalCG) {
+                        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                        CGContextRef cg = CGBitmapContextCreate(NULL, pw, ph, 8, pw * 4, cs,
+                            (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+                        if (cg) {
+                            CGContextSetInterpolationQuality(cg, kCGInterpolationHigh);
+                            if (capDark) CGContextSetRGBFillColor(cg, 0.085, 0.090, 0.115, 1.0);
+                            else CGContextSetRGBFillColor(cg, 0.925, 0.935, 0.955, 1.0);
+                            CGContextFillRect(cg, CGRectMake(0, 0, pw, ph));
+                            CGRect pageFlip = CGRectMake(pagePx.origin.x, (CGFloat)ph - pagePx.origin.y - pagePx.size.height, pagePx.size.width, pagePx.size.height);
+                            if (!capOverlay) {
+                                if (chromeCG) CGContextDrawImage(cg, CGRectMake(0, 0, pw, ph), chromeCG);
+                                if (pageCG) {
+                                    CGContextSaveGState(cg);
+                                    CGPathRef rpath = CGPathCreateWithRoundedRect(pageFlip, capRadius * 2.0, capRadius * 2.0, NULL);
+                                    CGContextAddPath(cg, rpath); CGContextClip(cg); CGPathRelease(rpath);
+                                    CGContextDrawImage(cg, pageFlip, pageCG);
+                                    CGContextRestoreGState(cg);
+                                }
+                            } else {
+                                if (pageCG) {
+                                    CGContextSaveGState(cg);
+                                    CGPathRef rpath = CGPathCreateWithRoundedRect(pageFlip, capRadius * 2.0, capRadius * 2.0, NULL);
+                                    CGContextAddPath(cg, rpath); CGContextClip(cg); CGPathRelease(rpath);
+                                    CGContextDrawImage(cg, pageFlip, pageCG);
+                                    CGContextRestoreGState(cg);
+                                }
+                                if (chromeCG) CGContextDrawImage(cg, CGRectMake(0, 0, pw, ph), chromeCG);
+                            }
+                            finalCG = CGBitmapContextCreateImage(cg);
+                            CGContextRelease(cg);
+                        }
+                        CGColorSpaceRelease(cs);
+                    }
+                    BOOL ok = NO;
+                    if (finalCG) {
+                        NSString *tmpPath = [pathCopy stringByAppendingFormat:@".tmp-%u", arc4random()];
+                        NSURL *tmpURL = [NSURL fileURLWithPath:tmpPath];
+                        CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)tmpURL,
+                            (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL);
+                        if (dest) {
+                            CGImageDestinationAddImage(dest, finalCG, NULL);
+                            ok = CGImageDestinationFinalize(dest);
+                            CFRelease(dest);
+                        }
+                        if (ok) {
+                            if (rename(tmpPath.fileSystemRepresentation, pathCopy.fileSystemRepresentation) != 0) {
+                                ok = NO;
+                                unlink(tmpPath.fileSystemRepresentation);
+                            }
+                        } else {
+                            unlink(tmpPath.fileSystemRepresentation);
+                        }
+                        CGImageRelease(finalCG);
+                    }
+                    if (chromeCG) CGImageRelease(chromeCG);
+                    if (pageCG) CGImageRelease(pageCG);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (ok) {
+                            NSString *res = CKToJSONString(@{@"ok": @YES, @"path": pathCopy});
+                            bezel_ipc_resolve(ticket, res.UTF8String);
+                        } else {
+                            bezel_ipc_reject(ticket, "failed writing composite PNG");
+                        }
+                    });
                 }
-            } else {
-                if (pageImg) {
-                    CGContextSaveGState(ctx.CGContext);
-                    NSBezierPath *clip = [NSBezierPath bezierPathWithRoundedRect:pageRect xRadius:self.layoutRadius yRadius:self.layoutRadius];
-                    [clip addClip];
-                    [pageImg drawInRect:pageRect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
-                    CGContextRestoreGState(ctx.CGContext);
-                }
-                [chromeImg drawInRect:NSMakeRect(0, 0, sz.width, sz.height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
-            }
-            [NSGraphicsContext restoreGraphicsState];
-
-            NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-            if (png.length && [png writeToFile:outPath atomically:YES]) {
-                NSString *res = CKToJSONString(@{@"ok": @YES, @"path": outPath});
-                bezel_ipc_resolve(ticket, res.UTF8String);
-            } else {
-                bezel_ipc_reject(ticket, "failed writing composite PNG");
-            }
+            });
         };
 
         if (hasPage) {
+            if (!tab.webView || ![self.activeTabId isEqualToString:capTabId] || tab.navGen != capNavGen) {
+                bezel_ipc_reject(ticket, "active tab changed during capture");
+                return;
+            }
             WKSnapshotConfiguration *pConf = [WKSnapshotConfiguration new];
             pConf.afterScreenUpdates = YES;
             [tab.webView takeSnapshotWithConfiguration:pConf completionHandler:^(NSImage * _Nullable pageImg, NSError * _Nullable perr) {
+                (void)perr;
+                if (!pageImg || ![self.activeTabId isEqualToString:capTabId] || tab.navGen != capNavGen) {
+                    bezel_ipc_reject(ticket, "page snapshot failed or tab changed");
+                    return;
+                }
                 finish(pageImg);
             }];
         } else {
@@ -4285,6 +4761,12 @@ void bezel_app_shutdown(void) {
     if (gCtrl) {
         [gCtrl.bridgeTimer invalidate];
         gCtrl.bridgeTimer = nil;
+        [gCtrl.lifecycleTimer invalidate];
+        gCtrl.lifecycleTimer = nil;
+        if (gCtrl.memoryPressureSource) {
+            dispatch_source_cancel(gCtrl.memoryPressureSource);
+            gCtrl.memoryPressureSource = nil;
+        }
         if (gCtrl.mouseMonitor) {
             [NSEvent removeMonitor:gCtrl.mouseMonitor];
             gCtrl.mouseMonitor = nil;

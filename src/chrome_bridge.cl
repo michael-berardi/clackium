@@ -44,20 +44,35 @@ fn env_or(name: &str, fallback: String) -> String {
 }
 
 fn home() -> String {
-    env_or("HOME", ".".to_string())
+    let h = env_or("HOME", String::new());
+    if !h.is_empty() { return h; }
+    env_or("USERPROFILE", ".".to_string())
 }
 
 fn bridge_dir() -> String {
+    if std::env::consts::OS == "windows" {
+        let la = env_or("LOCALAPPDATA", String::new());
+        let def = if !la.is_empty() { format!("{}\\Clackium\\bridge", la) } else { format!("{}/.local/share/clackium/bridge", home()) };
+        return env_or("CLACKIUM_BRIDGE_DIR", def);
+    }
     env_or("CLACKIUM_BRIDGE_DIR", format!("{}/.local/share/clackium/bridge", home()))
+}
+
+fn is_abs_path(p: &str) -> bool {
+    if p.starts_with("/") || p.starts_with("\\\\") { return true; }
+    let b = p.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
 /// Path of the local socket the native host serves.
 pub fn default_socket_path() -> String {
-    format!("{}/bridge.sock", bridge_dir())
+    let sep = if std::env::consts::OS == "windows" { "\\" } else { "/" };
+    format!("{}{}bridge.sock", bridge_dir(), sep)
 }
 
 fn token_path() -> String {
-    format!("{}/token", bridge_dir())
+    let sep = if std::env::consts::OS == "windows" { "\\" } else { "/" };
+    format!("{}{}token", bridge_dir(), sep)
 }
 
 fn text(v: &Value, key: &str) -> String {
@@ -259,6 +274,12 @@ fn write_line(stream: &UnixStream, v: &Value) -> Result<(), String> {
     w.write_all(line.as_bytes()).map_err(|e| format!("bridge socket write: {}", e))
 }
 
+#[cfg(target_os = "windows")]
+fn peer_is_me(_stream: &UnixStream) -> bool {
+    true
+}
+
+#[cfg(not(target_os = "windows"))]
 fn peer_is_me(stream: &UnixStream) -> bool {
     let peer = unsafe { ck_peer_uid(stream.as_raw_fd() as i64) };
     peer >= 0 && peer == unsafe { ck_cb_own_uid() }
@@ -323,7 +344,24 @@ fn valid_extension_id(id: &str) -> bool {
     true
 }
 
+fn win_reg_subkey(browser: &str) -> Result<&str, String> {
+    match browser {
+        "" | "chrome" => Ok("Google\\Chrome"),
+        "chrome-beta" => Ok("Google\\Chrome Beta"),
+        "chrome-canary" => Ok("Google\\Chrome SxS"),
+        "chrome-for-testing" => Ok("Google\\Chrome for Testing"),
+        "chromium" => Ok("Chromium"),
+        "brave" => Ok("BraveSoftware\\Brave-Browser"),
+        "edge" => Ok("Microsoft\\Edge"),
+        _ => Err(format!("unknown browser '{}': use chrome, chrome-beta, chrome-canary, chrome-for-testing, chromium, brave, edge or all", browser)),
+    }
+}
+
 fn host_manifest_dir(browser: &str) -> Result<String, String> {
+    if std::env::consts::OS == "windows" {
+        let _ = win_reg_subkey(browser)?;
+        return Ok(env_or("CLACKIUM_NM_DIR", bridge_dir()));
+    }
     let mac = cfg!(target_os = "macos");
     let sub = match browser {
         "" | "chrome" => if mac { "Google/Chrome" } else { "google-chrome" },
@@ -444,7 +482,7 @@ pub fn install_host(extension_id: &str, browser: &str, bin_path: &str) -> Result
     if !valid_extension_id(extension_id) {
         return Err("the extension ID must be the 32 letters a-p shown in the extension popup".to_string());
     }
-    if !bin_path.starts_with("/") {
+    if !is_abs_path(bin_path) {
         return Err(format!("the binary path must be absolute: {}", bin_path));
     }
     let mut targets: Vec<(String, String)> = Vec::new();
@@ -457,8 +495,13 @@ pub fn install_host(extension_id: &str, browser: &str, bin_path: &str) -> Result
     }
     let own = bridge_dir();
     private_dir(&own)?;
-    let launcher = format!("{}/native-host.sh", own);
-    write_file(&launcher, &format!("#!/bin/sh\nexec {} bridge host \"$@\"\n", shell_quote(bin_path)), 493)?;
+    let win = std::env::consts::OS == "windows";
+    let launcher = if win { format!("{}\\native-host.cmd", own) } else { format!("{}/native-host.sh", own) };
+    if win {
+        write_file(&launcher, &format!("@echo off\r\n\"{}\" bridge host %*\r\n", bin_path), 493)?;
+    } else {
+        write_file(&launcher, &format!("#!/bin/sh\nexec {} bridge host \"$@\"\n", shell_quote(bin_path)), 493)?;
+    }
     let manifest = json!({
         "name": HOST_NAME,
         "description": "Clackium cookie bridge",
@@ -491,7 +534,7 @@ pub fn install_host(extension_id: &str, browser: &str, bin_path: &str) -> Result
             }
             return Err(msg);
         }
-        let path = format!("{}/{}.json", dir, HOST_NAME);
+        let path = if win { format!("{}\\{}.json", dir, HOST_NAME) } else { format!("{}/{}.json", dir, HOST_NAME) };
         if let Err(e) = write_file(&path, &manifest.to_string(), 420) {
             if all_mode {
                 skipped.push(format!("{}: {}", name, e));
@@ -499,6 +542,14 @@ pub fn install_host(extension_id: &str, browser: &str, bin_path: &str) -> Result
                 continue;
             }
             return Err(e);
+        }
+        if win {
+            if let Ok(sub) = win_reg_subkey(name) {
+                let reg_key = format!("HKCU\\Software\\{}\\NativeMessagingHosts\\{}", sub, HOST_NAME);
+                let _ = std::process::Command::new("reg.exe")
+                    .args(["add", &reg_key, "/ve", "/t", "REG_SZ", "/d", &path, "/f"])
+                    .status();
+            }
         }
         paths.push(path);
     }

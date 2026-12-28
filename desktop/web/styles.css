@@ -456,8 +456,21 @@ body.mirror *, body.mirror *::before, body.mirror *::after { animation: none !im
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
 @media (prefers-reduced-transparency: reduce) {
-  .glass, .sheet, #popover, #find { background: var(--solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .glass, .sheet, #popover, #find, .ctxmenu, .bm-pill, .scrim, #sidebar, #appbar { background: var(--solid) !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
 }
+:root[data-reduce-transparency="1"] .glass,
+:root[data-reduce-transparency="1"] .sheet,
+:root[data-reduce-transparency="1"] #popover,
+:root[data-reduce-transparency="1"] #find,
+:root[data-reduce-transparency="1"] .ctxmenu,
+:root[data-reduce-transparency="1"] .bm-pill,
+:root[data-reduce-transparency="1"] .scrim,
+:root[data-reduce-transparency="1"] #sidebar,
+:root[data-reduce-transparency="1"] #appbar,
+:root[data-low-power="1"] .scrim,
+:root[data-low-power="1"] .ctxmenu,
+:root[data-low-power="1"] .bm-pill { background: var(--solid) !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+:root[data-occluded="1"] *, :root[data-occluded="1"] *::before, :root[data-occluded="1"] *::after { animation-play-state: paused !important; }
 
 /* Native macOS-style Left-Panel Downloads Manager */
 #d-downloads .dl-ring { position: absolute; inset: 1px; width: 24px; height: 24px; transform: rotate(-90deg); opacity: 0; transition: opacity .2s ease; pointer-events: none; }

@@ -1,11 +1,13 @@
 // Update contract v1: anonymous daily check, verified download, atomic swap with one rollback.
 
 use std::io::{Read, Write, BufRead, IsTerminal};
+#[cfg(not(target_os = "windows"))]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(not(target_os = "windows"))]
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
-pub const VERSION: &str = "0.4.0";
+pub const VERSION: &str = "0.5.0";
 
 const AGENT: &str = "clackium-update-check";
 const DAY: u64 = 86400;
@@ -40,10 +42,16 @@ fn now() -> u64 {
 }
 
 fn home() -> String {
-    std::env::var("HOME").unwrap_or(".".to_string())
+    let h = std::env::var("HOME").unwrap_or(String::new());
+    if !h.is_empty() { return h; }
+    std::env::var("USERPROFILE").unwrap_or(".".to_string())
 }
 
 fn cache_dir() -> String {
+    if std::env::consts::OS == "windows" {
+        let la = std::env::var("LOCALAPPDATA").unwrap_or(String::new());
+        if !la.is_empty() { return format!("{}\\Clackium\\cache", la); }
+    }
     let xdg = std::env::var("XDG_CACHE_HOME").unwrap_or(String::new());
     if !xdg.is_empty() {
         format!("{}/clackium", xdg)
@@ -55,6 +63,10 @@ fn cache_dir() -> String {
 }
 
 fn config_dir() -> String {
+    if std::env::consts::OS == "windows" {
+        let la = std::env::var("LOCALAPPDATA").unwrap_or(String::new());
+        if !la.is_empty() { return format!("{}\\Clackium\\config", la); }
+    }
     let xdg = std::env::var("XDG_CONFIG_HOME").unwrap_or(String::new());
     if !xdg.is_empty() { format!("{}/clackium", xdg) } else { format!("{}/.config/clackium", home()) }
 }
@@ -68,16 +80,24 @@ fn config_path() -> String {
 }
 
 fn write_private(path: &str, text: &str) -> Result<(), String> {
-    if let Some((dir, _)) = path.rsplit_once('/') {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            return Err(format!("cannot create {}: {}", dir, e));
+    if let Some(idx) = path.rfind('/').or_else(|| path.rfind('\\')) {
+        let dir = &path[..idx];
+        if !dir.is_empty() {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                return Err(format!("cannot create {}: {}", dir, e));
+            }
         }
     }
     let tmp = format!("{}.{}.tmp", path, std::process::id());
-    let written = std::fs::write(tmp.as_str(), text).is_ok()
-        && std::fs::set_permissions(tmp.as_str(), std::fs::Permissions::from_mode(0o600)).is_ok()
-        && std::fs::rename(tmp.as_str(), path).is_ok();
-    if written {
+    let mut ok = std::fs::write(tmp.as_str(), text).is_ok();
+    #[cfg(not(target_os = "windows"))]
+    if ok {
+        ok = std::fs::set_permissions(tmp.as_str(), std::fs::Permissions::from_mode(0o600)).is_ok();
+    }
+    if ok {
+        ok = std::fs::rename(tmp.as_str(), path).is_ok();
+    }
+    if ok {
         Ok(())
     } else {
         let _ = std::fs::remove_file(tmp.as_str());
@@ -154,6 +174,16 @@ fn repository() -> Result<String, String> {
 }
 
 fn curl(url: &str, seconds: u64, out: &str) -> Result<String, String> {
+    if std::env::consts::OS == "windows" && out.is_empty() {
+        let mut opts = crate::http_client::FetchOptions::get();
+        opts.timeout_ms = (seconds * 1000) as i64;
+        opts.user_agent = AGENT.to_string();
+        let resp = crate::http_client::fetch(url, &opts, None);
+        if !resp.ok {
+            return Err(if resp.error.is_empty() { format!("HTTP status {}", resp.status) } else { resp.error });
+        }
+        return Ok(resp.body);
+    }
     let mut cmd = Command::new("curl");
     cmd.args(["--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--user-agent", AGENT]);
     cmd.arg("--max-time").arg(format!("{}", seconds));
@@ -210,7 +240,8 @@ fn check_now(seconds: u64) -> UpdateState {
 /// Release archive for this system, named as the release build script names it.
 pub fn asset_name(version: &str, os: &str, arch: &str) -> String {
     let cpu = if arch == "x86_64" { "x64" } else if os == "macos" && arch == "aarch64" { "arm64" } else { arch };
-    format!("clackium-headless-{}-{}-{}.tar.gz", version, os, cpu)
+    let ext = if os == "windows" { "zip" } else { "tar.gz" };
+    format!("clackium-headless-{}-{}-{}.{}", version, os, cpu, ext)
 }
 
 /// The digest listed for `name` in a `SHA256SUMS` file.
@@ -236,6 +267,30 @@ pub fn verify_download(downloaded: &str, sums: &str, name: &str) -> Result<(), S
 }
 
 /// Swaps `fresh` over `target`, keeping the old file as `<target>.previous`.
+#[cfg(target_os = "windows")]
+pub fn swap_in(fresh: &str, target: &str) -> Result<(), String> {
+    // On Windows a running .exe cannot be overwritten in place, but can be renamed aside.
+    let staged = format!("{}.new", target);
+    let previous = format!("{}.previous", target);
+    if std::fs::copy(fresh, staged.as_str()).is_err() {
+        let _ = std::fs::remove_file(staged.as_str());
+        return Err(format!("cannot stage {}", target));
+    }
+    let _ = std::fs::remove_file(previous.as_str());
+    if std::fs::rename(target, previous.as_str()).is_err() {
+        let _ = std::fs::remove_file(staged.as_str());
+        return Err(format!("cannot move current {} aside", target));
+    }
+    if std::fs::rename(staged.as_str(), target).is_ok() {
+        Ok(())
+    } else {
+        let _ = std::fs::rename(previous.as_str(), target);
+        let _ = std::fs::remove_file(staged.as_str());
+        Err(format!("cannot replace {}", target))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
 pub fn swap_in(fresh: &str, target: &str) -> Result<(), String> {
     // Staged next to the target so the final rename is atomic.
     let staged = format!("{}.new", target);
@@ -257,9 +312,27 @@ pub fn rollback_file(target: &str) -> Result<(), String> {
     if !std::path::Path::new(previous.as_str()).exists() {
         return Err("there is no previous version to restore".to_string());
     }
-    match std::fs::rename(previous.as_str(), target) {
-        Ok(_) => Ok(()),
-        Err(e) => Err(format!("cannot restore {}: {}", target, e)),
+    if std::env::consts::OS == "windows" {
+        let aside = format!("{}.rollback-tmp", target);
+        let _ = std::fs::remove_file(aside.as_str());
+        if let Err(e) = std::fs::rename(target, aside.as_str()) {
+            return Err(format!("cannot move current {} aside: {}", target, e));
+        }
+        match std::fs::rename(previous.as_str(), target) {
+            Ok(_) => {
+                let _ = std::fs::remove_file(aside.as_str());
+                Ok(())
+            }
+            Err(e) => {
+                let _ = std::fs::rename(aside.as_str(), target);
+                Err(format!("cannot restore {}: {}", target, e))
+            }
+        }
+    } else {
+        match std::fs::rename(previous.as_str(), target) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!("cannot restore {}: {}", target, e)),
+        }
     }
 }
 
@@ -308,7 +381,8 @@ pub fn verify_binary_signature(path: &str) -> Result<(), String> {
 }
 
 fn unpack(archive: &str, dir: &str) -> Result<(), String> {
-    match Command::new("tar").args(["-xzf", archive, "-C", dir]).status() {
+    let flag = if archive.ends_with(".zip") { "-xf" } else { "-xzf" };
+    match Command::new("tar").args([flag, archive, "-C", dir]).status() {
         Ok(s) => if s.success() { Ok(()) } else { Err("cannot unpack the release archive".to_string()) },
         Err(e) => Err(format!("cannot run tar: {}", e)),
     }
@@ -331,7 +405,7 @@ fn download_and_install(version: &str) -> Result<(), String> {
         curl(format!("{}/{}", base, name).as_str(), 600, file.as_str())?;
         verify_download(file.as_str(), sums.as_str(), name.as_str())?;
         unpack(file.as_str(), dir.as_str())?;
-        let bin = format!("{}/clackium", dir);
+        let bin = if std::env::consts::OS == "windows" { format!("{}/clackium.exe", dir) } else { format!("{}/clackium", dir) };
         verify_binary_signature(bin.as_str())?;
         swap_in(bin.as_str(), exe.as_str())
     });
@@ -484,10 +558,21 @@ fn start_auto_update() {
     let opened = std::fs::OpenOptions::new().create(true).append(true).open(log.as_str());
     let Ok(out) = opened else { return; };
     let Ok(err) = out.try_clone() else { return; };
-    let mut cmd = Command::new("nice");
-    cmd.arg(exe.as_str()).arg("update").arg("--cached").stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::from(err)).process_group(0);
-    if let Err(e) = cmd.spawn() {
-        eprintln!("clackium: cannot start the background update: {}", e);
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new(exe.as_str());
+        cmd.arg("update").arg("--cached").stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::from(err));
+        if let Err(e) = cmd.spawn() {
+            eprintln!("clackium: cannot start the background update: {}", e);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut cmd = Command::new("nice");
+        cmd.arg(exe.as_str()).arg("update").arg("--cached").stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::from(err)).process_group(0);
+        if let Err(e) = cmd.spawn() {
+            eprintln!("clackium: cannot start the background update: {}", e);
+        }
     }
 }
 
@@ -617,6 +702,7 @@ fn bad_checksum_refuses_and_rollback_restores() {
 
 #[test]
 fn symlinked_app_binary_is_seen_as_the_app() {
+    if std::env::consts::OS == "windows" { return; }
     let dir: String = scratch();
     let inner = format!("{}/X.app/Contents/MacOS", dir);
     std::fs::create_dir_all(inner.as_str()).unwrap();

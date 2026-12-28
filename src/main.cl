@@ -21,7 +21,7 @@ mod webapp;
 
 use serde_json::{json, Value};
 
-const VERSION: &str = "0.4.0";
+const VERSION: &str = "0.5.0";
 
 fn print_help() {
     println!("Clackium {} — fast native browser in Clack (desktop + headless QA/agent engine)", VERSION);
@@ -244,7 +244,7 @@ fn cmd_extract_family(cmd: &str, args: &[String]) -> i32 {
     };
     let _ = save_changes(&mut jar, &jpath, &before);
 
-    if cmd == "html" {
+    if cmd == "html" || cmd == "fetch" {
         println!("{}", body);
         return 0;
     }
@@ -923,6 +923,8 @@ fn cmd_doctor() -> i32 {
     let jar = cookies::CookieJar::load(&jpath);
     let out = json!({
         "version": VERSION,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
         "fast_engine": "clack-native-html5-css4",
         "render_engine_available": render::is_available(),
         "cookie_jar_path": jpath,
@@ -989,7 +991,7 @@ fn main() {
         }
         "gui-mirror" => {
             let url = first_positional(rest).map(|s| normalize_url(&s)).unwrap_or_else(|| "about:blank".to_string());
-            let out = get_flag_val(rest, "--output", "-o").unwrap_or_else(|| "/tmp/screenshots/clackium-gui-mirror.png".to_string());
+            let out = get_flag_val(rest, "--output", "-o").unwrap_or_else(|| format!("{}/screenshots/clackium-gui-mirror.png", std::env::temp_dir().display()));
             let w: i64 = get_flag_val(rest, "--width", "").and_then(|s| s.parse::<i64>().ok()).unwrap_or(1440);
             let h: i64 = get_flag_val(rest, "--height", "").and_then(|s| s.parse::<i64>().ok()).unwrap_or(900);
             match gui::mirror_screenshot(&url, &out, w, h) {
@@ -1003,7 +1005,7 @@ fn main() {
                 }
             }
         }
-        "html" | "markdown" | "text" | "links" | "meta" | "tables" | "extract" => cmd_extract_family(cmd, rest),
+        "fetch" | "html" | "markdown" | "text" | "links" | "meta" | "tables" | "extract" => cmd_extract_family(cmd, rest),
         "screenshot" | "pdf" | "eval" | "snapshot" | "audit" | "run" => cmd_render_family(cmd, rest),
         "crawl" => cmd_crawl(rest),
         "cookies" => cmd_cookies(rest),
@@ -1012,7 +1014,7 @@ fn main() {
         "session" => cmd_session(rest),
         "serve" => cmd_serve(rest),
         "mcp" => cmd_mcp(rest),
-        "doctor" => cmd_doctor(),
+        "doctor" | "status" => cmd_doctor(),
         "update" => update::run_update_cli(rest),
         _ => {
             if cmd.starts_with("http://") || cmd.starts_with("https://") {
@@ -1046,6 +1048,7 @@ fn failed_session_replies_exit_non_zero() {
 
 #[test]
 fn unwritable_jar_is_an_error() {
+    if std::env::consts::OS == "windows" { return; }
     let mut jar = cookies::CookieJar::new();
     assert!(save_changes(&mut jar, "/dev/null/cookies.json", &[]).is_ok());
     jar.cookies = cookies::CookieJar::from_netscape("a.test\tFALSE\t/\tFALSE\t0\tk\tv");

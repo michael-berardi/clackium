@@ -56,6 +56,8 @@
     return last2;
   };
   let favRev = 0;
+  const favRevByHost = new Map();
+  const favHostKey = (urlOrHost) => { const nh = normHost(urlOrHost); if (!nh) return ""; return (favRevByHost.get(nh) || 0) + ":" + (favRevByHost.get(apexHost(nh)) || 0) + ":" + favRev; };
   const favOf = (urlOrHost, explicit) => {
     if (explicit) return explicit;
     const nh = normHost(urlOrHost);
@@ -99,8 +101,8 @@
     if (res) apply(res);
     return res;
   }
-  const KEYS = ['version', 'mode', 'webapp', 'appearance', 'compact', 'fullscreen', 'privateMode', 'homepage', 'windowLights', 'tabs', 'activeTabId', 'bookmarks', 'bookmarkFolders', 'history', 'downloads', 'webapps'];
-  const MERGED = ['shield', 'darkMode', 'bridge', 'update', 'passwords'];
+  const KEYS = ['version', 'mode', 'webapp', 'appearance', 'compact', 'fullscreen', 'privateMode', 'homepage', 'windowLights', 'tabs', 'activeTabId', 'bookmarks', 'bookmarkFolders', 'history', 'downloads', 'webapps', 'occluded', 'lowPower', 'reduceTransparency'];
+  const MERGED = ['shield', 'darkMode', 'bridge', 'update', 'passwords', 'perf'];
   function apply(patch) {
     if (!patch) return;
     const prevDl = state.downloads || [];
@@ -117,8 +119,18 @@
         }
       }
     }
+    if (patch.tabDelta && patch.tabDelta.id) {
+      const idx = state.tabs.findIndex((x) => x.id === patch.tabDelta.id);
+      if (idx >= 0) state.tabs[idx] = { ...state.tabs[idx], ...patch.tabDelta };
+    }
+    if (patch.historyAdd && patch.historyAdd.url) {
+      state.history = [patch.historyAdd, ...(state.history || [])].slice(0, 80);
+    }
     if (patch.favicons && typeof patch.favicons === 'object') { state.favicons = { ...state.favicons, ...patch.favicons }; favRev++; }
-    if (patch.faviconDelta && typeof patch.faviconDelta === 'object') { state.favicons = { ...state.favicons, ...patch.faviconDelta }; favRev++; }
+    if (patch.faviconDelta && typeof patch.faviconDelta === 'object') {
+      state.favicons = { ...state.favicons, ...patch.faviconDelta };
+      for (const hKey of Object.keys(patch.faviconDelta)) { favRevByHost.set(hKey, (favRevByHost.get(hKey) || 0) + 1); }
+    }
     for (const k of MERGED) if (patch[k]) state[k] = { ...state[k], ...patch[k] };
     if (patch.bookmarkFeedback && mirror) showBookmarkPill(!!patch.bookmarkFeedback.added, patch.bookmarkFeedback.title || '');
     if (patch.toast) toast(patch.toast.message || patch.toast, patch.toast.kind);
@@ -281,7 +293,7 @@
       close.setAttribute('aria-label', 'Close ' + title);
       if (main.lastElementChild.textContent !== title) main.lastElementChild.textContent = title;
       const resolvedFav = isBlank(t.url) ? '' : favOf(t.url || t.host, t.favicon);
-      const favKey = isBlank(t.url) ? '__start__' : ((t.host || title) + '|' + (resolvedFav ? resolvedFav.length + ':' + favRev : ''));
+      const favKey = isBlank(t.url) ? '__start__' : ((t.host || title) + '|' + (resolvedFav ? resolvedFav.length + ':' + favHostKey(t.url || t.host) : ''));
       if (el.favKey !== favKey) {
         el.favKey = favKey;
         if (isBlank(t.url)) {
@@ -314,7 +326,11 @@
   function render() {
     const t = tab();
     const b = document.body;
-    document.documentElement.dataset.appearance = state.appearance === 'light' ? 'light' : 'dark';
+    const rootEl = document.documentElement;
+    rootEl.dataset.appearance = state.appearance === 'light' ? 'light' : 'dark';
+    rootEl.dataset.occluded = state.occluded ? '1' : '0';
+    rootEl.dataset.lowPower = state.lowPower ? '1' : '0';
+    rootEl.dataset.reduceTransparency = state.reduceTransparency ? '1' : '0';
     b.classList.toggle('webapp', state.mode === 'webapp');
     b.classList.toggle('compact', !!state.compact);
     b.classList.toggle('fullscreen', !!state.fullscreen);
@@ -746,10 +762,11 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
       items.push({ title: title || url, url, kind, run, src });
     };
     for (const a of state.webapps) add(a.name, a.url, 'Web App', () => { closeOverlays(); act('native.webapp', { op: 'open', id: a.id }); }, a.iconDataUrl);
-    for (const t of state.tabs) if (!isBlank(t.url)) add(t.title, t.url, 'Tab', () => { closeOverlays(); selectTab(t.id); }, favOf(t.url || t.host, t.favicon));
-    for (const m of state.bookmarks) add(m.title, m.url, m.folder ? ('Bookmark · ' + m.folder) : 'Bookmark', () => navigateFromSpot(m.url), favOf(m.url, m.favicon));
-    for (const m of state.history) add(m.title, m.url, 'History', () => navigateFromSpot(m.url), favOf(m.url, m.favicon));
+    for (const t of state.tabs) if (!isBlank(t.url)) add(t.title, t.url, 'Tab', () => { closeOverlays(); selectTab(t.id); }, t.favicon || '');
+    for (const m of state.bookmarks) add(m.title, m.url, m.folder ? ('Bookmark · ' + m.folder) : 'Bookmark', () => navigateFromSpot(m.url), m.favicon || '');
+    for (const m of state.history) add(m.title, m.url, 'History', () => navigateFromSpot(m.url), m.favicon || '');
     items.splice(8);
+    for (const it of items) { if (!it.src && it.url) it.src = favOf(it.url, ''); }
     if (q) {
       const text = query.trim();
       const looksUrl = /^[a-z]+:\/\/|^[^\s]+\.[a-z]{2,}(\/|$)|^localhost(:|\/|$)/i.test(text);

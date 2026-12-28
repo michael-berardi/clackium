@@ -26,13 +26,36 @@ fn check_mirror_args(out_png: &str, width: i64, height: i64) -> Result<(), Strin
 }
 
 pub fn find_bezel_desktop_binary() -> Option<String> {
+    let win = std::env::consts::OS == "windows";
     if let Some(exe) = std::env::args().next() {
-        if let Some(idx) = exe.rfind('/') {
-            let sib = format!("{}/clackium-desktop", &exe[..idx]);
-            if std::fs::metadata(&sib).is_ok() {
-                return Some(sib);
+        let sep = exe.rfind('/').or_else(|| exe.rfind('\\'));
+        if let Some(idx) = sep {
+            let dir = &exe[..idx];
+            let names: &[&str] = if win { &["clackium-desktop.exe", "Clackium.exe"] } else { &["clackium-desktop"] };
+            for name in names {
+                let sib = format!("{}/{}", dir, name);
+                if std::fs::metadata(&sib).is_ok() {
+                    return Some(sib);
+                }
             }
         }
+    }
+    if win {
+        let la = env_or_empty("LOCALAPPDATA");
+        if !la.is_empty() {
+            for sub in ["Clackium\\Clackium.exe", "Clackium\\clackium-desktop.exe"] {
+                let p = format!("{}\\{}", la, sub);
+                if std::fs::metadata(&p).is_ok() {
+                    return Some(p);
+                }
+            }
+        }
+        for local_out in [".clack-out\\clackium-desktop.exe", ".clack-out\\Clackium.exe"] {
+            if std::fs::metadata(local_out).is_ok() {
+                return Some(local_out.to_string());
+            }
+        }
+        return None;
     }
     let installed = "/Applications/Clackium.app/Contents/MacOS/clackium-desktop".to_string();
     if std::fs::metadata(&installed).is_ok() {
@@ -47,7 +70,15 @@ pub fn find_bezel_desktop_binary() -> Option<String> {
 
 /// Launches the Bezel-powered desktop browser (Clackium.app).
 pub fn run_desktop_browser(initial_url: &str, _cookie_jar_path: &str) -> i32 {
-    let dir = data_dir_from(&env_or_empty("CLACKIUM_DATA_DIR"), &env_or_empty("HOME"));
+    let explicit = env_or_empty("CLACKIUM_DATA_DIR");
+    let dir = if !explicit.is_empty() {
+        explicit
+    } else if std::env::consts::OS == "windows" && !env_or_empty("LOCALAPPDATA").is_empty() {
+        format!("{}\\Clackium", env_or_empty("LOCALAPPDATA"))
+    } else {
+        let home = { let h = env_or_empty("HOME"); if h.is_empty() { env_or_empty("USERPROFILE") } else { h } };
+        data_dir_from("", &home)
+    };
     if let Some(bin) = find_bezel_desktop_binary() {
         let mut cmd = std::process::Command::new(&bin);
         if !dir.is_empty() {

@@ -4,6 +4,7 @@
 use std::io::{Read, Write, BufRead};
 use std::net::{TcpListener, TcpStream, Shutdown};
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(not(target_os = "windows"))]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
@@ -452,7 +453,14 @@ fn session_dir() -> String {
     if !base.is_empty() {
         return base;
     }
-    let home = std::env::var("HOME").unwrap_or(".".to_string());
+    if std::env::consts::OS == "windows" {
+        if let Ok(la) = std::env::var("LOCALAPPDATA") {
+            if !la.is_empty() { return format!("{}\\Clackium\\sessions", la); }
+        }
+    }
+    let home = std::env::var("HOME").ok().filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("USERPROFILE").ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| ".".to_string());
     format!("{}/.local/state/clackium/sessions", home)
 }
 
@@ -467,6 +475,7 @@ fn private_dir(dir: &str) -> Result<(), String> {
     if let Err(e) = std::fs::create_dir_all(dir) {
         return Err(format!("cannot create {}: {}", dir, e));
     }
+    #[cfg(not(target_os = "windows"))]
     if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
         return Err(format!("cannot restrict {}: {}", dir, e));
     }
@@ -518,7 +527,13 @@ pub fn run_session_daemon(session_name: &str, cookie_jar_path: &str) -> i32 {
             return 1;
         }
     };
-    if std::fs::set_permissions(path.as_str(), std::fs::Permissions::from_mode(0o600)).is_err() || listener.set_nonblocking(true).is_err() {
+    #[cfg(not(target_os = "windows"))]
+    if std::fs::set_permissions(path.as_str(), std::fs::Permissions::from_mode(0o600)).is_err() {
+        eprintln!("clackium: cannot secure the session socket");
+        let _ = std::fs::remove_file(path.as_str());
+        return 1;
+    }
+    if listener.set_nonblocking(true).is_err() {
         eprintln!("clackium: cannot secure the session socket");
         let _ = std::fs::remove_file(path.as_str());
         return 1;

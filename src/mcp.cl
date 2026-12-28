@@ -200,38 +200,57 @@ fn output_path(args: &serde_json::Value, ext: &[&str]) -> Result<String, String>
     let mut base = cwd.clone();
     if fixed.is_empty() {
         roots.push(std::env::temp_dir().display().to_string());
+        #[cfg(not(target_os = "windows"))]
         roots.push("/tmp".to_string());
         // A server started in "/" must not open the whole disk.
-        if cwd != "/" {
+        if cwd != "/" && !cwd.is_empty() {
             roots.push(cwd.clone());
         }
     } else {
-        base = if fixed.starts_with("/") { fixed.clone() } else { format!("{}/{}", cwd, fixed) };
+        base = if is_abs_path(fixed.as_str()) { fixed.clone() } else { format!("{}/{}", cwd, fixed) };
         roots.push(base.clone());
     }
     confine_output(p.as_str(), base.as_str(), &roots)
 }
 
+fn is_abs_path(p: &str) -> bool {
+    if p.starts_with("/") || p.starts_with("\\\\") { return true; }
+    let b = p.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+fn norm_sep(p: &str) -> String {
+    p.replace("\\", "/")
+}
+
 /// Resolves symlinks in the longest existing part of `path`.
 fn real_location(path: &str) -> String {
-    let mut head = path.to_string();
+    let mut head = norm_sep(path);
     let mut tail = String::new();
     loop {
         if let Ok(real) = std::fs::canonicalize(head.as_str()) {
-            return format!("{}{}", real.display().to_string().trim_end_matches('/'), tail);
+            let r = norm_sep(real.display().to_string().as_str());
+            return format!("{}{}", r.trim_end_matches('/'), tail);
         }
-        let Some((parent, name)) = head.rsplit_once('/') else { return path.to_string(); };
+        let Some((parent, name)) = head.rsplit_once('/') else { return norm_sep(path); };
         tail = format!("/{}{}", name, tail);
-        head = if parent.is_empty() { "/".to_string() } else { parent.to_string() };
+        if parent.is_empty() {
+            head = "/".to_string();
+        } else if parent.len() == 2 && parent.as_bytes()[1] == b':' {
+            return format!("{}{}", parent, tail);
+        } else {
+            head = parent.to_string();
+        }
     }
 }
 
 /// The absolute path to write, if it stays inside one of `roots`.
 fn confine_output(p: &str, base: &str, roots: &[String]) -> Result<String, String> {
-    if p.split('/').any(|part| part == "..") {
+    let np = norm_sep(p);
+    if np.split('/').any(|part| part == "..") {
         return Err(format!("output path must not contain '..': {}", p));
     }
-    let full = if p.starts_with("/") { p.to_string() } else { format!("{}/{}", base, p) };
+    let full = if is_abs_path(p) { np } else { format!("{}/{}", norm_sep(base).trim_end_matches('/'), np) };
     if let Ok(meta) = std::fs::symlink_metadata(full.as_str()) {
         if meta.file_type().is_symlink() {
             return Err(format!("output path is a symlink: {}", p));
@@ -767,12 +786,15 @@ fn file_writing_tools_are_not_read_only_and_paths_are_confined() {
             assert_eq!(tool["annotations"]["readOnlyHint"].as_bool(), Some(false));
         }
     }
-    let roots = vec!["/tmp".to_string()];
-    assert!(confine_output("a.png", "/tmp", &roots).is_ok());
-    assert!(confine_output("/tmp/x/a.png", "/tmp", &roots).is_ok());
-    assert!(confine_output("/tmp/../etc/a.png", "/tmp", &roots).is_err());
-    assert!(confine_output("../a.png", "/tmp", &roots).is_err());
-    assert!(confine_output("/etc/a.png", "/tmp", &roots).is_err());
+    let tmp = std::env::temp_dir().display().to_string();
+    let roots = vec![tmp.clone()];
+    assert!(confine_output("a.png", tmp.as_str(), &roots).is_ok());
+    assert!(confine_output(format!("{}/x/a.png", tmp).as_str(), tmp.as_str(), &roots).is_ok());
+    assert!(confine_output(format!("{}/../etc/a.png", tmp).as_str(), tmp.as_str(), &roots).is_err());
+    assert!(confine_output("../a.png", tmp.as_str(), &roots).is_err());
+    if std::env::consts::OS != "windows" {
+        assert!(confine_output("/etc/a.png", "/tmp", &vec!["/tmp".to_string()]).is_err());
+    }
 }
 
 #[test]
