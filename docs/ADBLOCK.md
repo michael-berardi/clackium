@@ -31,8 +31,6 @@ Stand-ins for common ad and analytics scripts answer the calls that sites make w
 | --- | ---: | ---: |
 | 30 captures | 49 | 0 |
 
-Any left with the shield on are "Recommended by" captions on a site's own staff picks.
-
 Home pages of 55 more sites were loaded with the shield off and on to look for damage. 53 loaded both ways, and none had a picture that broke because of the shield. The text that went missing was mostly ads and sponsored stories. On two sites some of the publisher's own recommended stories or video titles went with the widget that held them.
 
 ## Compared with other blockers
