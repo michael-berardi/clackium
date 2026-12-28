@@ -85,7 +85,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKFallbackVersion = @"0.5.1";
+static NSString *const CKFallbackVersion = @"0.5.2";
 static NSString *CKCurrentVersion(void) {
     static NSString *cached = nil;
     static dispatch_once_t onceToken;
@@ -158,6 +158,92 @@ static NSString *CKJarPath(void) {
     return [CKDataDir() stringByAppendingPathComponent:@"cookies.json"];
 }
 
+static NSString *CKDownloadStagingRoot(BOOL isPrivate) {
+    if (isPrivate) {
+        return [NSTemporaryDirectory() stringByAppendingPathComponent:@"clackium-private-downloads"];
+    }
+    NSArray<NSString *> *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+    NSString *base = caches.firstObject.length ? caches.firstObject : NSTemporaryDirectory();
+    NSString *bid = NSBundle.mainBundle.bundleIdentifier.length ? NSBundle.mainBundle.bundleIdentifier : @"dev.clackium.browser";
+    return [[base stringByAppendingPathComponent:bid] stringByAppendingPathComponent:@"downloads-staging"];
+}
+
+static NSString *CKSanitizeDownloadFilename(NSString * _Nullable raw, NSString * _Nullable fallback) {
+    NSString *cand = raw.length ? raw.lastPathComponent : (fallback.length ? fallback.lastPathComponent : @"download");
+    cand = [cand stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSCharacterSet *bad = [NSCharacterSet characterSetWithCharactersInString:@"/:\\"];
+    cand = [[cand componentsSeparatedByCharactersInSet:bad] componentsJoinedByString:@"_"];
+    cand = [[cand componentsSeparatedByCharactersInSet:NSCharacterSet.controlCharacterSet] componentsJoinedByString:@""];
+    if (!cand.length || [cand isEqualToString:@"."] || [cand isEqualToString:@".."]) cand = @"download";
+    if (cand.length > 200) {
+        NSString *ext = cand.pathExtension;
+        NSString *stem = cand.stringByDeletingPathExtension;
+        NSUInteger maxStem = ext.length && ext.length < 24 ? (199 - ext.length) : 200;
+        if (stem.length > maxStem) stem = [stem substringToIndex:maxStem];
+        cand = ext.length && ext.length < 24 ? [NSString stringWithFormat:@"%@.%@", stem, ext] : stem;
+    }
+    return cand;
+}
+
+static NSString *CKUniqueDownloadPath(NSString *dir, NSString *filename) {
+    NSString *safe = CKSanitizeDownloadFilename(filename, @"download");
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *dst = [dir stringByAppendingPathComponent:safe];
+    int n = 1;
+    NSString *baseName = safe.stringByDeletingPathExtension;
+    NSString *ext = safe.pathExtension;
+    while ([fm fileExistsAtPath:dst]) {
+        NSString *cand = ext.length ? [NSString stringWithFormat:@"%@ (%d).%@", baseName, n++, ext] : [NSString stringWithFormat:@"%@ (%d)", safe, n++];
+        dst = [dir stringByAppendingPathComponent:cand];
+    }
+    return dst;
+}
+
+static BOOL CKIsDownloadableURLString(NSString * _Nullable s) {
+    if (!s.length) return NO;
+    NSString *lo = s.lowercaseString;
+    return [lo hasPrefix:@"http://"] || [lo hasPrefix:@"https://"] || [lo hasPrefix:@"data:"] || [lo hasPrefix:@"blob:"];
+}
+
+static NSString *CKSanitizedReferer(NSString * _Nullable referer, NSURL * _Nullable targetURL) {
+    if (!referer.length || !targetURL) return @"";
+    NSURLComponents *rc = [NSURLComponents componentsWithString:referer];
+    if (!rc || !rc.scheme.length || !rc.host.length) return @"";
+    NSString *rs = rc.scheme.lowercaseString;
+    if (![rs isEqualToString:@"http"] && ![rs isEqualToString:@"https"]) return @"";
+    NSString *ts = targetURL.scheme.lowercaseString ?: @"";
+    if (![ts isEqualToString:@"http"] && ![ts isEqualToString:@"https"]) return @"";
+    if ([rs isEqualToString:@"https"] && [ts isEqualToString:@"http"]) return @"";
+    // Strip credentials, query, and fragment; cross-origin gets origin only.
+    rc.user = nil; rc.password = nil; rc.fragment = nil; rc.query = nil;
+    BOOL sameOrigin = ([rs isEqualToString:ts] &&
+                       [rc.host.lowercaseString isEqualToString:(targetURL.host.lowercaseString ?: @"")] &&
+                       (rc.port ? rc.port.integerValue : ([rs isEqualToString:@"https"] ? 443 : 80)) ==
+                       (targetURL.port ? targetURL.port.integerValue : ([ts isEqualToString:@"https"] ? 443 : 80)));
+    if (!sameOrigin) rc.path = @"/";
+    return rc.URL.absoluteString ?: @"";
+}
+
+static void CKCleanupStaleDownloadStaging(NSSet<NSString *> *protectedDirs) {
+    NSSet<NSString *> *keep = [protectedDirs copy] ?: [NSSet set];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-7.0 * 86400.0];
+        for (NSString *root in @[CKDownloadStagingRoot(NO), CKDownloadStagingRoot(YES)]) {
+            NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:root error:nil];
+            for (NSString *name in items) {
+                NSString *full = [root stringByAppendingPathComponent:name];
+                if ([keep containsObject:full] || [keep containsObject:name]) continue;
+                NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
+                NSDate *mod = attrs.fileModificationDate;
+                if (mod && [mod compare:cutoff] == NSOrderedAscending) {
+                    [fm removeItemAtPath:full error:nil];
+                }
+            }
+        }
+    });
+}
+
 static NSString *CKFindClackiumCLI(void) {
     NSString *bundleMacOS = [[NSBundle mainBundle] executablePath].stringByDeletingLastPathComponent;
     NSString *sib = [bundleMacOS stringByAppendingPathComponent:@"clackium"];
@@ -222,9 +308,12 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
 @interface CKWebView : WKWebView
 @property(nonatomic, copy, nullable) NSString *ctxLinkURL;
 @property(nonatomic, copy, nullable) NSString *ctxImageURL;
+@property(nonatomic, copy, nullable) NSString *ctxMediaURL;
+@property(nonatomic, copy, nullable) NSString *ctxReferer;
+@property(nonatomic, strong, nullable) WKFrameInfo *ctxFrameInfo;
 @property(nonatomic, copy, nullable) void (^onCtxOpenNewTab)(NSString *url);
 @property(nonatomic, copy, nullable) void (^onCtxOpenPrivate)(NSString *url);
-@property(nonatomic, copy, nullable) void (^onCtxSaveImage)(NSString *url);
+@property(nonatomic, copy, nullable) void (^onCtxDownload)(CKWebView *wv, NSString *url, NSString *referer, BOOL saveAs);
 - (void)stopSmoothScroll;
 - (void)ckTickSmoothScroll;
 @end
@@ -365,10 +454,46 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
     }
 }
 
+- (NSMenuItem *)ckDownloadItem:(NSString *)title url:(NSString *)url referer:(NSString *)ref saveAs:(BOOL)saveAs {
+    NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:title action:@selector(ckCtxDownloadItem:) keyEquivalent:@""];
+    it.target = self;
+    it.representedObject = @{@"url": url ?: @"", @"referer": ref ?: @"", @"saveAs": @(saveAs)};
+    return it;
+}
+
 - (void)willOpenMenu:(NSMenu *)menu withEvent:(NSEvent *)event {
     [super willOpenMenu:menu withEvent:event];
-    NSString *link = self.ctxLinkURL;
-    NSString *img = self.ctxImageURL;
+    NSString *link = self.ctxLinkURL ?: @"";
+    NSString *img = self.ctxImageURL ?: @"";
+    NSString *media = self.ctxMediaURL ?: @"";
+    NSString *ref = self.ctxReferer.length ? self.ctxReferer : (self.URL.absoluteString ?: @"");
+    BOOL canLink = CKIsDownloadableURLString(link);
+    BOOL canImg = CKIsDownloadableURLString(img);
+    BOOL canMedia = CKIsDownloadableURLString(media);
+
+    // Strip or rewire WebKit built-in download items so every right-click download uses our staged pipeline.
+    for (NSInteger i = (NSInteger)menu.numberOfItems - 1; i >= 0; i--) {
+        NSMenuItem *it = [menu itemAtIndex:i];
+        if (it.isSeparatorItem) continue;
+        NSString *ident = it.identifier ?: @"";
+        NSString *titleLow = it.title.lowercaseString ?: @"";
+        BOOL isLinkDl = ([ident isEqualToString:@"WKMenuItemIdentifierDownloadLinkedFile"] || [titleLow isEqualToString:@"download linked file"]);
+        BOOL isLinkDlAs = ([titleLow hasPrefix:@"download linked file as"]);
+        BOOL isImgDl = ([ident isEqualToString:@"WKMenuItemIdentifierDownloadImage"] || [titleLow isEqualToString:@"save image to downloads"] || [titleLow isEqualToString:@"download image"]);
+        BOOL isImgDlAs = ([titleLow hasPrefix:@"save image as"] || [titleLow hasPrefix:@"download image as"]);
+        BOOL isMediaDl = ([ident isEqualToString:@"WKMenuItemIdentifierDownloadMedia"] || [titleLow hasPrefix:@"download video"] || [titleLow hasPrefix:@"download audio"]);
+        if ((isLinkDl || isLinkDlAs) && canLink) {
+            it.target = self;
+            it.action = @selector(ckCtxDownloadItem:);
+            it.representedObject = @{@"url": link, @"referer": ref, @"saveAs": @(isLinkDlAs)};
+            [menu removeItemAtIndex:i];
+        } else if ((isImgDl || isImgDlAs) && canImg) {
+            [menu removeItemAtIndex:i];
+        } else if (isMediaDl && canMedia) {
+            [menu removeItemAtIndex:i];
+        }
+    }
+
     NSInteger idx = 0;
     if (link.length && ([link hasPrefix:@"http://"] || [link hasPrefix:@"https://"])) {
         NSMenuItem *openTab = [[NSMenuItem alloc] initWithTitle:@"Open Link in New Tab" action:@selector(ckCtxOpenTab:) keyEquivalent:@""];
@@ -379,14 +504,24 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
         openPriv.target = self;
         openPriv.representedObject = link;
         [menu insertItem:openPriv atIndex:idx++];
+    }
+    if (canLink) {
+        [menu insertItem:[self ckDownloadItem:@"Download Linked File" url:link referer:ref saveAs:NO] atIndex:idx++];
+        [menu insertItem:[self ckDownloadItem:@"Download Linked File As…" url:link referer:ref saveAs:YES] atIndex:idx++];
+    }
+    if (idx > 0 && (canImg || canMedia)) {
         [menu insertItem:[NSMenuItem separatorItem] atIndex:idx++];
     }
-    if (img.length && ([img hasPrefix:@"http://"] || [img hasPrefix:@"https://"])) {
-        NSMenuItem *saveImg = [[NSMenuItem alloc] initWithTitle:@"Save Image to Downloads" action:@selector(ckCtxSaveImage:) keyEquivalent:@""];
-        saveImg.target = self;
-        saveImg.representedObject = img;
-        [menu insertItem:saveImg atIndex:idx++];
-        if (!link.length) [menu insertItem:[NSMenuItem separatorItem] atIndex:idx++];
+    if (canImg) {
+        [menu insertItem:[self ckDownloadItem:@"Save Image to Downloads" url:img referer:ref saveAs:NO] atIndex:idx++];
+        [menu insertItem:[self ckDownloadItem:@"Save Image As…" url:img referer:ref saveAs:YES] atIndex:idx++];
+    }
+    if (canMedia) {
+        [menu insertItem:[self ckDownloadItem:@"Download Media to Downloads" url:media referer:ref saveAs:NO] atIndex:idx++];
+        [menu insertItem:[self ckDownloadItem:@"Save Media As…" url:media referer:ref saveAs:YES] atIndex:idx++];
+    }
+    if (idx > 0 && menu.numberOfItems > idx && ![menu itemAtIndex:idx].isSeparatorItem) {
+        [menu insertItem:[NSMenuItem separatorItem] atIndex:idx++];
     }
 }
 
@@ -400,9 +535,12 @@ static BOOL CKCookieDictEqual(NSDictionary *a, NSDictionary *b) {
     if (u.length && self.onCtxOpenPrivate) self.onCtxOpenPrivate(u);
 }
 
-- (void)ckCtxSaveImage:(NSMenuItem *)sender {
-    NSString *u = [sender.representedObject isKindOfClass:NSString.class] ? sender.representedObject : nil;
-    if (u.length && self.onCtxSaveImage) self.onCtxSaveImage(u);
+- (void)ckCtxDownloadItem:(NSMenuItem *)sender {
+    NSDictionary *info = [sender.representedObject isKindOfClass:NSDictionary.class] ? sender.representedObject : nil;
+    NSString *u = [info[@"url"] isKindOfClass:NSString.class] ? info[@"url"] : nil;
+    NSString *ref = [info[@"referer"] isKindOfClass:NSString.class] ? info[@"referer"] : @"";
+    BOOL saveAs = [info[@"saveAs"] boolValue];
+    if (u.length && self.onCtxDownload) self.onCtxDownload(self, u, ref, saveAs);
 }
 @end
 
@@ -525,6 +663,7 @@ typedef NS_ENUM(NSInteger, CKTabLifecycleState) {
 @property(nonatomic, strong) NSMutableArray<NSMutableDictionary *> *downloads;
 @property(nonatomic, strong) NSMapTable<WKDownload *, NSMutableDictionary *> *activeDownloads;
 @property(nonatomic, strong) NSMapTable<NSProgress *, WKDownload *> *downloadProgressMap;
+@property(nonatomic, strong) NSMapTable<WKDownload *, NSDictionary *> *downloadMetaMap;
 @property(nonatomic) CFAbsoluteTime lastDownloadEmitTime;
 
 @property(nonatomic, strong) NSMutableDictionary *bridgeState;
@@ -620,6 +759,7 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
     _downloads = [NSMutableArray new];
     _activeDownloads = [NSMapTable strongToStrongObjectsMapTable];
     _downloadProgressMap = [NSMapTable strongToStrongObjectsMapTable];
+    _downloadMetaMap = [NSMapTable strongToStrongObjectsMapTable];
     _homepage = @"";
     _ioQueue = dispatch_queue_create("dev.clackium.io", DISPATCH_QUEUE_SERIAL);
     _captureQueue = dispatch_queue_create("dev.clackium.capture", DISPATCH_QUEUE_SERIAL);
@@ -748,11 +888,12 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
                         if (![it isKindOfClass:NSDictionary.class]) continue;
                         if (it[@"id"] && [seenD containsObject:it[@"id"]]) continue;
                         NSMutableDictionary *d = [it mutableCopy];
-                        if ([d[@"state"] isEqualToString:@"active"]) d[@"state"] = @"failed";
+                        if ([d[@"state"] isEqualToString:@"active"]) { d[@"state"] = @"failed"; if (![d[@"error"] isKindOfClass:NSString.class] || ![(NSString *)d[@"error"] length]) d[@"error"] = @"Interrupted when Clackium closed"; }
                         [st.downloads addObject:d];
                     }
                 }
                 st.dataLoaded = YES;
+                [st cleanupUnreferencedDownloadStaging];
                 [st syncPinnedFaviconHosts];
                 if (st.readyForEvents) {
                     [st emitPartialState:@{
@@ -1159,6 +1300,37 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
     NSString *path = [CKDataDir() stringByAppendingPathComponent:@"history.json"];
     NSArray *trimmed = self.history.count > 1000 ? [self.history subarrayWithRange:NSMakeRange(0, 1000)] : [self.history copy];
     dispatch_async(self.ioQueue, ^{ CKWriteJSONFile(path, trimmed); });
+}
+
+- (void)cleanupUnreferencedDownloadStaging {
+    NSMutableSet<NSString *> *keep = [NSMutableSet new];
+    for (NSDictionary *d in self.downloads) {
+        if ([d[@"state"] isEqualToString:@"active"] || [d[@"needsSave"] boolValue]) {
+            NSString *sd = [d[@"stagingDir"] isKindOfClass:NSString.class] ? d[@"stagingDir"] : @"";
+            if (sd.length) { [keep addObject:sd]; [keep addObject:sd.lastPathComponent]; }
+        }
+    }
+    for (NSDictionary *d in self.activeDownloads.objectEnumerator.allObjects) {
+        NSString *sd = [d[@"stagingDir"] isKindOfClass:NSString.class] ? d[@"stagingDir"] : @"";
+        if (sd.length) { [keep addObject:sd]; [keep addObject:sd.lastPathComponent]; }
+    }
+    CKCleanupStaleDownloadStaging(keep);
+}
+
+- (void)trimDownloadsHistory {
+    // Preserve ALL active and needsSave entries; trim only oldest finished/clearable records beyond 40.
+    NSInteger keptClearable = 0;
+    NSInteger maxTotal = 40;
+    NSMutableArray<NSMutableDictionary *> *out = [NSMutableArray new];
+    for (NSMutableDictionary *d in self.downloads) {
+        BOOL protectedRec = ([d[@"state"] isEqualToString:@"active"] || [d[@"needsSave"] boolValue]);
+        if (protectedRec) {
+            [out addObject:d];
+        } else if (out.count < (NSUInteger)maxTotal || keptClearable < 10) {
+            if (keptClearable < maxTotal) { [out addObject:d]; keptClearable++; }
+        }
+    }
+    [self.downloads setArray:out];
 }
 
 - (void)saveDownloads {
@@ -1955,7 +2127,19 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     static WKUserScript *hoverScript = nil;
     static dispatch_once_t ctxOnce;
     dispatch_once(&ctxOnce, ^{
-        NSString *ctxJS = @"document.addEventListener('contextmenu',function(e){try{var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;var im=e.target&&e.target.closest?e.target.closest('img[src]'):null;window.webkit.messageHandlers.clackiumCtx.postMessage({link:a?a.href:'',img:im?(im.currentSrc||im.src):''});}catch(_){}},true);";
+        NSString *ctxJS = @"(function(){if(window.__ckCtx)return;window.__ckCtx=1;"
+            @"var pick=function(e){var path=(e&&e.composedPath)?e.composedPath():[];var els=path.slice();"
+            @"if(e&&typeof e.clientX==='number'&&document.elementsFromPoint){try{var pt=document.elementsFromPoint(e.clientX,e.clientY)||[];for(var j=0;j<pt.length;j++){if(els.indexOf(pt[j])<0)els.push(pt[j]);}}catch(_){}}"
+            @"var link='',img='',media='';"
+            @"for(var i=0;i<els.length;i++){var n=els[i];if(!n||n.nodeType!==1)continue;var t=n.tagName;"
+            @"if(!link&&(t==='A'||t==='AREA')&&n.hasAttribute('href')&&n.href)link=n.href;"
+            @"if(!img&&t==='IMG'){var s=n.currentSrc||n.src||n.getAttribute('src')||'';if(s)img=s;}"
+            @"if(!img&&t==='SOURCE'&&n.parentElement&&n.parentElement.tagName==='PICTURE'){var pi=n.parentElement.querySelector('img');if(pi)img=pi.currentSrc||pi.src||'';}"
+            @"if(!media&&(t==='VIDEO'||t==='AUDIO')){var ms=n.currentSrc||n.src||'';if(ms)media=ms;}}"
+            @"if(!link&&e&&e.target&&e.target.closest){var ca=e.target.closest('a[href]');if(ca&&ca.href)link=ca.href;}"
+            @"try{window.webkit.messageHandlers.clackiumCtx.postMessage({link:link,img:img,media:media,referer:location.href||''});}catch(_){}};"
+            @"document.addEventListener('mousedown',function(e){if(e&&e.button===2)pick(e);},true);"
+            @"document.addEventListener('contextmenu',pick,true);})();";
         ctxScript = [[WKUserScript alloc] initWithSource:ctxJS injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO inContentWorld:CKContextMenuContentWorld()];
         NSString *hoverJS = @"(function(){if(window.__ckHover)return;window.__ckHover=1;var last='';"
             @"var send=function(u){u=u||'';if(u===last)return;last=u;try{window.webkit.messageHandlers.clackiumLinkHover.postMessage({href:u});}catch(_){}};"
@@ -2114,16 +2298,10 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
             [t launchAndReturnError:nil];
         }
     };
-    wv.onCtxSaveImage = ^(NSString *imgUrl) {
+    wv.onCtxDownload = ^(CKWebView *clickedWV, NSString *dlUrl, NSString *refUrl, BOOL saveAs) {
         CKBezelController *st = wCtx;
-        NSURL *iu = [NSURL URLWithString:imgUrl];
-        if (!st || !iu) return;
-        CKBezelTab *at = [st activeTab];
-        if (at && at.webView) {
-            [at.webView startDownloadUsingRequest:[NSURLRequest requestWithURL:iu] completionHandler:^(WKDownload *dl) {
-                dl.delegate = st;
-            }];
-        }
+        if (!st) return;
+        [st startDownloadOnWebView:clickedWV urlString:dlUrl referer:refUrl saveAs:saveAs];
     };
     CKBezelTab *tab = [CKBezelTab new];
     tab.tabId = [NSString stringWithFormat:@"t%ld", (long)self.nextTabSeq++];
@@ -2441,16 +2619,10 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
             @try { [t launchAndReturnError:nil]; } @catch (__unused NSException *e) {}
         }
     };
-    wv.onCtxSaveImage = ^(NSString *imgUrl) {
+    wv.onCtxDownload = ^(CKWebView *clickedWV, NSString *dlUrl, NSString *refUrl, BOOL saveAs) {
         CKBezelController *st = wCtx;
-        NSURL *iu = [NSURL URLWithString:imgUrl];
-        if (!st || !iu) return;
-        CKBezelTab *at = [st activeTab];
-        if (at && at.webView) {
-            [at.webView startDownloadUsingRequest:[NSURLRequest requestWithURL:iu] completionHandler:^(WKDownload *dl) {
-                dl.delegate = st;
-            }];
-        }
+        if (!st) return;
+        [st startDownloadOnWebView:clickedWV urlString:dlUrl referer:refUrl saveAs:saveAs];
     };
     tab.webView = wv;
     [self beginNavigationVeilForWebView:wv hideContent:YES scheduleSafety:YES];
@@ -2659,6 +2831,9 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
             NSDictionary *d = (NSDictionary *)message.body;
             cw.ctxLinkURL = [d[@"link"] isKindOfClass:NSString.class] ? d[@"link"] : @"";
             cw.ctxImageURL = [d[@"img"] isKindOfClass:NSString.class] ? d[@"img"] : @"";
+            cw.ctxMediaURL = [d[@"media"] isKindOfClass:NSString.class] ? d[@"media"] : @"";
+            cw.ctxReferer = [d[@"referer"] isKindOfClass:NSString.class] ? d[@"referer"] : @"";
+            cw.ctxFrameInfo = message.frameInfo;
         }
         return;
     }
@@ -3006,7 +3181,8 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
     NSURL *u = action.request.URL;
     if (action.shouldPerformDownload) {
         [webView startDownloadUsingRequest:action.request completionHandler:^(WKDownload * _Nonnull dl) {
-            dl.delegate = self;
+            if (dl) dl.delegate = self;
+            else [self emitToast:@"Could not start download" kind:@"error"];
         }];
         return nil;
     }
@@ -3305,32 +3481,325 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
     }
 }
 
-- (void)download:(WKDownload *)download decideDestinationUsingResponse:(NSURLResponse *)response suggestedFilename:(NSString *)suggestedFilename completionHandler:(void (^)(NSURL * _Nullable))completionHandler {
-    NSString *dlDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
-    [NSFileManager.defaultManager createDirectoryAtPath:dlDir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *safe = suggestedFilename.lastPathComponent.length ? suggestedFilename.lastPathComponent : (response.suggestedFilename.lastPathComponent.length ? response.suggestedFilename.lastPathComponent : @"download");
-    NSString *dst = [dlDir stringByAppendingPathComponent:safe];
-    int n = 1;
-    NSString *baseName = safe.stringByDeletingPathExtension;
-    NSString *ext = safe.pathExtension;
-    while ([NSFileManager.defaultManager fileExistsAtPath:dst]) {
-        NSString *cand = ext.length ? [NSString stringWithFormat:@"%@ (%d).%@", baseName, n++, ext] : [NSString stringWithFormat:@"%@ (%d)", safe, n++];
-        dst = [dlDir stringByAppendingPathComponent:cand];
+- (void)startDownloadOnWebView:(WKWebView * _Nullable)wv urlString:(NSString *)urlStr referer:(NSString * _Nullable)referer saveAs:(BOOL)saveAs {
+    WKWebView *target = wv ?: [self activeTab].webView;
+    if (!target || !CKIsDownloadableURLString(urlStr)) {
+        [self emitToast:@"Unsupported download link" kind:@"error"];
+        return;
     }
+    NSString *lo = urlStr.lowercaseString;
+    if ([lo hasPrefix:@"blob:"]) {
+        [self downloadBlobURL:urlStr onWebView:target referer:referer saveAs:saveAs];
+        return;
+    }
+    NSURL *u = [NSURL URLWithString:urlStr];
+    if (!u) {
+        [self emitToast:@"Invalid download URL" kind:@"error"];
+        return;
+    }
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:u];
+    req.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    NSString *ref = referer.length ? referer : (target.URL.absoluteString ?: @"");
+    NSString *safeRef = CKSanitizedReferer(ref, u);
+    if (safeRef.length) {
+        [req setValue:safeRef forHTTPHeaderField:@"Referer"];
+    }
+    __weak CKBezelController *wself = self;
+    [target startDownloadUsingRequest:req completionHandler:^(WKDownload * _Nullable dl) {
+        CKBezelController *st = wself;
+        if (!st) return;
+        if (!dl) {
+            [st emitToast:@"Could not start download" kind:@"error"];
+            return;
+        }
+        [st.downloadMetaMap setObject:@{@"saveAs": @(saveAs), @"referer": safeRef, @"origUrl": urlStr} forKey:dl];
+        dl.delegate = st;
+    }];
+}
+
+- (void)downloadBlobURL:(NSString *)blobUrl onWebView:(WKWebView *)wv referer:(NSString * _Nullable)referer saveAs:(BOOL)saveAs {
+    WKFrameInfo *targetFrame = ([wv isKindOfClass:CKWebView.class]) ? ((CKWebView *)wv).ctxFrameInfo : nil;
+    NSString *js = @"return (async function(u){const r=await fetch(u);const b=await r.blob();const mime=b.type||'application/octet-stream';if(b.size>104857600)return {tooLarge:true,size:b.size,mime:mime};const ab=await b.arrayBuffer();const bytes=new Uint8Array(ab);let bin='';const chunk=0x8000;for(let i=0;i<bytes.length;i+=chunk){bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+chunk));}return {b64:btoa(bin),mime:mime,size:bytes.length};})(blobUrl);";
+    __weak CKBezelController *wself = self;
+    [wv callAsyncJavaScript:js arguments:@{@"blobUrl": blobUrl} inFrame:targetFrame inContentWorld:WKContentWorld.pageWorld completionHandler:^(id _Nullable result, NSError * _Nullable err) {
+        CKBezelController *st = wself;
+        if (!st) return;
+        if (err || ![result isKindOfClass:NSDictionary.class]) {
+            [st emitToast:@"Could not read blob download" kind:@"error"];
+            return;
+        }
+        if ([result[@"tooLarge"] boolValue]) {
+            [st emitToast:@"Blob file is over 100 MB limit" kind:@"error"];
+            return;
+        }
+        NSString *b64 = [result[@"b64"] isKindOfClass:NSString.class] ? result[@"b64"] : @"";
+        NSString *mime = [result[@"mime"] isKindOfClass:NSString.class] ? result[@"mime"] : @"";
+        BOOL priv = st.privateMode;
+        dispatch_async(st.ioQueue, ^{
+            @autoreleasepool {
+                NSData *data = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+                if (!data) {
+                    dispatch_async(dispatch_get_main_queue(), ^{ [wself emitToast:@"Could not decode blob download" kind:@"error"]; });
+                    return;
+                }
+                NSString *ext = @"";
+                if ([mime containsString:@"png"]) ext = @".png";
+                else if ([mime containsString:@"jpeg"] || [mime containsString:@"jpg"]) ext = @".jpg";
+                else if ([mime containsString:@"webp"]) ext = @".webp";
+                else if ([mime containsString:@"gif"]) ext = @".gif";
+                else if ([mime containsString:@"pdf"]) ext = @".pdf";
+                else if ([mime containsString:@"svg"]) ext = @".svg";
+                else if ([mime containsString:@"mp4"]) ext = @".mp4";
+                else if ([mime containsString:@"webm"]) ext = @".webm";
+                NSString *name = [NSString stringWithFormat:@"download%@", ext];
+                NSString *dlId = NSUUID.UUID.UUIDString;
+                NSString *stagingDir = [CKDownloadStagingRoot(priv) stringByAppendingPathComponent:dlId];
+                [NSFileManager.defaultManager createDirectoryAtPath:stagingDir withIntermediateDirectories:YES attributes:nil error:nil];
+                NSString *stagedPath = [stagingDir stringByAppendingPathComponent:name];
+                if (![data writeToFile:stagedPath atomically:YES]) {
+                    [NSFileManager.defaultManager removeItemAtPath:stagingDir error:nil];
+                    dispatch_async(dispatch_get_main_queue(), ^{ [wself emitToast:@"Could not save blob download" kind:@"error"]; });
+                    return;
+                }
+                NSUInteger len = data.length;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    CKBezelController *st2 = wself;
+                    if (!st2) { [NSFileManager.defaultManager removeItemAtPath:stagingDir error:nil]; return; }
+                    NSString *safeBlobRef = referer.length ? CKSanitizedReferer(referer, [NSURL URLWithString:referer]) : @"";
+                    NSMutableDictionary *rec = [@{
+                        @"id": dlId,
+                        @"filename": name,
+                        @"url": blobUrl,
+                        @"origUrl": blobUrl,
+                        @"saveAs": @(saveAs),
+                        @"referer": safeBlobRef,
+                        @"state": @"done",
+                        @"path": stagedPath,
+                        @"stagingDir": stagingDir,
+                        @"receivedBytes": @(len),
+                        @"totalBytes": @(len),
+                        @"progress": @1.0,
+                        @"ts": @((long long)(NSDate.date.timeIntervalSince1970 * 1000.0))
+                    } mutableCopy];
+                    [st2.downloads insertObject:rec atIndex:0];
+                    [st2 trimDownloadsHistory];
+                    [st2 finalizeStagedDownloadRecord:rec stagedPath:stagedPath stagingDir:stagingDir forceSaveAs:saveAs];
+                });
+            }
+        });
+    }];
+}
+
+- (void)presentSavePanelForDownloadRecord:(NSMutableDictionary *)rec sourcePath:(NSString *)srcPath stagingDir:(NSString * _Nullable)stagingDir {
+    NSString *name = CKSanitizeDownloadFilename(rec[@"filename"], @"download");
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    panel.nameFieldStringValue = name;
+    NSString *dlDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
+    if ([NSFileManager.defaultManager fileExistsAtPath:dlDir]) {
+        panel.directoryURL = [NSURL fileURLWithPath:dlDir isDirectory:YES];
+    }
+    NSWindow *w = self.bezelWindow ?: NSApp.mainWindow ?: NSApp.keyWindow;
+    __weak CKBezelController *wself = self;
+    void (^handle)(NSModalResponse) = ^(NSModalResponse r) {
+        CKBezelController *st = wself;
+        if (!st) return;
+        if (r == NSModalResponseOK && panel.URL) {
+            NSFileManager *fm = NSFileManager.defaultManager;
+            NSURL *srcURL = [NSURL fileURLWithPath:srcPath].URLByStandardizingPath;
+            NSURL *dstURL = panel.URL.URLByStandardizingPath;
+            NSError *err = nil;
+            BOOL dstInStage = NO;
+            if (stagingDir.length) {
+                NSURL *stageURL = [NSURL fileURLWithPath:stagingDir].URLByResolvingSymlinksInPath.URLByStandardizingPath;
+                NSURL *resolvedDst = dstURL.URLByResolvingSymlinksInPath.URLByStandardizingPath;
+                id stageId = nil;
+                [stageURL getResourceValue:&stageId forKey:NSURLFileResourceIdentifierKey error:nil];
+                if (stageId) {
+                    NSMutableSet *seen = [NSMutableSet new];
+                    NSURL *cur = resolvedDst;
+                    while (cur) {
+                        id curId = nil;
+                        [cur getResourceValue:&curId forKey:NSURLFileResourceIdentifierKey error:nil];
+                        if (curId && [curId isEqual:stageId]) { dstInStage = YES; break; }
+                        NSString *cp = cur.path;
+                        if (!cp.length || [seen containsObject:cp]) break;
+                        [seen addObject:cp];
+                        NSURL *parent = cur.URLByDeletingLastPathComponent;
+                        if (!parent || [parent.path isEqualToString:cp]) break;
+                        cur = parent;
+                    }
+                }
+                if (!dstInStage) {
+                    NSNumber *caseSens = nil;
+                    [stageURL getResourceValue:&caseSens forKey:NSURLVolumeSupportsCaseSensitiveNamesKey error:nil];
+                    NSStringCompareOptions cmp = [caseSens boolValue] ? 0 : NSCaseInsensitiveSearch;
+                    NSString *stdStage = stageURL.path;
+                    NSString *stdDst = resolvedDst.path;
+                    if ([stdDst compare:stdStage options:cmp] == NSOrderedSame ||
+                        (stdDst.length > stdStage.length && [[stdDst substringToIndex:stdStage.length] compare:stdStage options:cmp] == NSOrderedSame && [stdDst characterAtIndex:stdStage.length] == '/')) {
+                        dstInStage = YES;
+                    }
+                }
+            }
+            id srcFileId = nil, dstFileId = nil;
+            [srcURL getResourceValue:&srcFileId forKey:NSURLFileResourceIdentifierKey error:nil];
+            [dstURL getResourceValue:&dstFileId forKey:NSURLFileResourceIdentifierKey error:nil];
+            NSNumber *srcCaseSens = nil;
+            [srcURL getResourceValue:&srcCaseSens forKey:NSURLVolumeSupportsCaseSensitiveNamesKey error:nil];
+            NSStringCompareOptions srcCmp = [srcCaseSens boolValue] ? 0 : NSCaseInsensitiveSearch;
+            BOOL sameFile = (srcFileId && dstFileId)
+                ? [srcFileId isEqual:dstFileId]
+                : ([srcURL.URLByResolvingSymlinksInPath.path compare:dstURL.URLByResolvingSymlinksInPath.path options:srcCmp] == NSOrderedSame);
+            BOOL ok = NO;
+            if (dstInStage || sameFile) {
+                err = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:@{NSLocalizedDescriptionKey: @"Choose a destination outside the temporary download folder"}];
+                ok = NO;
+            } else if ([fm fileExistsAtPath:dstURL.path]) {
+                // Stage short sibling temp file so existing destination is never destroyed if replace fails.
+                NSURL *tmpURL = [dstURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:[NSString stringWithFormat:@".ck-%@.tmp", NSUUID.UUID.UUIDString]];
+                if ([fm copyItemAtURL:srcURL toURL:tmpURL error:&err]) {
+                    ok = [fm replaceItemAtURL:dstURL withItemAtURL:tmpURL backupItemName:nil options:0 resultingItemURL:nil error:&err];
+                    if (ok) [fm removeItemAtURL:srcURL error:nil];
+                    else [fm removeItemAtURL:tmpURL error:nil];
+                }
+            } else {
+                ok = [fm moveItemAtURL:srcURL toURL:dstURL error:&err];
+                if (!ok) {
+                    err = nil;
+                    ok = [fm copyItemAtURL:srcURL toURL:dstURL error:&err];
+                    if (ok) [fm removeItemAtURL:srcURL error:nil];
+                }
+            }
+            if (ok) {
+                if (stagingDir.length) [fm removeItemAtPath:stagingDir error:nil];
+                rec[@"path"] = dstURL.path;
+                rec[@"filename"] = dstURL.lastPathComponent;
+                rec[@"state"] = @"done";
+                [rec removeObjectForKey:@"error"];
+                [rec removeObjectForKey:@"needsSave"];
+                [rec removeObjectForKey:@"stagingDir"];
+                [st saveDownloads];
+                [st emitPartialState:@{@"downloads": [st.downloads copy]}];
+                [st emitToast:[NSString stringWithFormat:@"Saved %@", rec[@"filename"]] kind:@"success"];
+            } else {
+                rec[@"needsSave"] = @YES;
+                rec[@"error"] = err.localizedDescription ?: @"Could not save file";
+                [st saveDownloads];
+                [st emitPartialState:@{@"downloads": [st.downloads copy]}];
+                [st emitToast:[NSString stringWithFormat:@"Save failed: %@", rec[@"error"]] kind:@"error"];
+            }
+        } else {
+            if (![rec[@"needsSave"] boolValue]) {
+                // User cancelled Save As on a finished staged download; keep file available to save.
+                rec[@"needsSave"] = @YES;
+                rec[@"error"] = @"Choose Save to pick a destination";
+            }
+            [st saveDownloads];
+            [st emitPartialState:@{@"downloads": [st.downloads copy]}];
+        }
+    };
+    if (w) [panel beginSheetModalForWindow:w completionHandler:handle];
+    else handle([panel runModal]);
+}
+
+- (void)finalizeStagedDownloadRecord:(NSMutableDictionary *)rec stagedPath:(NSString *)stagedPath stagingDir:(NSString * _Nullable)stagingDir forceSaveAs:(BOOL)forceSaveAs {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDictionary *attrs = [fm attributesOfItemAtPath:stagedPath error:nil];
+    if (attrs) {
+        unsigned long long sz = attrs.fileSize;
+        rec[@"receivedBytes"] = @(sz);
+        rec[@"totalBytes"] = @(sz);
+    }
+    rec[@"state"] = @"done";
+    rec[@"progress"] = @1.0;
+
+    if (forceSaveAs) {
+        rec[@"path"] = stagedPath;
+        rec[@"needsSave"] = @YES;
+        if (stagingDir.length) rec[@"stagingDir"] = stagingDir;
+        [self saveDownloads];
+        [self emitPartialState:@{@"downloads": [self.downloads copy]}];
+        [self presentSavePanelForDownloadRecord:rec sourcePath:stagedPath stagingDir:stagingDir];
+        return;
+    }
+
+    NSString *dlDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
+    [fm createDirectoryAtPath:dlDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *finalPath = CKUniqueDownloadPath(dlDir, rec[@"filename"]);
+    NSError *mvErr = nil;
+    BOOL moved = [fm moveItemAtURL:[NSURL fileURLWithPath:stagedPath] toURL:[NSURL fileURLWithPath:finalPath] error:&mvErr];
+    if (!moved) {
+        NSError *cpErr = nil;
+        if ([fm copyItemAtURL:[NSURL fileURLWithPath:stagedPath] toURL:[NSURL fileURLWithPath:finalPath] error:&cpErr]) {
+            [fm removeItemAtPath:stagedPath error:nil];
+            moved = YES;
+        } else {
+            mvErr = cpErr ?: mvErr;
+        }
+    }
+    if (moved) {
+        if (stagingDir.length) [fm removeItemAtPath:stagingDir error:nil];
+        rec[@"path"] = finalPath;
+        rec[@"filename"] = finalPath.lastPathComponent;
+        [rec removeObjectForKey:@"error"];
+        [rec removeObjectForKey:@"needsSave"];
+        [rec removeObjectForKey:@"stagingDir"];
+        [self saveDownloads];
+        [self emitPartialState:@{@"downloads": [self.downloads copy]}];
+        [self emitToast:[NSString stringWithFormat:@"Downloaded %@", rec[@"filename"]] kind:@"success"];
+    } else {
+        // Never lose a completed download if ~/Downloads is blocked by macOS folder permissions.
+        rec[@"path"] = stagedPath;
+        rec[@"needsSave"] = @YES;
+        if (stagingDir.length) rec[@"stagingDir"] = stagingDir;
+        rec[@"error"] = @"Downloads folder blocked — click Save";
+        [self saveDownloads];
+        [self emitPartialState:@{@"downloads": [self.downloads copy]}];
+        [self emitToast:@"Downloads access blocked — choose where to save" kind:@"error"];
+        [self presentSavePanelForDownloadRecord:rec sourcePath:stagedPath stagingDir:stagingDir];
+    }
+}
+
+- (void)download:(WKDownload *)download willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request decisionHandler:(void (^)(WKDownloadRedirectPolicy))decisionHandler {
+    (void)download; (void)response; (void)request;
+    decisionHandler(WKDownloadRedirectPolicyAllow);
+}
+
+- (void)download:(WKDownload *)download decideDestinationUsingResponse:(NSURLResponse *)response suggestedFilename:(NSString *)suggestedFilename completionHandler:(void (^)(NSURL * _Nullable))completionHandler {
+    NSString *dlId = NSUUID.UUID.UUIDString;
+    NSString *safe = CKSanitizeDownloadFilename(suggestedFilename, response.suggestedFilename);
+    // Stage inside our own cache directory so WebKit Networking never hits Downloads TCC/sandbox-extension failures.
+    NSString *stagingDir = [CKDownloadStagingRoot(self.privateMode) stringByAppendingPathComponent:dlId];
+    NSError *dirErr = nil;
+    if (![NSFileManager.defaultManager createDirectoryAtPath:stagingDir withIntermediateDirectories:YES attributes:nil error:&dirErr]) {
+        [self emitToast:[NSString stringWithFormat:@"Could not create download temp folder: %@", dirErr.localizedDescription ?: @"unknown error"] kind:@"error"];
+        completionHandler(nil);
+        return;
+    }
+    NSString *stagedPath = [stagingDir stringByAppendingPathComponent:safe];
+    NSDictionary *meta = [self.downloadMetaMap objectForKey:download];
+    NSString *origUrl = [meta[@"origUrl"] isKindOfClass:NSString.class] ? meta[@"origUrl"] : @"";
+    if (!origUrl.length) origUrl = download.originalRequest.URL.absoluteString ?: @"";
+    NSString *refUrl = [meta[@"referer"] isKindOfClass:NSString.class] ? meta[@"referer"] : @"";
     long long expected = response.expectedContentLength > 0 ? response.expectedContentLength : 0;
+    BOOL saveAsFlag = [meta[@"saveAs"] boolValue];
     NSMutableDictionary *rec = [@{
-        @"id": NSUUID.UUID.UUIDString,
-        @"filename": dst.lastPathComponent,
-        @"url": response.URL.absoluteString ?: @"",
+        @"id": dlId,
+        @"filename": safe,
+        @"url": response.URL.absoluteString.length ? response.URL.absoluteString : origUrl,
+        @"origUrl": origUrl.length ? origUrl : (response.URL.absoluteString ?: @""),
+        @"saveAs": @(saveAsFlag),
+        @"referer": refUrl,
         @"state": @"active",
-        @"path": dst,
+        @"path": stagedPath,
+        @"stagingDir": stagingDir,
         @"receivedBytes": @0,
         @"totalBytes": @(expected),
         @"progress": @0.0,
         @"ts": @((long long)(NSDate.date.timeIntervalSince1970 * 1000.0))
     } mutableCopy];
     [self.downloads insertObject:rec atIndex:0];
-    if (self.downloads.count > 40) [self.downloads removeObjectsInRange:NSMakeRange(40, self.downloads.count - 40)];
+    [self trimDownloadsHistory];
     [self.activeDownloads setObject:rec forKey:download];
     NSProgress *prog = download.progress;
     if (prog) {
@@ -3341,42 +3810,47 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
     [self saveDownloads];
     [self emitPartialState:@{@"downloads": [self.downloads copy]}];
     [self emitToast:[NSString stringWithFormat:@"Downloading %@", rec[@"filename"]] kind:@"info"];
-    completionHandler([NSURL fileURLWithPath:dst]);
+    completionHandler([NSURL fileURLWithPath:stagedPath isDirectory:NO]);
 }
 
 - (void)downloadDidFinish:(WKDownload *)download {
     [self detachDownloadProgress:download];
     NSMutableDictionary *rec = [self.activeDownloads objectForKey:download];
+    NSDictionary *meta = [self.downloadMetaMap objectForKey:download];
+    BOOL forceSaveAs = [meta[@"saveAs"] boolValue];
+    [self.downloadMetaMap removeObjectForKey:download];
     if (rec) {
-        rec[@"state"] = @"done";
-        rec[@"progress"] = @1.0;
-        NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:rec[@"path"] error:nil];
-        if (attrs) {
-            unsigned long long sz = attrs.fileSize;
-            rec[@"receivedBytes"] = @(sz);
-            rec[@"totalBytes"] = @(sz);
-        }
+        NSString *stagedPath = [rec[@"path"] isKindOfClass:NSString.class] ? rec[@"path"] : @"";
+        NSString *stagingDir = [rec[@"stagingDir"] isKindOfClass:NSString.class] ? rec[@"stagingDir"] : nil;
         [self.activeDownloads removeObjectForKey:download];
-        [self saveDownloads];
-        [self emitPartialState:@{@"downloads": [self.downloads copy]}];
-        [self emitToast:[NSString stringWithFormat:@"Downloaded %@", rec[@"filename"]] kind:@"success"];
+        [self finalizeStagedDownloadRecord:rec stagedPath:stagedPath stagingDir:stagingDir forceSaveAs:forceSaveAs];
+    }
+}
+
+- (void)finalizeDownload:(WKDownload *)download cancelled:(BOOL)cancelled error:(NSError * _Nullable)error {
+    [self detachDownloadProgress:download];
+    [self.downloadMetaMap removeObjectForKey:download];
+    NSMutableDictionary *rec = [self.activeDownloads objectForKey:download];
+    if (!rec) return;
+    [self.activeDownloads removeObjectForKey:download];
+    NSString *stagingDir = [rec[@"stagingDir"] isKindOfClass:NSString.class] ? rec[@"stagingDir"] : nil;
+    if (stagingDir.length) {
+        [NSFileManager.defaultManager removeItemAtPath:stagingDir error:nil];
+        [rec removeObjectForKey:@"stagingDir"];
+    }
+    rec[@"state"] = cancelled ? @"cancelled" : @"failed";
+    if (!cancelled && error.localizedDescription.length) rec[@"error"] = error.localizedDescription;
+    [self saveDownloads];
+    [self emitPartialState:@{@"downloads": [self.downloads copy]}];
+    if (!cancelled) {
+        [self emitToast:[NSString stringWithFormat:@"Download failed: %@", rec[@"filename"]] kind:@"error"];
     }
 }
 
 - (void)download:(WKDownload *)download didFailWithError:(NSError *)error resumeData:(NSData * _Nullable)resumeData {
-    [self detachDownloadProgress:download];
-    NSMutableDictionary *rec = [self.activeDownloads objectForKey:download];
-    if (rec) {
-        BOOL cancelled = (error.code == NSURLErrorCancelled);
-        rec[@"state"] = cancelled ? @"cancelled" : @"failed";
-        if (!cancelled && error.localizedDescription.length) rec[@"error"] = error.localizedDescription;
-        [self.activeDownloads removeObjectForKey:download];
-        [self saveDownloads];
-        [self emitPartialState:@{@"downloads": [self.downloads copy]}];
-        if (!cancelled) {
-            [self emitToast:[NSString stringWithFormat:@"Download failed: %@", rec[@"filename"]] kind:@"error"];
-        }
-    }
+    (void)resumeData;
+    BOOL cancelled = (error.code == NSURLErrorCancelled);
+    [self finalizeDownload:download cancelled:cancelled error:error];
 }
 
 // ---- Snapshots & Events ----
@@ -4444,8 +4918,44 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
             if ([path isKindOfClass:NSString.class] && path.length && [NSFileManager.defaultManager fileExistsAtPath:path]) {
                 [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:path]]];
             } else {
-                [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"]]];
+                NSString *dlDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Downloads"];
+                [NSFileManager.defaultManager createDirectoryAtPath:dlDir withIntermediateDirectories:YES attributes:nil error:nil];
+                [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:dlDir isDirectory:YES]];
             }
+            return CKDupJSON(@{@"ok": @YES});
+        }
+        if ([op isEqualToString:@"saveDownload"]) {
+            NSString *dlId = [p[@"id"] isKindOfClass:NSString.class] ? p[@"id"] : @"";
+            NSString *path = [p[@"path"] isKindOfClass:NSString.class] ? p[@"path"] : @"";
+            NSMutableDictionary *targetRec = nil;
+            if (dlId.length) {
+                for (NSMutableDictionary *d in self.downloads) {
+                    if ([d[@"id"] isEqualToString:dlId]) { targetRec = d; break; }
+                }
+            }
+            NSString *src = path.length ? path : ([targetRec[@"path"] isKindOfClass:NSString.class] ? targetRec[@"path"] : @"");
+            if (targetRec && src.length && [NSFileManager.defaultManager fileExistsAtPath:src]) {
+                NSString *sd = [targetRec[@"stagingDir"] isKindOfClass:NSString.class] ? targetRec[@"stagingDir"] : nil;
+                [self presentSavePanelForDownloadRecord:targetRec sourcePath:src stagingDir:sd];
+                return CKDupJSON(@{@"ok": @YES});
+            }
+            [self emitToast:@"Downloaded file is no longer available" kind:@"error"];
+            return CKDupJSON(@{@"ok": @NO, @"error": @"file missing"});
+        }
+        if ([op isEqualToString:@"retryDownload"]) {
+            NSString *dlId = [p[@"id"] isKindOfClass:NSString.class] ? p[@"id"] : @"";
+            NSDictionary *existing = nil;
+            if (dlId.length) {
+                for (NSDictionary *d in self.downloads) {
+                    if ([d[@"id"] isEqualToString:dlId]) { existing = d; break; }
+                }
+            }
+            NSString *orig = [existing[@"origUrl"] isKindOfClass:NSString.class] ? existing[@"origUrl"] : @"";
+            NSString *url = orig.length ? orig : ([p[@"url"] isKindOfClass:NSString.class] ? p[@"url"] : @"");
+            NSString *ref = [p[@"referer"] isKindOfClass:NSString.class] ? p[@"referer"] : ([existing[@"referer"] isKindOfClass:NSString.class] ? existing[@"referer"] : @"");
+            BOOL saveAs = [existing[@"saveAs"] boolValue];
+            if (!url.length) return CKDupJSON(@{@"ok": @NO, @"error": @"missing url"});
+            [self startDownloadOnWebView:[self activeTab].webView urlString:url referer:ref saveAs:saveAs];
             return CKDupJSON(@{@"ok": @YES});
         }
         if ([op isEqualToString:@"openDownload"]) {
@@ -4463,7 +4973,13 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
                 for (WKDownload *dl in self.activeDownloads.keyEnumerator.allObjects) {
                     NSMutableDictionary *rec = [self.activeDownloads objectForKey:dl];
                     if ([rec[@"id"] isEqualToString:dlId]) {
-                        [dl cancel:^(NSData * _Nullable resumeData) {}];
+                        __weak CKBezelController *wself = self;
+                        [dl cancel:^(NSData * _Nullable resumeData) {
+                            (void)resumeData;
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                [wself finalizeDownload:dl cancelled:YES error:nil];
+                            });
+                        }];
                         break;
                     }
                 }
@@ -4476,7 +4992,12 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
                 NSUInteger idx = [self.downloads indexOfObjectPassingTest:^BOOL(NSDictionary *d, NSUInteger i, BOOL *stop) {
                     return [d[@"id"] isEqualToString:dlId] && ![d[@"state"] isEqualToString:@"active"];
                 }];
-                if (idx != NSNotFound) [self.downloads removeObjectAtIndex:idx];
+                if (idx != NSNotFound) {
+                    NSDictionary *rem = self.downloads[idx];
+                    NSString *sd = [rem[@"stagingDir"] isKindOfClass:NSString.class] ? rem[@"stagingDir"] : @"";
+                    if (sd.length) [NSFileManager.defaultManager removeItemAtPath:sd error:nil];
+                    [self.downloads removeObjectAtIndex:idx];
+                }
                 [self saveDownloads];
                 [self emitPartialState:@{@"downloads": [self.downloads copy]}];
             }
@@ -4485,7 +5006,7 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         if ([op isEqualToString:@"clearDownloads"]) {
             NSMutableArray *keep = [NSMutableArray new];
             for (NSMutableDictionary *d in self.downloads) {
-                if ([d[@"state"] isEqualToString:@"active"]) [keep addObject:d];
+                if ([d[@"state"] isEqualToString:@"active"] || [d[@"needsSave"] boolValue]) [keep addObject:d];
             }
             [self.downloads setArray:keep];
             [self saveDownloads];

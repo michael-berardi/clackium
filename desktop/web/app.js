@@ -16,7 +16,8 @@
   const ui = {
     spot: false, spotIntent: 'go', spotItems: [], spotSel: 0,
     modal: null, popover: null, anchor: null, peek: false, appbar: false, find: false,
-    qa: false, qaBusy: '', qaResult: null, settingsTab: 'general', install: null, editBm: null, bmFolder: '__all__', settingsBmFolder: '__all__', bmAddFolder: false, ctxOpen: false, downloadsOpen: false, seenActiveDl: new Set(), dlPulse: false
+    qa: false, qaBusy: '', qaResult: null, settingsTab: 'general', install: null, editBm: null, bmFolder: '__all__', settingsBmFolder: '__all__', bmAddFolder: false, ctxOpen: false,
+    downloadsOpen: false, dlShowAll: false, dlPulse: false, dlPulseKind: ''
   };
 
   // ---------- helpers ----------
@@ -110,17 +111,29 @@
     if (!patch) return;
     const prevDl = state.downloads || [];
     for (const k of KEYS) if (patch[k] !== undefined) state[k] = patch[k];
-    if (patch.downloads !== undefined && Array.isArray(state.downloads)) {
-      for (const d of state.downloads) {
-        if (d.state === 'active' && !ui.seenActiveDl.has(d.id)) {
-          ui.seenActiveDl.add(d.id);
-          ui.downloadsOpen = true;
-        }
-        if (d.state === 'done') {
-          const was = prevDl.find((x) => x.id === d.id);
-          if (was && was.state === 'active') ui.dlPulse = true;
-        }
+    if (patch.downloads !== undefined) {
+      const prevIds = new Set(prevDl.map((d) => d.id));
+      const prevActiveIds = new Set(prevDl.filter((d) => d.state === 'active').map((d) => d.id));
+      const list = state.downloads || [];
+      const started = list.some((d) => d.state === 'active' && !prevActiveIds.has(d.id));
+      if (started) {
+        ui.downloadsOpen = true;
+        $('dl-tray').querySelector('.dl-list')?.scrollTo(0, 0);
       }
+      const finished = list.filter((d) => d.state !== 'active' && (prevActiveIds.has(d.id) || (ui.dlHydrated && !prevIds.has(d.id))));
+      ui.dlHydrated = true;
+      if (!list.some((d) => d.state !== 'active')) clearDlPulse();
+      if (finished.length) {
+        $('dl-live').textContent = finished.map((d) => {
+          const status = d.state === 'done' ? 'complete' : d.state;
+          return `Download ${status}: ${d.filename || 'download'}${d.state === 'failed' && d.error ? '. ' + d.error : ''}`;
+        }).join('. ');
+        if (!ui.downloadsOpen) {
+          if (finished.some((d) => d.state === 'failed')) ui.dlPulseKind = 'err';
+          else if (finished.some((d) => d.state === 'done') && !ui.dlPulse) ui.dlPulseKind = 'done';
+          ui.dlPulse = !!ui.dlPulseKind;
+        }
+      } else if (started || !list.length) $('dl-live').textContent = '';
     }
     if (patch.tabDelta && patch.tabDelta.id) {
       const idx = state.tabs.findIndex((x) => x.id === patch.tabDelta.id);
@@ -425,89 +438,150 @@
     const m = /\.([a-z0-9]{1,4})$/i.exec(String(name || ''));
     return m ? m[1].toUpperCase() : 'FILE';
   }
+  function clearDlPulse() {
+    ui.dlPulse = false;
+    ui.dlPulseKind = '';
+  }
+  function toggleDownloads() {
+    ui.downloadsOpen = !ui.downloadsOpen;
+    if (!ui.downloadsOpen && $('dl-tray').contains(document.activeElement)) $('d-downloads').focus();
+    renderDownloads();
+  }
+  function openDownloadsFolder() {
+    act('native.data', { op: 'revealDownload', path: '' });
+  }
+  function clearDownloads() {
+    clearDlPulse();
+    renderDownloads();
+    act('native.data', { op: 'clearDownloads' });
+  }
+  function dlProgress(d) {
+    const fraction = d.totalBytes > 0 ? (d.receivedBytes || 0) / d.totalBytes : d.progress;
+    return Number.isFinite(fraction) ? Math.min(1, Math.max(0, fraction)) : 0;
+  }
+  function dlButton(symbol, label, click, disabled = false) {
+    return h('button', { type: 'button', class: 'btn mini', title: label, 'aria-label': label, disabled, on: { click } }, icon(symbol));
+  }
+  // Keep controls mounted through progress ticks and delayed byte corrections.
+  function updateDownloadItem(el, d) {
+    const key = JSON.stringify([d.state, d.receivedBytes, d.totalBytes, d.progress, d.needsSave, d.error]);
+    if (el.statusKey === key) return;
+    el.statusKey = key;
+    const sub = el.querySelector('.dl-sub');
+    const received = fmtBytes(d.receivedBytes), total = fmtBytes(d.totalBytes);
+    if (d.state === 'active') {
+      const pct = dlProgress(d) * 100;
+      const indet = !total && pct === 0;
+      const bar = el.querySelector('.dl-bar');
+      bar.classList.toggle('indet', indet);
+      bar.firstChild.style.width = indet ? '' : pct + '%';
+      if (indet) bar.removeAttribute('aria-valuenow');
+      else bar.setAttribute('aria-valuenow', String(Math.round(pct)));
+      const size = total ? `${received || '0 B'} / ${total}` : received;
+      sub.textContent = [size, indet ? (received ? 'Downloading' : 'Starting…') : `${Math.round(pct)}%`].filter(Boolean).join(' · ');
+    } else if (d.state === 'done') {
+      sub.replaceChildren(icon('check'), [total || received, d.needsSave ? 'Save As…' : 'Complete'].filter(Boolean).join(' · '));
+    } else {
+      sub.textContent = d.state === 'cancelled' ? 'Cancelled' : (d.error || 'Failed');
+    }
+    sub.title = sub.textContent;
+  }
+  function renderDownloadItem(d, opts) {
+    const { id, state: status, url, referer } = d;
+    const name = d.filename || 'download', path = d.path || '';
+    const active = status === 'active', done = status === 'done';
+    const hasPath = !!path.trim();
+    const save = () => act('native.data', { op: 'saveDownload', id, path });
+    const open = () => { if (d.needsSave) save(); else if (hasPath) act('native.data', { op: 'openDownload', path }); };
+    const label = (d.needsSave ? 'Save As… ' : 'Open ') + name;
+    const suffix = name.match(/\.[a-z0-9]{1,10}$/i)?.[0] || '';
+    const item = h('div', { class: `dl-item ${status}`, 'data-id': id },
+      h('span', { class: `dl-ext ${status}`, 'aria-hidden': 'true' }, fileExt(name)),
+      h(done ? 'button' : 'div', done ? {
+        type: 'button', class: 'dl-meta dl-open', title: label, 'aria-label': label,
+        disabled: !d.needsSave && !hasPath, on: { click: open }
+      } : { class: 'dl-meta' },
+        h('span', { class: 'dl-name', title: name }, h('span', null, name.slice(0, name.length - suffix.length)), suffix),
+        h('span', { class: 'dl-sub' }),
+        active ? h('span', { class: 'dl-bar', role: 'progressbar', 'aria-label': `Downloading ${name}` }, h('i')) : null
+      ),
+      h('div', { class: 'dl-acts' },
+        done ? dlButton('folder', `Reveal in Finder: ${name}`, () => act('native.data', { op: 'revealDownload', path }), !hasPath) : null,
+        done && d.needsSave ? dlButton('save', `Save As… ${name}`, save) : null,
+        (status === 'failed' || status === 'cancelled') && url ? dlButton('reload', `Retry ${name}`, () => act('native.data', { op: 'retryDownload', id, url, ...(referer ? { referer } : {}) })) : null,
+        active ? dlButton('x', `Cancel download: ${name}`, () => act('native.data', { op: 'cancelDownload', id }))
+          : dlButton('trash', `Remove ${name} from downloads`, () => act('native.data', { op: 'removeDownload', id }))
+      )
+    );
+    item.renderKey = opts.key;
+    updateDownloadItem(item, d);
+    return item;
+  }
+  function syncDownloadList(box, list, hiddenCount = 0) {
+    const focused = document.activeElement;
+    const focusIndex = box.contains(focused) ? [...box.children].indexOf(focused.closest('.dl-item') || focused) : -1;
+    list.forEach((d, i) => {
+      const key = JSON.stringify([d.id, d.state, d.filename, d.path, d.needsSave, d.url, d.referer]);
+      const el = box.children[i];
+      if (el && el.renderKey === key) updateDownloadItem(el, d);
+      else if (el) el.replaceWith(renderDownloadItem(d, { key }));
+      else box.append(renderDownloadItem(d, { key }));
+    });
+    while (box.children.length > list.length + 1) box.lastChild.remove();
+    const last = box.children[list.length];
+    if (hiddenCount) {
+      const show = last?.matches('.dl-link') ? last : button('dl-link', 'Show all', () => { ui.dlShowAll = true; renderDownloads(); });
+      show.textContent = `Show all (${list.length + hiddenCount})`;
+      if (last !== show) { last?.remove(); box.append(show); }
+    } else if (!list.length) {
+      if (!last?.matches('.dl-empty')) box.replaceChildren(h('div', { class: 'dl-empty' }, 'No downloads yet'));
+    } else last?.remove();
+    if (focusIndex >= 0 && !focused.isConnected) {
+      const next = box.children[focusIndex] || box.lastElementChild;
+      (next.querySelector('button:not(:disabled)') || box.previousElementSibling.querySelector('button')).focus();
+    }
+  }
   function renderDownloads() {
     const list = state.downloads || [];
     const active = list.filter((d) => d.state === 'active');
-    const btn = $('d-downloads');
-    if (btn) {
-      btn.classList.toggle('on', ui.downloadsOpen);
-      btn.classList.toggle('busy', active.length > 0);
-      btn.setAttribute('aria-pressed', String(ui.downloadsOpen));
-      let pct = 0;
-      if (active.length) {
-        let got = 0, tot = 0, fracSum = 0;
-        for (const d of active) { got += d.receivedBytes || 0; tot += d.totalBytes || 0; fracSum += d.progress || 0; }
-        pct = tot > 0 ? Math.min(1, got / tot) : Math.max(0.15, fracSum / active.length);
-      }
-      btn.style.setProperty('--dl-pct', pct.toFixed(3));
-      setDot('d-downloads', active.length === 0 && ui.dlPulse);
+    const btn = $('d-downloads'), tray = $('dl-tray');
+    if (ui.downloadsOpen) clearDlPulse();
+    btn.classList.toggle('on', ui.downloadsOpen);
+    btn.classList.toggle('busy', active.length > 0);
+    btn.setAttribute('aria-pressed', String(ui.downloadsOpen));
+    btn.setAttribute('aria-expanded', String(ui.downloadsOpen));
+    let got = 0, total = 0;
+    for (const d of active) {
+      if (!(d.totalBytes > 0)) continue;
+      total += d.totalBytes;
+      got += dlProgress(d) * d.totalBytes;
     }
-    const tray = $('dl-tray');
-    if (!tray) return;
+    btn.style.setProperty('--dl-pct', String(total ? got / total : 0));
+    btn.classList.toggle('indet', !!active.length && !total);
+    btn.classList.toggle('err', ui.dlPulseKind === 'err');
+    setDot('d-downloads', ui.dlPulse);
     tray.hidden = !ui.downloadsOpen;
-    if (!ui.downloadsOpen) return;
-    const hasDone = list.some((d) => d.state !== 'active');
-    const shown = list.slice(0, 12);
-    const key = JSON.stringify([active.length, hasDone, shown.map((d) => [d.id, d.state, d.filename, d.path, d.error, d.totalBytes > 0])]);
-    const progressText = (d) => {
-      const r = fmtBytes(d.receivedBytes), tot = fmtBytes(d.totalBytes);
-      const p = d.totalBytes > 0 ? Math.round((d.progress || 0) * 100) + '%' : '';
-      return tot ? `${r || '0 B'} / ${tot} · ${p}` : (r ? `${r} · Downloading` : 'Starting…');
-    };
-    const barPct = (d) => Math.max(4, Math.min(100, Math.round((d.progress || 0) * 100)));
-    if (tray.renderKey === key) {
-      tray.querySelectorAll('.dl-item').forEach((el, i) => {
-        const d = shown[i];
-        if (d.state !== 'active') return;
-        el.querySelector('.dl-sub').textContent = progressText(d);
-        if (d.totalBytes > 0) el.querySelector('.dl-bar i').style.width = barPct(d) + '%';
-      });
-      return;
+    if (!ui.downloadsOpen) { ui.dlShowAll = false; return; }
+    if (!tray.firstChild) {
+      tray.append(h('div', { class: 'dl-head' },
+        h('h3', null, 'Downloads', h('span', { class: 'dl-badge' })),
+        dlButton('folder', 'Open Downloads Folder', openDownloadsFolder),
+        button('dl-link', 'Clear', clearDownloads),
+        dlButton('x', 'Close Downloads', toggleDownloads)
+      ), h('div', { class: 'dl-list' }));
     }
-    tray.renderKey = key;
-    const head = h('div', { class: 'dl-head' },
-      h('h3', null, 'Downloads', active.length ? h('span', { class: 'dl-badge' }, String(active.length)) : null),
-      hasDone ? h('button', { type: 'button', class: 'dl-link', on: { click: () => act('native.data', { op: 'clearDownloads' }) } }, 'Clear') : null,
-      h('button', { type: 'button', class: 'btn mini', title: 'Hide Downloads', 'aria-label': 'Hide Downloads', on: { click: () => { ui.downloadsOpen = false; ui.dlPulse = false; render(); } } }, icon('x'))
-    );
-    if (!list.length) {
-      tray.replaceChildren(head, h('div', { class: 'dl-empty' },
-        'No downloads yet',
-        h('button', { type: 'button', class: 'dl-link', on: { click: () => act('native.data', { op: 'revealDownload', path: '' }) } }, 'Open Downloads Folder')
-      ));
-      return;
-    }
-    const rows = shown.map((d) => {
-      const isAct = d.state === 'active';
-      const isDone = d.state === 'done';
-      const isErr = d.state === 'failed' || d.state === 'cancelled';
-      const ext = fileExt(d.filename);
-      let sub = '';
-      if (isAct) {
-        sub = progressText(d);
-      } else if (isDone) {
-        const sz = fmtBytes(d.totalBytes || d.receivedBytes);
-        sub = sz ? `${sz} · Complete` : 'Complete';
-      } else {
-        sub = d.state === 'cancelled' ? 'Cancelled' : (d.error || 'Failed');
-      }
-      const indet = isAct && !(d.totalBytes > 0);
-      return h('div', { class: 'dl-item' + (isDone ? ' done' : '') + (isAct ? ' active' : '') },
-        h('span', { class: 'dl-ext' + (isDone ? ' done' : isErr ? ' err' : '') }, ext),
-        h('div', { class: 'dl-meta', title: isDone ? 'Click to open ' + d.filename : d.filename, on: isDone ? { click: () => act('native.data', { op: 'openDownload', path: d.path }) } : {} },
-          h('div', { class: 'dl-name' }, d.filename || 'download'),
-          h('div', { class: 'dl-sub' }, sub),
-          isAct ? h('div', { class: 'dl-bar' + (indet ? ' indet' : '') }, h('i', { style: indet ? '' : `width:${barPct(d)}%` })) : null
-        ),
-        h('div', { class: 'dl-acts' },
-          isDone ? h('button', { type: 'button', class: 'btn mini', title: 'Show in Finder', 'aria-label': 'Show in Finder', on: { click: () => act('native.data', { op: 'revealDownload', path: d.path }) } }, icon('folder')) : null,
-          isAct
-            ? h('button', { type: 'button', class: 'btn mini', title: 'Cancel', 'aria-label': 'Cancel download', on: { click: () => act('native.data', { op: 'cancelDownload', id: d.id }) } }, icon('x'))
-            : h('button', { type: 'button', class: 'btn mini', title: 'Remove', 'aria-label': 'Remove', on: { click: () => act('native.data', { op: 'removeDownload', id: d.id }) } }, icon('x'))
-        )
-      );
-    });
-    tray.replaceChildren(head, h('div', { class: 'dl-list' }, ...rows));
+    const badge = tray.querySelector('.dl-badge');
+    badge.hidden = !active.length;
+    badge.textContent = String(active.length);
+    tray.querySelector('.dl-head .dl-link').hidden = !list.some((d) => d.state !== 'active' && !d.needsSave);
+    const sorted = active.concat(list.filter((d) => d.state !== 'active'));
+    const shown = ui.dlShowAll ? sorted : sorted.slice(0, 12);
+    syncDownloadList(tray.querySelector('.dl-list'), shown, sorted.length - shown.length);
+  }
+  function syncSettingsDownloads(toolbar, box) {
+    const list = state.downloads || [];
+    toolbar.querySelector('.danger').disabled = !list.some((d) => d.state !== 'active' && !d.needsSave);
+    syncDownloadList(box, list);
   }
 
   function updateStartClock() {
@@ -1116,13 +1190,12 @@ bookmarks() {
           m.ts ? h('span', { class: 'hostpill' }, new Date(m.ts < 1e12 ? m.ts * 1000 : m.ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })) : null, favOf(m.url, m.favicon)))];
     },
     downloads() {
-      if (!state.downloads.length) return [h('div', { class: 'empty' }, 'No downloads')];
-      return [
-        h('div', { class: 'actions' }, button('secondary', 'Open Downloads Folder', () => act('native.data', { op: 'revealDownload', path: '' })), button('danger', 'Clear Completed', () => act('native.data', { op: 'clearDownloads' }))),
-        ...state.downloads.map((d) => row(d.filename, { done: (fmtBytes(d.totalBytes || d.receivedBytes) ? fmtBytes(d.totalBytes || d.receivedBytes) + ' · ' : '') + 'Complete', active: 'Downloading', failed: 'Failed', cancelled: 'Cancelled' }[d.state] || d.state,
-          () => act('native.data', { op: d.state === 'done' ? 'openDownload' : 'revealDownload', path: d.path }),
-          d.state === 'done' ? h('button', { class: 'btn', title: 'Show in Finder', 'aria-label': 'Show in Finder', on: { click: () => act('native.data', { op: 'revealDownload', path: d.path }) } }, icon('folder')) : null))
-      ];
+      const toolbar = h('div', { class: 'actions dl-toolbar' },
+        button('secondary', 'Open Downloads Folder', openDownloadsFolder),
+        button('danger', 'Clear Completed', clearDownloads));
+      const box = h('div', { class: 'dl-list dl-settings' });
+      syncSettingsDownloads(toolbar, box);
+      return [toolbar, box];
     },
     updates() {
       const u = state.update;
@@ -1185,10 +1258,18 @@ bookmarks() {
         h('div', { class: 'actions' }, button('secondary', 'Cancel', () => closeOverlays()), h('button', { class: 'primary', type: 'submit' }, 'Save'))));
       return;
     }
+    if (ui.settingsTab === 'downloads' && box.querySelector('.dl-settings')) {
+      syncSettingsDownloads(box.querySelector('.dl-toolbar'), box.querySelector('.dl-settings'));
+      return;
+    }
     box.setAttribute('aria-label', 'Settings');
     const tabs = h('div', { class: 'seg', role: 'tablist' }, [['general', 'General'], ['bridge', 'Chrome'], ['bookmarks', 'Bookmarks'], ['history', 'History'], ['downloads', 'Downloads'], ['updates', 'Updates']].map(([id, label]) =>
       h('button', { type: 'button', role: 'tab', 'aria-selected': String(ui.settingsTab === id), 'data-key': 'st' + id, on: { click: () => { ui.settingsTab = id; if (id === 'bridge' && !mirror) act('native.bridge', { op: 'status' }); renderModal(); } } }, label)));
     fill(box, header('Clackium'), h('div', { class: 'body' }, tabs, SETTINGS[ui.settingsTab]()));
+    if (tabs.scrollWidth > tabs.clientWidth) {
+      const selected = tabs.querySelector('[aria-selected="true"]');
+      tabs.scrollLeft = selected.getBoundingClientRect().left - tabs.getBoundingClientRect().left + (selected.offsetWidth - tabs.clientWidth) / 2;
+    }
   }
 
   // ---------- find ----------
@@ -1288,7 +1369,7 @@ bookmarks() {
     newtab: newTab,
     install: openInstall,
     bookmark: () => { const url = pageUrl(); if (url) act('native.data', { op: 'toggleBookmark', url, title: (tab() || {}).title || url }); },
-    downloads: () => { ui.downloadsOpen = !ui.downloadsOpen; ui.dlPulse = false; render(); },
+    downloads: toggleDownloads,
     newprivate: () => act('native.data', { op: 'newPrivateWindow' }),
     qa: toggleQa,
     settings: () => { if (ui.modal === 'settings') closeOverlays(); else openModal('settings'); },
@@ -1377,7 +1458,7 @@ bookmarks() {
     'new-tab': newTab,
     'new-window': () => act('native.data', { op: 'newWindow' }),
     'new-private-window': () => act('native.data', { op: 'newPrivateWindow' }),
-    downloads: () => { ui.downloadsOpen = !ui.downloadsOpen; ui.dlPulse = false; render(); },
+    downloads: toggleDownloads,
     'close-tab': () => closeTab(state.activeTabId),
     'focus-url': focusUrl,
     reload: () => ACTIONS.reload(),
@@ -1404,6 +1485,7 @@ bookmarks() {
     if (e.key === 'Escape') {
       if (ui.ctxOpen) { e.preventDefault(); closeCtxMenu(); }
       else if (ui.spot || ui.modal || ui.popover || ui.find) { e.preventDefault(); closeOverlays(); }
+      else if (ui.downloadsOpen) { e.preventDefault(); toggleDownloads(); }
       else if (ui.peek) setPeek(false);
       else if (ui.appbar) setAppBar(false);
       else if (document.activeElement === $('url')) $('url').blur();
@@ -1466,10 +1548,10 @@ bookmarks() {
     if (p.downloadsOpen !== undefined) {
       ui.downloadsOpen = !!p.downloadsOpen;
       if (p.downloadsOpen && !p.downloads) {
-        state.downloads = [
-          { id: 'd1', filename: 'Clackium-0.2.7-macos-arm64.zip', state: 'active', receivedBytes: 620000, totalBytes: 1450000, progress: 0.43, path: '/Users/demo/Downloads/Clackium-0.2.5-macos-arm64.zip' },
-          { id: 'd2', filename: 'Xcode-Command-Line-Tools.dmg', state: 'done', receivedBytes: 18400000, totalBytes: 18400000, progress: 1, path: '/Users/demo/Downloads/Xcode-Command-Line-Tools.dmg' }
-        ];
+        rest.downloads = [
+          { id: 'd1', filename: 'Clackium-0.5.2-macos-arm64.zip', state: 'active', receivedBytes: 620000, totalBytes: 1450000, progress: 0.43, path: '/Downloads/Clackium-0.5.2-macos-arm64.zip' },
+          { id: 'd3', filename: 'report.json', state: 'failed', error: 'Cannot create file', url: 'https://example.org/report.json' },
+          { id: 'd2', filename: 'Tools.dmg', state: 'done', receivedBytes: 18400000, totalBytes: 18400000, progress: 1, path: '/Downloads/Tools.dmg' }        ];
       }
     }
     if (p.cornerOpen !== undefined) document.body.classList.toggle('corner-open', !!p.cornerOpen);

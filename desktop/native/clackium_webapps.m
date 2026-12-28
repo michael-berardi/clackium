@@ -733,6 +733,7 @@ NSDictionary *CKWebAppInstallSync(NSDictionary *opts) {
         @"LSMinimumSystemVersion": @"14.0",
         @"NSHighResolutionCapable": @YES,
         @"NSPrincipalClass": @"NSApplication",
+        @"NSDownloadsFolderUsageDescription": @"Clackium Web Apps save files you download to your Downloads folder.",
         @"LSApplicationCategoryType": @"public.app-category.utilities",
         @"NSAppTransportSecurity": @{@"NSAllowsArbitraryLoadsInWebContent": @YES},
         @"CKWebAppURL": rawUrl,
@@ -853,15 +854,24 @@ NSDictionary *CKWebAppRefreshAll(void) {
     NSString *srcBin = CKFindClackiumDesktopBinary();
     NSFileManager *fm = NSFileManager.defaultManager;
     NSUInteger updated = 0;
+    NSMutableArray<NSString *> *failed = [NSMutableArray new];
     for (NSDictionary *w in CKWebAppList()) {
         NSString *ap = w[@"appPath"];
         NSString *slug = w[@"id"] ?: @"app";
         if (!ap.length || ![fm fileExistsAtPath:ap]) continue;
         NSString *execName = [NSString stringWithFormat:@"clackium-webapp-%@", slug];
-        NSString *dstBin = [ap stringByAppendingPathComponent:[@"Contents/MacOS" stringByAppendingPathComponent:execName]];
+        // Stage into a sibling temp bundle and swap atomically so codesign never mutates a live binary in place.
+        NSString *tmpApp = [ap.stringByDeletingLastPathComponent stringByAppendingPathComponent:[NSString stringWithFormat:@".refresh-%@-%@.app", slug, NSUUID.UUID.UUIDString]];
+        [fm removeItemAtPath:tmpApp error:nil];
+        if (![fm copyItemAtPath:ap toPath:tmpApp error:nil]) { [fm removeItemAtPath:tmpApp error:nil]; [failed addObject:slug]; continue; }
+        NSString *dstBin = [tmpApp stringByAppendingPathComponent:[@"Contents/MacOS" stringByAppendingPathComponent:execName]];
         [fm removeItemAtPath:dstBin error:nil];
         if (clonefile(srcBin.fileSystemRepresentation, dstBin.fileSystemRepresentation, 0) != 0) {
-            [fm copyItemAtPath:srcBin toPath:dstBin error:nil];
+            if (![fm copyItemAtPath:srcBin toPath:dstBin error:nil]) {
+                [fm removeItemAtPath:tmpApp error:nil];
+                [failed addObject:slug];
+                continue;
+            }
         }
         chmod(dstBin.fileSystemRepresentation, 0755);
         NSString *curVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
@@ -869,34 +879,67 @@ NSDictionary *CKWebAppRefreshAll(void) {
             NSDictionary *appPl = [NSDictionary dictionaryWithContentsOfFile:@"/Applications/Clackium.app/Contents/Info.plist"];
             curVer = [appPl[@"CFBundleShortVersionString"] isKindOfClass:NSString.class] ? appPl[@"CFBundleShortVersionString"] : nil;
         }
-        if (curVer.length) {
-            NSString *plistPath = [ap stringByAppendingPathComponent:@"Contents/Info.plist"];
-            NSMutableDictionary *pl = [[NSDictionary dictionaryWithContentsOfFile:plistPath] mutableCopy];
-            if (pl) {
+        NSString *plistPath = [tmpApp stringByAppendingPathComponent:@"Contents/Info.plist"];
+        NSMutableDictionary *pl = [[NSDictionary dictionaryWithContentsOfFile:plistPath] mutableCopy];
+        if (pl) {
+            if (curVer.length) {
                 pl[@"CFBundleShortVersionString"] = curVer;
                 pl[@"CFBundleVersion"] = curVer;
-                NSData *plData = [NSPropertyListSerialization dataWithPropertyList:pl format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
-                if (plData) [plData writeToFile:plistPath atomically:YES];
             }
-            NSString *cfgPath = [ap stringByAppendingPathComponent:@"Contents/Resources/webapp.json"];
+            if (!pl[@"NSDownloadsFolderUsageDescription"]) {
+                pl[@"NSDownloadsFolderUsageDescription"] = @"Clackium Web Apps save files you download to your Downloads folder.";
+            }
+            NSData *plData = [NSPropertyListSerialization dataWithPropertyList:pl format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+            if (!plData || ![plData writeToFile:plistPath atomically:YES]) {
+                [fm removeItemAtPath:tmpApp error:nil];
+                [failed addObject:slug];
+                continue;
+            }
+        } else {
+            [fm removeItemAtPath:tmpApp error:nil];
+            [failed addObject:slug];
+            continue;
+        }
+        if (curVer.length) {
+            NSString *cfgPath = [tmpApp stringByAppendingPathComponent:@"Contents/Resources/webapp.json"];
             NSData *cfgRaw = [NSData dataWithContentsOfFile:cfgPath];
             id cfgObj = cfgRaw ? [NSJSONSerialization JSONObjectWithData:cfgRaw options:NSJSONReadingMutableContainers error:nil] : nil;
             if ([cfgObj isKindOfClass:NSMutableDictionary.class]) {
                 cfgObj[@"clackiumVersion"] = curVer;
                 NSData *outCfg = [NSJSONSerialization dataWithJSONObject:cfgObj options:NSJSONWritingPrettyPrinted error:nil];
-                if (outCfg) [outCfg writeToFile:cfgPath atomically:YES];
+                if (!outCfg || ![outCfg writeToFile:cfgPath atomically:YES]) {
+                    [fm removeItemAtPath:tmpApp error:nil];
+                    [failed addObject:slug];
+                    continue;
+                }
             }
         }
         NSTask *cs = [NSTask new];
         cs.executableURL = [NSURL fileURLWithPath:@"/usr/bin/codesign"];
-        cs.arguments = @[@"--force", @"--deep", @"--sign", @"-", ap];
+        cs.arguments = @[@"--force", @"--deep", @"--sign", @"-", tmpApp];
         cs.standardOutput = [NSPipe pipe]; cs.standardError = [NSPipe pipe];
-        [cs launchAndReturnError:nil];
+        NSError *launchErr = nil;
+        if (![cs launchAndReturnError:&launchErr]) {
+            [fm removeItemAtPath:tmpApp error:nil];
+            [failed addObject:slug];
+            continue;
+        }
         [cs waitUntilExit];
-        updated++;
+        if (cs.terminationStatus != 0) {
+            [fm removeItemAtPath:tmpApp error:nil];
+            [failed addObject:slug];
+            continue;
+        }
+        NSError *repErr = nil;
+        if ([fm replaceItemAtURL:[NSURL fileURLWithPath:ap] withItemAtURL:[NSURL fileURLWithPath:tmpApp] backupItemName:nil options:0 resultingItemURL:nil error:&repErr]) {
+            updated++;
+        } else {
+            [fm removeItemAtPath:tmpApp error:nil];
+            [failed addObject:slug];
+        }
     }
     CKWebAppInvalidateList();
-    return @{@"ok": @YES, @"updated": @(updated)};
+    return @{@"ok": @(failed.count == 0), @"updated": @(updated), @"failed": failed};
 }
 
 NS_ASSUME_NONNULL_END

@@ -311,6 +311,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSCameraUsageDescription</key><string>Clackium needs camera access when a website requests your camera.</string>
   <key>NSMicrophoneUsageDescription</key><string>Clackium needs microphone access when a website requests your microphone.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>Clackium saves files you download to your Downloads folder.</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict>
   <key>CFBundleURLTypes</key><array><dict>

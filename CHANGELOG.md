@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.2 — 2026-12-28
+
+Fixed macOS downloads, right-click context menu download actions, Web App refresh safety, and Downloads UI layout/accessibility.
+
+### Downloads & Context Menu (macOS)
+- Fixed `NSURLErrorCannotCreateFile` / `kTCCErrorDomain Code=5` sandbox-extension failures when downloading to `~/Downloads` by staging every `WKDownload` in an isolated per-download cache subdirectory and atomically moving it into `~/Downloads` on completion (falling back safely to an `NSSavePanel` with `needsSave` preservation if `~/Downloads` access is blocked).
+- Added `NSDownloadsFolderUsageDescription` to `Clackium.app` and standalone Web App bundles (`scripts/bundle_macos_app.sh`, `desktop/native/clackium_webapps.m`), and switched `CKWebAppRefreshAll` to atomic sibling-bundle staging/replacement with strict write and `codesign` error checking so running Web Apps are never mutated in place.
+- Rewired and deduplicated WebKit native right-click download items (`Download Linked File`, `Download Linked File As…`, `Save Image to Downloads`, `Save Image As…`, `Download Media to Downloads`, `Save Media As…`) through the staged pipeline; upgraded `clackiumCtx` to capture `mousedown` (button 2) + `contextmenu`, Shadow DOM (`composedPath()`), overlay-covered images (`elementsFromPoint()`), `<picture>`, `<video>`/`<audio>`, `data:` and `blob:` URLs (originating `WKFrameInfo`, 100 MB cap, background decode/write).
+- Added origin-safe `Referer` sanitization, idempotent cancellation cleanup in both completion handler and `didFailWithError:`, atomic Save As replacement, protected history trimming and `Clear Completed` (preserving `active` and `needsSave` records), delayed stale-staging cleanup protecting referenced records, `retryDownload` preserving original URL and `saveAs` flag, and clear interrupted-download error messages on restart.
+
+### Downloads UI (`desktop/web/`)
+- Rebuilt the Downloads tray and Settings > Downloads tab around a shared accessible row renderer with semantic keyboard buttons, distinct active/done/failed/cancelled/needsSave states, trailing non-overlapping action buttons (`Reveal`, `Save As…`, `Retry`, `Cancel`, `Remove`), widened file-extension chips (`WEBP`/`HTML`/`JSON`/`DMG`/`ZIP` never overflow), clearer progress ring/dot indicators, accurate byte-derived aggregate progress, active-first prioritization with `Show all`, `Escape`-to-close, live status announcements, and fixed Settings modal vertical positioning (`#modal.sheet.glass.wide`).
+
 ## 0.5.1 — 2026-12-28
 
 Audited Smart Dark Mode and Ad Shield across 318 live websites and resolved rendering, contrast, ad-blocking, lifecycle, Metal, headless, and UI bugs across macOS and Windows.
