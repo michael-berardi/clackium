@@ -1053,6 +1053,7 @@ static CGImageRef CKCaptureCGImage(CKSession *s, NSRect rect, NSDate *deadline, 
     }
 }
 
+static void CKWaitForImages(CKSession *s, double cap, NSDate *deadline);
 static CGImageRef CKTiledFullPageCGImage(CKSession *s, double fullHeight, double viewH, double *capturedOut, NSString **truncReasonOut, NSDate *deadline, NSString **err) CF_RETURNS_RETAINED {
     double maxFullH = CKMaxHeightForBudget(s.width, s.dpr, CKMaxFullPagePixels, CKMaxTiledPagePoints);
     double targetH = MIN(fullHeight, maxFullH);
@@ -1081,6 +1082,7 @@ static CGImageRef CKTiledFullPageCGImage(CKSession *s, double fullHeight, double
             else {
                 CKEval(s, [NSString stringWithFormat:@"scrollTo({left: 0, top: %f, behavior: 'instant'})", docY], deadline, NULL);
                 CKSleep(35);
+                if (docY > 0) CKWaitForImages(s, 1.5, deadline);
                 NSNumber *syNum = CKEval(s, @"scrollY", deadline, NULL);
                 double actualY = [syNum isKindOfClass:[NSNumber class]] ? [syNum doubleValue] : docY;
                 if (docY > 0 && actualY + viewH <= docY + 0.5) { stopLoop = YES; }
@@ -1168,6 +1170,23 @@ static NSString *CKDeliverCGImage(CGImageRef cg, NSString *path, BOOL base64, BO
     return CKDeliver(d, path, base64, @"screenshot", resp);
 }
 
+/* A taller viewport brings lazy images into view, and they start loading only then. Wait for the ones
+ * that will be in the picture, up to `cap` seconds, so a slow image does not come out as a white box. */
+static void CKWaitForImages(CKSession *s, double cap, NSDate *deadline) {
+    NSDate *end = [[NSDate dateWithTimeIntervalSinceNow:cap] earlierDate:deadline];
+    for (int quiet = 0; quiet < 2 && end.timeIntervalSinceNow > 0;) {
+        NSNumber *n = CKEval(s, @"[...document.images].filter(i => { if (i.complete) return false; const r = i.getBoundingClientRect();"
+            @" return r.width > 20 && r.height > 20 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth; }).length", end, NULL);
+        quiet = [n isKindOfClass:[NSNumber class]] && n.intValue > 0 ? 0 : quiet + 1;
+        CKSleep(quiet ? 60 : 100);
+    }
+    // Loaded is not drawn: a picture that decodes in the background still paints as an empty box.
+    double left = MIN(1.0, end.timeIntervalSinceNow);
+    if (left > 0.05) CKEval(s, [NSString stringWithFormat:@"await Promise.race([new Promise(r => setTimeout(r, %d)), Promise.allSettled([...document.images].filter(i => {"
+        @" const r = i.getBoundingClientRect(); return i.naturalWidth > 0 && r.width > 20 && r.height > 20 && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth; })"
+        @".map(i => i.decode()))]); return 1", (int)(left * 1000)], end, NULL);
+}
+
 static NSString *CKScreenshot(CKSession *s, NSDictionary *req, NSDate *deadline, NSMutableDictionary *resp) {
     NSString *path = CKStr(req, @"screenshot"), *element = CKStr(req, @"screenshot_selector");
     BOOL full = CKFlag(req, @"full_page", NO), b64 = CKFlag(req, @"screenshot_base64", NO);
@@ -1225,8 +1244,9 @@ static NSString *CKScreenshot(CKSession *s, NSDictionary *req, NSDate *deadline,
             tiled = YES;
             CKSleep(120);
             CKWaitReadyToPaint(s, deadline);
+            CKWaitForImages(s, 4, deadline);
         } else {
-            if (targetH > s.height) { CKResize(s, s.width, targetH); grown = YES; CKSleep(120); CKWaitReadyToPaint(s, deadline); }
+            if (targetH > s.height) { CKResize(s, s.width, targetH); grown = YES; CKSleep(120); CKWaitReadyToPaint(s, deadline); CKWaitForImages(s, 4, deadline); }
             rect.size.height = targetH;
         }
     } else {

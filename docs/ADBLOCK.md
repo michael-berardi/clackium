@@ -5,7 +5,7 @@ Clackium removes ads and trackers in three layers. The rendered layers run on ma
 | Layer | What it does |
 | --- | --- |
 | Network rules | WebKit's own content blocker stops ad, tracker and ad-verification requests before they leave the machine. Rules are compiled once and cached. |
-| Page cleaner | Removes what blocked requests leave behind: empty slots and the wrappers that reserve their space, "Advertisement" labels, sponsored cards, recommendation widgets, sticky bars and ad-block walls. |
+| Page cleaner | Removes what blocked requests leave behind: empty slots and the wrappers that reserve their space, "Advertisement" labels, sponsored cards, recommendation widgets, sticky bars, ad-block walls and Google's automatic sign-in prompt. Columns and card rows then take up the freed space. |
 | Extraction | `markdown`, `text`, `links`, `extract` and the MCP tools drop ad blocks and ad labels, with or without JavaScript. |
 
 The page cleaner marks elements instead of deleting them. If a box it hid later fills with real content, the box comes back. It works in open shadow roots, looks again as the page scrolls, and slows itself down on pages that change constantly.
@@ -25,35 +25,37 @@ Stand-ins for common ad and analytics scripts answer the calls that sites make w
 
 ## Before and after
 
-32 ad-heavy home pages, each captured at 1920 px and 375 px with the shield off and on, December 28, 2026. Text was read from the images with OCR, so this counts what a reader would see.
+15 ad-heavy home pages, each captured at 1920 px and 375 px with the shield off and on, December 28, 2026. Text was read from the images with OCR, so this counts what a reader would see. The two sets were taken about two hours apart.
 
 | Ad labels, sponsor labels and ad-block notices visible | Shield off | Shield on |
 | --- | ---: | ---: |
-| 64 captures | 123 | 5 |
+| 30 captures | 49 | 0 |
 
-The five left are not ads: a footer link called "Advertising" and four "Recommended by" captions on a site's own staff picks.
+Any left with the shield on are "Recommended by" captions on a site's own staff picks.
 
-Two of the 32 sites showed a bot check instead of their page, with the shield on and off. A third came out blank at 1920 px both ways. They stay in the count.
-
-Across 61 home and article pages, the shield cut requests from 20,238 to 9,994.
+Home pages of 55 more sites were loaded with the shield off and on to look for damage. 53 loaded both ways, and none had a picture that broke because of the shield. The text that went missing was mostly ads and sponsored stories. On two sites some of the publisher's own recommended stories or video titles went with the widget that held them.
 
 ## Compared with other blockers
 
-The same recorded requests, given to each engine. The others ran with their own current lists: EasyList, EasyPrivacy, Peter Lowe's list and the uBlock filters for the first three, AdGuard Base and Tracking Protection for AdGuard.
+Each page was recorded once with nothing blocked. The same requests then went to every engine, December 28, 2026. uBlock Origin, Brave and Ghostery ran with EasyList, EasyPrivacy, Peter Lowe's list and the uBlock filters, Brave with its own lists on top. AdGuard ran with AdGuard Base and Tracking Protection. All lists were current that day.
 
-**18 sites Clackium's rules had never been tuned on** (8,173 requests):
+**17 sites Clackium's rules had never seen** (12,130 requests). The rules were frozen before the first look:
 
-| Engine | Requests blocked |
-| --- | ---: |
-| uBlock Origin core 0.1.30 | 41.4% |
-| Brave adblock-rust 0.14.0 | 41.4% |
-| Ghostery adblocker 2.20.3 | 41.4% |
-| AdGuard tsurlfilter 7.0.1 | 39.3% |
-| **Clackium** | **36.9%** |
+| Engine | Requests blocked | Average per site |
+| --- | ---: | ---: |
+| **Clackium** | **67.1%** | **54.2%** |
+| uBlock Origin core 0.1.30 | 65.7% | 53.6% |
+| Brave adblock-rust 0.14.0 | 65.4% | 53.3% |
+| Ghostery adblocker 2.20.3 | 65.3% | 53.2% |
+| AdGuard tsurlfilter 7.0.1 | 61.1% | 49.5% |
 
-Of the requests at least two other engines blocked, Clackium blocked 84.1%. On 44 pages that were used to tune its rules, that figure is 94.0%.
+Of the requests at least two other engines blocked, Clackium blocked 97.8%.
 
-The list-based engines block more, because their lists hold tens of thousands of community rules. Clackium ships about a thousand of its own and makes up for much of the difference on the page. Hosts seen on the 18 sites were added after this measurement, so the shipped rules block more there than the table shows.
+Two earlier rounds of 18 sites each were also scored before any tuning on them. Clackium led the first, 62.3% to 61.5% for uBlock Origin, and trailed uBlock Origin in the second, 71.3% to 71.5%. What it missed there was then added, before the round above.
+
+This compares network rules only. It does not measure how each blocker cleans up the page, and a higher number is only better while pages keep working: see the check below. Two of the 17, fastcompany.com and parade.com, answered with only a few requests. They stay in the count.
+
+**Sites used:** inc.com, fastcompany.com, parade.com, prevention.com, eatingwell.com, ew.com, nme.com, loudwire.com, cinemablend.com, distractify.com, kansascity.com, boston.com, moneycontrol.com, livemint.com, radiotimes.com, hellomagazine.com and bicycling.com.
 
 How the approaches differ:
 
@@ -76,4 +78,4 @@ If you need custom filters or list subscriptions, use one of the others.
 
 ## Sources
 
-The rules and the page cleaner are original work under this project's license. No filter list or code from another blocker is included. Host names come from reading what ad-heavy pages request.
+The rules and the page cleaner are original work under this project's license. No filter list or code from another blocker is included. Host names come from three places: what ad-heavy pages request, the ad systems publishers name in their public `ads.txt` files, and the ad and analytics entries of third-party-web (MIT, see [Third-party data](THIRD_PARTY.md)).

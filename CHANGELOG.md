@@ -6,12 +6,14 @@
 - Headless commands and MCP now block ads and trackers by default on macOS, with the same shield as `Clackium.app`. Use `--no-adblock` or `CLACKIUM_ADBLOCK=0` to turn it off. `audit`, CDP and WebDriver still see pages as served.
 - New page cleaner removes empty ad slots and the wrappers that reserve their space, ad labels, sponsored cards, recommendation widgets, sticky ad bars and ad-block walls. Anything it hid comes back if real content arrives.
 - `markdown`, `text`, `links`, `extract` and the MCP tools drop ad blocks and ad labels, with or without JavaScript.
-- Added ad and tracker hosts found on 62 news and ad-heavy pages, plus rules for bidding, cookie-sync and analytics paths that sites proxy through their own domain.
+- About 1,700 more ad and tracker hosts, plus rules that recognise bidding, cookie-sync, pixel and analytics requests by their shape, on any host. On 17 sites it was never tuned on, Clackium now blocks 67.1% of requests. uBlock Origin blocks 65.7%, Brave 65.4%, Ghostery 65.3% and AdGuard 61.1%.
+- The page cleaner also closes gaps held open by reserved heights and emptied ad columns, and removes leftover AdChoices icons, paid stories in article lists and Google's automatic sign-in prompt. A site's own sign-in button stays.
 - Stand-ins for common ad scripts now answer unknown calls, so a missing method no longer breaks a page.
 - Disarmed ad scripts whose error handler erases the page when they are blocked.
 - See [Ad blocking](docs/ADBLOCK.md) for before-and-after results and a comparison with other blockers.
 
 ### Fixed
+- Full-page screenshots wait for pictures to load and decode as they scroll, so lazy pictures no longer come out as empty boxes.
 - Headless pages that store encryption keys no longer make macOS show "clackium wants to use your confidential information stored in clackium WebCrypto Master Key". Sessions now use a key that lives only in memory, and Keychain dialogs are off for headless pages.
 
 ## 0.5.5 — 2026-12-28

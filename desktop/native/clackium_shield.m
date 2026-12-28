@@ -10,6 +10,7 @@
 #import <WebKit/WebKit.h>
 #import <CommonCrypto/CommonDigest.h>
 #include "clackium_adclean.h"
+#include "clackium_adhosts.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -205,6 +206,14 @@ static NSArray<NSString *> *CKShieldTrackerHosts(void) {
     ];
 }
 
+// Every host blocked when third-party.
+static NSArray<NSString *> *CKShieldAllHosts(void) {
+    NSMutableOrderedSet<NSString *> *all = [NSMutableOrderedSet orderedSetWithArray:CKShieldAdHosts()];
+    [all addObjectsFromArray:CKShieldTrackerHosts()];
+    for (int i = 0; i < CK_ADHOST_COUNT; i++) [all addObject:@(CK_ADHOSTS[i])];
+    return all.array;
+}
+
 static NSString *CKShieldHostFilter(NSString *host) {
     NSString *escaped = [NSRegularExpression escapedPatternForString:host];
     if ([host hasPrefix:@"["]) return [NSString stringWithFormat:@"^[^:]+://+%@[:/]", escaped];
@@ -218,10 +227,7 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
     };
 
     // 1. Third-party ad & tracker host blocklists (compiled into one C++ DFA by WebKit).
-    NSMutableSet<NSString *> *seenHosts = [NSMutableSet set];
-    for (NSString *host in [CKShieldAdHosts() arrayByAddingObjectsFromArray:CKShieldTrackerHosts()]) {
-        if ([seenHosts containsObject:host]) continue;
-        [seenHosts addObject:host];
+    for (NSString *host in CKShieldAllHosts()) {
         block(@{ @"url-filter": CKShieldHostFilter(host), @"load-type": @[ @"third-party" ] });
     }
 
@@ -315,6 +321,63 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
     // Prebid builds carry a hash or site name, and are often served first-party.
     block(@{ @"url-filter": @"^[^:]+://+[^/?#]+/[^?#]*prebid[^/?#]*\\.js", @"resource-type": @[ @"script" ] });
 
+    // Ad code moves between hosts faster than any host list. What it asks for stays the same, so match that.
+    NSArray<NSString *> *syncRes = @[ @"image", @"script", @"raw", @"media", @"document" ];
+    void (^blockThird)(NSString *, NSArray<NSString *> *) = ^(NSString *filter, NSArray<NSString *> *types) {
+        block(@{ @"url-filter": filter, @"load-type": @[ @"third-party" ], @"resource-type": types });
+    };
+    // Subdomains named for bidding, cookie syncing or click tracking.
+    for (NSString *name in @[
+             @"sync", @"csync", @"usersync", @"cookiesync", @"cookie-sync", @"idsync", @"id-sync", @"adsync", @"rtb", @"dsp", @"ssp",
+             @"trk", @"track", @"tracker", @"tracking", @"pxl", @"px", @"bid", @"bids", @"bidding", @"prebid-server",
+             @"impression", @"impressions", @"vast" ]) {
+        blockThird([NSString stringWithFormat:@"^[^:]+://+%@\\.[^/]+\\.[^/]+/", name], syncRes);
+    }
+    for (NSString *name in @[
+             @"sync", @"usersync", @"csync", @"rtb", @"pbs", @"prebid", @"ssp", @"dsp", @"bidder", @"adserver", @"tracking", @"pixel" ]) {
+        blockThird([NSString stringWithFormat:@"^[^:]+://+%@-[^./]+\\.[^/]+/", name], syncRes);
+    }
+    for (NSString *path in @[
+             @"/usersync", @"/user-sync", @"/user_sync", @"/usync", @"/cksync", @"/cookiesync", @"/cookie-sync", @"/cookie_sync",
+             @"/idsync", @"/getuid\\?", @"/setuid\\?", @"/psync", @"/bsync", @"/pixelsync", @"/usermatch", @"/openrtb", @"/ortb/",
+             @"/prebid", @"/pixel\\.gif", @"/pixel\\.png", @"/pixel\\?", @"/vast\\?", @"/vpaid", @"/imp\\?", @"/impression\\?",
+             @"/beacon\\.js" ]) {
+        blockThird([@"^[^:]+://+[^/?#]+[^?#]*" stringByAppendingString:path], syncRes);
+    }
+    // Privacy strings of the ad industry. Frames are left alone: embedded players carry them too.
+    blockThird(@"^[^?#]*\\?[^#]*gdpr_consent=", adRes);
+    blockThird(@"^[^?#]*\\?[^#]*gpp_sid=", adRes);
+    blockThird(@"^[^?#]*\\?[^#]*us_privacy=", @[ @"image" ]);
+    blockThird(@"^[^?#]*\\?[^#]*\\$\\{?gdpr", syncRes);
+    // Measurement that sites serve from their own domain.
+    for (NSString *path in @[
+             @"/com\\.snowplowanalytics\\.", @"/ee/([^/]+/)?v[0-9]+/interact", @"/DG/DEFAULT/rest/", @"/g/uids\\?", @"/prebid-event",
+             @"/logevent/putrecords", @"/i/jot/", @"/pbjs/", @"/prebid/", @"/cdn-cgi/rum", @"/akam/[0-9]+/pixel_", @"/gtm\\.js\\?",
+             @"/gtm\\.js$", @"/gtag/js\\?", @"/gtag/js$", @"/blaize/datalayer", @"/i/adsctp?$", @"/pagead/", @"/rmkt/collect",
+             @"/youtubei/v1/log_event", @"/jsstore/a/[a-z0-9]+/ge\\.js" ]) {
+        block(@{ @"url-filter": [@"^[^:]+://+[^/?#]+[^?#]*" stringByAppendingString:path], @"resource-type": adRes });
+    }
+    block(@{ @"url-filter": @"^[^:]+://+[^/?#]+[^?#]*/service_worker/[^?#]*/sw_iframe\\.html", @"resource-type": syncRes });
+    for (NSString *filter in @[
+             @"^[^:]+://+sli\\.[^/]+/baker", @"^[^:]+://+smetrics\\.[^/]+/", @"^[^:]+://+sstats\\.[^/]+/", @"^[^?#]*\\?[^#]*d_visid_ver=" ]) {
+        block(@{ @"url-filter": filter, @"resource-type": adRes });
+    }
+    // Ad and tracking parts of hosts that are otherwise needed.
+    for (NSString *part in @[
+             @"redditstatic\\.com/ads/", @"pinimg\\.com/ct/", @"jwpcdn\\.com/[^?#]*/gapro\\.js", @"play\\.google\\.com/log",
+             @"temu\\.com/api/adx/", @"ketchcdn\\.com/web/v[0-9]+/log", @"spot\\.im/ad/", @"choices\\.trustarc\\.com/cap",
+             @"choices-or\\.trustarc\\.com/cap", @"referrer\\.disqus\\.com/" ]) {
+        blockThird([@"^[^:]+://+([^/?#]+\\.)?" stringByAppendingString:part], syncRes);
+    }
+    // Security-policy reports only tell the site what a page tried to load.
+    block(@{ @"url-filter": @".*", @"load-type": @[ @"third-party" ], @"resource-type": @[ @"csp-report" ] });
+    // Google's "sign in" prompt that covers the page by itself. The button a reader clicks is a different address.
+    blockThird(@"^[^:]+://+accounts\\.google\\.com/gsi/iframe/select", @[ @"document" ]);
+
+    // Publishers keep the pictures of their own videos with this ad company. The player and its ads stay blocked.
+    [rules addObject:@{ @"trigger": @{ @"url-filter": @"^https://video\\.primis\\.tech/uploads/[^?#]*\\.jpg", @"resource-type": @[ @"image" ] },
+                        @"action": @{ @"type": @"ignore-previous-rules" } }];
+
     // 6. Universal native CSS cosmetic filtering (applied in WebKit C++ before first paint).
     // Leave consent and login UI intact. Overlay suppression needs live content and lock checks.
     NSString *selectors = [@[
@@ -337,6 +400,8 @@ static NSArray<NSDictionary *> *CKShieldBaseRules(void) {
         @".bsa-cpc", @"#carbonads", @".carbon-wrap",
         // Generic layout and banner classes need live checks for content and controls.
         @"[class^=\"AdSlot\"]", @".ad-300x250", @".ad-728x90", @"[data-ad=\"true\"]",
+        // Google One Tap: the prompt only. A site's own sign-in button stays.
+        @"#credential_picker_container", @"#credential_picker_iframe", @"iframe[src*=\"accounts.google.com/gsi/iframe/select\"]",
         @"img[src*=\"_ads_banner\"]", @"img[src*=\"/banners/pr_advertising\"]",
     ] componentsJoinedByString:@", "];
     [rules addObject:@{ @"trigger": @{ @"url-filter": @".*" },
@@ -561,9 +626,7 @@ static NSString *CKShieldAllBlockedHostsJSON(void) {
     static NSString *cached = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSMutableSet<NSString *> *all = [NSMutableSet setWithArray:CKShieldAdHosts()];
-        [all addObjectsFromArray:CKShieldTrackerHosts()];
-        NSArray<NSString *> *sorted = [all.allObjects sortedArrayUsingSelector:@selector(compare:)];
+        NSArray<NSString *> *sorted = [CKShieldAllHosts() sortedArrayUsingSelector:@selector(compare:)];
         NSData *data = [NSJSONSerialization dataWithJSONObject:sorted options:0 error:NULL];
         cached = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"[]";
     });

@@ -4,7 +4,8 @@
 // list or code from another blocker. Every mark is reversible: content that arrives later shows.
 // Generated into clackium_adclean.h by scripts/gen_adclean.cl; edit this file, not the header.
 function ckAdClean(env) {
-  var MARK = 'data-ck-ad', HIDE = '[' + MARK + ']{display:none!important}';
+  var MARK = 'data-ck-ad', SLACK = 'data-ck-slack', FILL = 'data-ck-fill', SHARE = 'data-ck-share',
+    HIDE = '[' + MARK + ']{display:none!important}[' + SLACK + ']{min-height:0!important}[' + SLACK + '="height"]{height:auto!important}[' + FILL + ']{width:100%!important;max-width:100%!important;box-sizing:border-box!important;grid-column:1/-1!important}[' + SHARE + '="item"]{flex:1 1 0!important;width:auto!important;max-width:none!important}[' + SHARE + '="fit"]{width:100%!important;max-width:100%!important;height:auto!important}';
   var doc = document, roots = new Map(), queue = new Set(), timer = 0, spent = 0, settle = false;
 
   // Class, id and test-id words that name an ad slot. camelCase is split first, so "loading",
@@ -26,6 +27,10 @@ function ckAdClean(env) {
   var AD_ONLY = /^[-–—•·|:*\s]*(?:advertisements?|ad feedback|report (?:this |an )?ad|(?:article|story) continues (?:below|after) (?:this )?(?:ad|advertisement)|publicité|publicidad|anzeige|werbung|advertentie|pubblicità|реклама|広告|광고)[-–—•·|:*\s]*$/i;
   var PAID = /^[-–—•·|:*\s]*(?:ad|ad feature|advertisement feature|sponsored(?: content| post| by.{0,40})?|paid (?:content|post|partner content|partnership)|promoted(?: by.{0,40})?|partner content|presented by.{0,40})[-–—•·|:*\s]*$/i;
   var CHUM = /^(?:(?:sponsored|promoted|paid) (?:content|links?|stories|posts)|(?:more |stories |content )?from (?:around|across) the web|around the web|from our (?:partners|sponsors|advertisers)|(?:recommended|powered|content|ads?) by (?:taboola|outbrain|revcontent|mgid|zergnet|dianomi)|by taboola|taboola feed|smartfeed)$/i;
+
+  // Links to stories an advertiser paid for, by the address publishers file them under.
+  var PAID_URL = /\/(?:paid-(?:content|post|program|partner-content)|sponsored(?:-(?:content|post|story|stories|article))?|partner-content|advertorials?|brand-?(?:voice|studio|connect|ed-content)|promoted-content)\//i;
+  var CHOICES = '[id*="adchoice" i],[class*="adchoice" i],[title="adchoices" i],[aria-label*="adchoices" i],img[src*="adchoice" i],img[alt*="adchoices" i],a[href*="youradchoices.com"],a[href*="optout.aboutads.info"],a[href*="info.evidon.com"]';
 
   var words = function (el) {
     var c = el.getAttribute('class') || '', s = (el.id || '') + ' ' + c + ' ' + (el.getAttribute('data-testid') || '') + ' ' + (el.getAttribute('data-component') || '') + ' ' + (el.getAttribute('data-module') || '');
@@ -98,7 +103,112 @@ function ckAdClean(env) {
     if (el.hasAttribute(MARK) || el.matches(NEVER) || el.closest('[' + MARK + ']')) return;
     if (el.matches(VENDOR)) { if (!bait(el)) { hide(el, 'vendor'); climb(el); } return; }
     if (!named(el) || holds(el, true) || bait(el)) return;
+    // A badge that says a story is paid for goes with the story or not at all: never hide only the notice.
+    var s = el.textContent.replace(/\s+/g, ' ').trim();
+    if (s && PAID.test(s) && !AD_ONLY.test(s)) {
+      var c = card(el);
+      if (c) { hide(c, 'sponsored'); climb(c); return; }
+      if (!/^ads?$/i.test(s)) return;
+    }
     hide(el, 'slot'); climb(el);
+  };
+  // The small "AdChoices" mark of an ad that is gone. The opt-out links in a footer or menu stay.
+  var checkChoices = function (el) {
+    if (el.closest('[' + MARK + '],footer,nav,[role="contentinfo"],[role="navigation"],[role="menu"],[role="dialog"],[class*="footer" i],[id*="footer" i],[class*="sidebar" i],[class*="menu" i],[class*="legal" i],p,li')) return;
+    var r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1 || r.width > 160 || r.height > 60) return;
+    hide(el, 'choices'); climb(el);
+  };
+  var checkPaidLink = function (a) {
+    if (a.closest('[' + MARK + '],nav,header:not(article header),footer:not(article footer)') || !PAID_URL.test(a.pathname || '') || PAID_URL.test(location.pathname)) return;
+    var c = card(a);
+    if (c) { hide(c, 'sponsored'); climb(c); }
+  };
+
+  // Height a site keeps open with CSS stays open after the ad in it is gone. Let such a box shrink to
+  // what it still holds. Nothing is hidden, and it is undone if an ad box turns out to hold content.
+  var spare = function (el) {
+    var g = doc.createRange(); g.selectNodeContents(el);
+    var c = g.getBoundingClientRect(), b = el.getBoundingClientRect(), cs = getComputedStyle(el);
+    if (!c.height) return 0;
+    return b.height - Math.max(0, c.bottom - b.top) - (parseFloat(cs.paddingBottom) || 0) - (parseFloat(cs.borderBottomWidth) || 0);
+  };
+  var minimum = function (el) { var m = getComputedStyle(el).minHeight; return /px$/.test(m) ? parseFloat(m) : 0; };
+  var shrink = function (el, how, least) {
+    var before = el.offsetHeight; el.setAttribute(SLACK, how);
+    if (before - el.offsetHeight < least) el.removeAttribute(SLACK);
+  };
+  var tighten = function (el) {
+    for (var i = 0, p = up(el); p && i < 7; i++, p = up(p)) {
+      if (p.matches('html,body,#root,#app,#__next,#__nuxt,main,dialog')) break;
+      if (p.hasAttribute(MARK) || p.hasAttribute(SLACK) || p.offsetHeight < 80 || spare(p) < 50) continue;
+      if (minimum(p) >= 80) shrink(p, 'min', 40);
+      else if (i < 3) shrink(p, 'height', 50);
+    }
+    // Rails give every widget a long runway so that the ads between them stay on screen.
+    var row = el.parentElement;
+    if (row && row.childElementCount < 60) for (var b of row.children) {
+      if (b.hasAttribute(MARK) || b.hasAttribute(SLACK) || minimum(b) < 300 || spare(b) < 150) continue;
+      if (Array.from(b.children).some(function (k) { return k.offsetHeight > 1 && getComputedStyle(k).position === 'sticky'; })) shrink(b, 'min', 100);
+    }
+  };
+  // An ad column that is gone leaves its share of the row white. Let the one column that is left take it.
+  var widen = function (el) {
+    var p = el.parentElement;
+    if (!p || p.hasAttribute(FILL) || p.offsetWidth < 700 || p.childElementCount > 20) return;
+    var pc = getComputedStyle(p), grid = /grid/.test(pc.display) && pc.gridTemplateColumns.split(' ').length > 1;
+    var mate = null, own = getComputedStyle(el);
+    if (!grid) {
+      // In a float row the neighbour is the box next to it in the source, if the two fit side by side.
+      if (own.float === 'none') return;
+      for (mate = el.previousElementSibling; mate && mate.offsetHeight < 2; mate = mate.previousElementSibling);
+      if (!mate) for (mate = el.nextElementSibling; mate && mate.offsetHeight < 2; mate = mate.nextElementSibling);
+      if (!mate || mate.offsetWidth + (parseFloat(own.width) || 180) > p.clientWidth + 40) return;
+    }
+    var left = p.getBoundingClientRect().left, right = left + p.clientWidth - (parseFloat(pc.paddingRight) || 0), edge = null, far = 0, kids = [];
+    for (var k of p.children) {
+      if (k.offsetHeight < 2 || /absolute|fixed/.test(getComputedStyle(k).position)) continue;
+      var r = k.getBoundingClientRect();
+      if (mate && k !== mate) { var b = mate.getBoundingClientRect(); if (r.top < b.bottom - 4 && r.bottom > b.top + 4) return; continue; }
+      if (edge !== null && Math.abs(r.left - edge) > 5) return;
+      edge = r.left; far = Math.max(far, r.right); kids.push(k);
+    }
+    if (!kids.length || right - far < 180 || edge - left > 80 || kids.some(function (k) { return k.matches('h1') || k.querySelector('h1'); })) return;
+    var tall = p.offsetHeight, over = p.scrollWidth, set = [];
+    // Inner boxes are often given the same fixed width, so widen those too.
+    var grow = function (k, w, n) {
+      set.push(k);
+      if (n < 5) for (var c of k.children) if (c.offsetHeight > 1 && c.offsetWidth >= w - 24 && !/^(?:IMG|PICTURE|VIDEO|IFRAME|CANVAS|A|H\d|P)$/.test(c.tagName) && getComputedStyle(c).position !== 'absolute') grow(c, c.offsetWidth, n + 1);
+    };
+    kids.forEach(function (k) { grow(k, k.offsetWidth, 0); });
+    set.forEach(function (k) { k.setAttribute(FILL, ''); });
+    if (p.scrollWidth > over + 2 || p.offsetHeight > tall * 1.8) set.forEach(function (k) { k.removeAttribute(FILL); });
+  };
+  // A row of cards beside that column can keep its old fixed card widths. Share the freed space among them.
+  var share = function (el) {
+    var p = el.parentElement, tries = 0;
+    if (!p || p.offsetWidth < 700 || getComputedStyle(el).float === 'none') return;
+    for (var row of p.querySelectorAll('ul,ol,div')) {
+      if (++tries > 200) return;
+      if (row.childElementCount < 2 || row.childElementCount > 8 || row.offsetWidth < 700 || row.closest('[' + MARK + ']')) continue;
+      var rc = getComputedStyle(row);
+      if (rc.display !== 'flex' || !/^row$/.test(rc.flexDirection) || !/^(?:normal|flex-start|start|left)$/.test(rc.justifyContent)) continue;
+      var items = Array.from(row.children).filter(function (k) { return k.offsetHeight > 1; }), box = row.getBoundingClientRect();
+      if (items.length < 2 || items[0].hasAttribute(SHARE)) continue;
+      var a = items[0].getBoundingClientRect(), z = items[items.length - 1].getBoundingClientRect();
+      if (box.right - z.right < 180 || a.left - box.left > 40 || !items.every(function (k) { var r = k.getBoundingClientRect(); return Math.abs(r.width - a.width) < 3 && Math.abs(r.top - a.top) < 3 && r.width > 100 && k.querySelector('a[href]'); })) continue;
+      var tall = row.offsetHeight, over = row.scrollWidth, set = [];
+      items.forEach(function (k) {
+        k.querySelectorAll('*').forEach(function (c) { if (c.offsetWidth >= a.width - 3 && c.offsetHeight > 1 && !/absolute|fixed/.test(getComputedStyle(c).position) && /^(?:IMG|PICTURE|A|DIV|FIGURE)$/.test(c.tagName)) set.push(c); });
+      });
+      items.forEach(function (k) { k.setAttribute(SHARE, 'item'); });
+      set.forEach(function (c) { c.setAttribute(SHARE, 'fit'); });
+      if (row.scrollWidth > over + 2 || row.offsetHeight > tall * 1.8) items.concat(set).forEach(function (c) { c.removeAttribute(SHARE); });
+    }
+  };
+  var tightenAll = function () {
+    var n = 0;
+    roots.forEach(function (_, r) { for (var el of r.querySelectorAll('[' + MARK + ']')) if (n < 400 && el.parentElement && !el.parentElement.closest('[' + MARK + ']')) { n++; tighten(el); widen(el); share(el); } });
   };
 
   // Space reserved for an ad under an anonymous class name. The box itself is empty and big enough to
@@ -134,9 +244,18 @@ function ckAdClean(env) {
 
   // Text labels. The word alone is not proof: "Advertisement" goes, and takes an empty box with it.
   // "Sponsored" takes its card only when that card is one item of a list and is not the page's story.
+  var targets = function (x) { return Array.from(x.querySelectorAll('a[href]'), function (a) { return a.href.split(/[?#]/)[0]; }); };
+  // Is another story next to this one? Then the box around both is a list, not a card.
+  var hasNeighbour = function (c) {
+    var mine = targets(c);
+    return Array.from(c.parentElement ? c.parentElement.children : []).some(function (s) {
+      if (s === c || s.localName !== c.localName || !(s.querySelector('img,picture,h2,h3,h4') || s.textContent.trim().length > 30)) return false;
+      var t = targets(s); return t.length > 0 && !t.some(function (u) { return mine.indexOf(u) >= 0; });
+    });
+  };
   var card = function (el) {
     for (var i = 0, p = el, best = null; p && i < 9; i++, p = up(p)) {
-      if (p.matches(NEVER) || p.querySelector('h1') || p.matches('header,footer')) break;
+      if (best && hasNeighbour(best) || p.matches(NEVER) || p.querySelector('h1') || p.matches('header,footer') && !p.closest('article')) break;
       var a = p.querySelectorAll('a[href]');
       if (a.length > 6 || p.textContent.length > 900) break;
       if (a.length) {
@@ -155,6 +274,11 @@ function ckAdClean(env) {
       if (p.querySelector('h1') && !el.closest('h1')) return null;
       if (p.querySelectorAll('a[href]').length >= 2) return p;
       var n = p.nextElementSibling, q = up(p);
+      // Two sections built the same way are separate: an emptied paid one says nothing about the next.
+      if (n && n.localName === p.localName && p.classList.length && p.classList[0] === n.classList[0]) {
+        if (!p.querySelector('a[href],img,video,iframe,input')) hide(p, 'label');
+        return null;
+      }
       if (n && q && !q.textContent.trim().startsWith(s) && n.querySelectorAll('a[href]').length >= 2 && !n.querySelector('h1') && !n.matches('article,footer,main') && n.textContent.length < 4000) { hide(p, 'label'); return n; }
     }
     return null;
@@ -163,7 +287,7 @@ function ckAdClean(env) {
     var s = t.data; if (s.length > 90) return;
     s = s.trim(); if (s.length < 2) return;
     var el = t.parentElement;
-    if (!el || el.closest('[' + MARK + '],nav,footer,[contenteditable],button,select,pre,code')) return;
+    if (!el || el.closest('[' + MARK + '],nav,footer:not(article footer),[contenteditable],button,select,pre,code')) return;
     if (el.textContent.trim().length > s.length + 24) return;
     if (AD_ONLY.test(s)) { if (!el.closest('a[href]')) { hide(el, 'label'); climb(el); } return; }
     if (PAID.test(s) && !/^ad$/i.test(s) || PAID.test(s) && !el.closest('p,h1')) {
@@ -205,7 +329,7 @@ function ckAdClean(env) {
     for (var m = el.closest('[' + MARK + ']'); m; m = up(m) && up(m).closest('[' + MARK + ']')) {
       var why = m.getAttribute(MARK);
       if (why !== 'slot' && why !== 'wrap' && why !== 'pinned') continue;
-      if (holds(m, why === 'slot')) { m.removeAttribute(MARK); }
+      if (holds(m, why === 'slot')) { m.removeAttribute(MARK); for (var q = up(m); q; q = up(q)) q.removeAttribute(SLACK); if (m.parentElement) m.parentElement.querySelectorAll('[' + FILL + '],[' + SHARE + ']').forEach(function (f) { f.removeAttribute(FILL); f.removeAttribute(SHARE); }); }
     }
   };
 
@@ -218,6 +342,10 @@ function ckAdClean(env) {
       if (node.matches(CAND) || node.matches(VENDOR)) checkNamed(node);
     }
     node.querySelectorAll(CAND + ',' + VENDOR).forEach(checkNamed);
+    if (node.nodeType === 1 && node.matches(CHOICES)) checkChoices(node);
+    node.querySelectorAll(CHOICES).forEach(checkChoices);
+    if (node.localName === 'a') checkPaidLink(node);
+    node.querySelectorAll('a[href]').forEach(checkPaidLink);
     var frames = node.querySelectorAll('iframe');
     for (var f of node.localName === 'iframe' ? [node] : frames) if (!f.hasAttribute(MARK) && adFrame(f)) { hide(f, 'frame'); climb(f); }
     var walk = doc.createTreeWalker(node, 4), t;
@@ -232,7 +360,7 @@ function ckAdClean(env) {
     for (var n of list) {
       try { if (n.nodeType === 1 && n.closest('[' + MARK + ']')) recheck(n); scan(n); } catch (_) {}
     }
-    try { checkPinned(); if (settle) { settle = false; recheckAll(); checkReserved(); } } catch (_) {}
+    try { checkPinned(); if (settle) { settle = false; recheckAll(); checkReserved(); doc.querySelectorAll(CHOICES).forEach(checkChoices); tightenAll(); } } catch (_) {}
     spent = performance.now() - t0;
     if (queue.size) later();
   };
@@ -290,6 +418,7 @@ function ckAdClean(env) {
   // Ads load late and on scroll. Look again after the page settles.
   addEventListener('load', function () { again([400, 1500, 4000]); });
   addEventListener('scroll', function () { settle = true; later(); }, { passive: true, capture: true });
+  addEventListener('resize', function () { settle = true; later(); });
   addEventListener('pagehide', function () { roots.forEach(function (mo) { mo.disconnect(); }); roots.clear(); clearTimeout(timer); timer = 0; queue.clear(); });
   addEventListener('pageshow', function (e) { if (e.persisted) begin(); });
   if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', begin, { once: true }); else begin();

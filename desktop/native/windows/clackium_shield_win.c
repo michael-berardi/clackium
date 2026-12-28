@@ -9,6 +9,8 @@
 #include "clackium_win_internal.h"
 
 /* Strictly lexicographically sorted (ASCII) ad & tracker host table. */
+#include "../clackium_adhosts.h"
+
 static const char *const k_shield_hosts[] = {
     "2mdn.net",
     "33across.com",
@@ -211,7 +213,7 @@ static const char *const k_ad_scripts[] = { "prebid.js", "prebid.min.js", "pagea
 
 int ck_shield_rule_count(void)
 {
-    return CK_SHIELD_HOST_COUNT + CK_TRACKING_PARAM_COUNT + ARRAYSIZE(k_endpoints) +
+    return CK_SHIELD_HOST_COUNT + CK_ADHOST_COUNT + CK_TRACKING_PARAM_COUNT + ARRAYSIZE(k_endpoints) +
            ARRAYSIZE(k_ad_paths) + ARRAYSIZE(k_ad_scripts);
 }
 
@@ -260,7 +262,9 @@ static int ck_host_is_tracker(const char *host)
     const char *p = host;
     while (p && *p) {
         if (bsearch(p, k_shield_hosts, (size_t)CK_SHIELD_HOST_COUNT,
-                    sizeof(k_shield_hosts[0]), ck_str_cmp_ptr)) return 1;
+                    sizeof(k_shield_hosts[0]), ck_str_cmp_ptr) ||
+            bsearch(p, CK_ADHOSTS, (size_t)CK_ADHOST_COUNT,
+                    sizeof(CK_ADHOSTS[0]), ck_str_cmp_ptr)) return 1;
         p = strchr(p, '.');
         if (!p) break;
         p++;
@@ -349,6 +353,8 @@ int ck_shield_is_blocked_url(const char *req_url, const char *page_host,
     const char *path = ck_shield_parse(req_url, req, 0);
     if (!path) return 0;
     size_t n = strcspn(path, "?#");
+    /* Publishers keep the pictures of their own videos with this ad company. */
+    if (!strcmp(req, "video.primis.tech") && !strncmp(path, "/uploads/", 9) && n > 4 && !memcmp(path + n - 4, ".jpg", 4)) return 0;
     for (size_t i = 0; i < ARRAYSIZE(k_endpoints); i++) {
         if (ck_host_matches_entry(req, k_endpoints[i].host) && ck_path_matches(path, n, k_endpoints[i].path)) return 1;
     }

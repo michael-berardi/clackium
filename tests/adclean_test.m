@@ -52,6 +52,17 @@ int main(void) {
         check(list != nil, "rules-compile");
         NSArray *seen = CKShieldAdHosts();
         check(seen.count == [NSSet setWithArray:seen].count, "no-duplicate-ad-hosts");
+        BOOL sorted = YES;
+        for (int i = 1; i < CK_ADHOST_COUNT; i++) if (strcmp(CK_ADHOSTS[i - 1], CK_ADHOSTS[i]) >= 0) { sorted = NO; printf("out of order: %s\n", CK_ADHOSTS[i]); }
+        check(sorted, "generated-hosts-sorted-and-unique"); // Windows looks them up with a binary search
+        // Hosts that carry players, images, comments, sign-in or paywalls. Blocking one breaks real pages.
+        NSSet *all = [NSSet setWithArray:CKShieldAllHosts()];
+        BOOL safe = YES;
+        for (NSString *h in @[ @"twimg.com", @"jwpcdn.com", @"jwpsrv.com", @"jwplatform.com", @"viafoura.net", @"disqus.com", @"tinypass.com", @"piano.io",
+                               @"privacymanager.io", @"google.com", @"yahoo.com", @"yimg.com", @"amazon.com", @"facebook.com", @"microsoft.com", @"okta.com",
+                               @"force.com", @"hsforms.net", @"cloudfront.net", @"akamaihd.net", @"amazonaws.com", @"googleapis.com", @"gstatic.com", @"youtube.com" ])
+            if ([all containsObject:h]) { safe = NO; printf("must not be blocked: %s\n", h.UTF8String); }
+        check(safe, "content-hosts-not-blocked");
 
         WKWebView *w = view(list, nil);
         load(w, @"<main>"
@@ -157,6 +168,68 @@ int main(void) {
         js(late, @"for(let i=0;i<400;i++){const p=document.createElement('p');p.textContent='Filler '+i;document.body.append(p)}const c=document.createElement('article');c.innerHTML='<a href=/s>A real story headline</a>';document.getElementById('zone').append(c);1");
         pump(2.5);
         check(is(late, @"vis('zone')"), "zone-filled-during-a-burst-is-shown");
+
+        // Height kept open by CSS on boxes that still hold something, a long rail runway, and a leftover AdChoices mark.
+        WKWebView *space = view(list, nil);
+        load(space, @"<style>.top{min-height:317px}.rail{width:300px}.run{min-height:900px}.run>div{position:sticky;top:0}</style>"
+            "<header id=hd class=top><div class=ad-slot style='height:250px'></div><nav id=nv style='height:40px'><a href='/'>Home</a></nav></header>"
+            "<main><p id=lead>Story</p><div id=plain style='min-height:400px'><p>Chart loads here</p></div></main>"
+            "<div class=rail><div class='run ad-widget'><div class=advert></div></div><div id=covers class=run><div><a href='/c'>Browse covers</a></div></div></div>"
+            "<div id=fl><svg id=adchoicesBtn width=15 height=16><path d='M0 0h9v9z'/></svg></div>"
+            "<footer><a id=opt href='https://youradchoices.com/'>AdChoices</a></footer>");
+        check(is(space, @"vis('nv')&&document.getElementById('hd').offsetHeight<60"), "header-height-kept-for-an-ad-is-released");
+        check(is(space, @"vis('covers')&&document.getElementById('covers').offsetHeight<100"), "rail-runway-is-released");
+        check(is(space, @"document.getElementById('plain').offsetHeight===400"), "ordinary-minimum-height-kept");
+        check(is(space, @"!vis('fl')&&vis('opt')"), "adchoices-icon-goes-footer-link-stays");
+
+        // A removed ad column gives its width to the column that is left, in float and grid rows alike.
+        WKWebView *row = view(list, nil);
+        load(row, @"<style>.r{width:940px;overflow:hidden}.g{display:grid;grid-template-columns:1fr 300px;width:940px}</style><main>"
+            "<div class=r><section style='height:40px'><a href='/t'>Full-width story</a></section><div id=c1 style='float:left;width:590px'><section id=c2 style='width:590px'><p>Three stories</p></section></div><div class=rail style='float:right;width:330px'><div class=ad-slot style='height:250px'></div></div></div>"
+            "<div class=g><ul id=g1><li>Feed</li></ul><aside class=ad-rail><div class=ad-slot style='height:250px'></div></aside></div>"
+            "<div class=g><ul id=g2><li>Feed</li></ul><aside id=keepme><div class=ad-slot style='height:250px'></div><a href='/n'>Newsletter</a></aside></div>"
+            "<div class=r><div style='float:left;width:940px'><ul id=s1 style='display:flex;margin:0;padding:0;list-style:none'><li style='width:183px'><a href='/a'>One</a></li><li id=s2 style='width:183px;margin-left:20px'><a href='/b'>Two</a></li><li style='width:183px;margin-left:20px'><a href='/c'>Three</a></li></ul></div><div style='float:right;width:330px'><div class=ad-slot style='height:250px'></div></div></div>"
+            "<div class=r><ul style='display:flex;margin:0;padding:0;list-style:none'><li id=s3 style='width:183px'><a href='/a'>One</a></li><li style='width:183px'><a href='/b'>Two</a></li></ul></div></main>");
+        check(is(row, @"document.getElementById('c1').offsetWidth>900&&document.getElementById('c2').offsetWidth>900&&document.getElementById('g1').offsetWidth>900"), "emptied-ad-column-is-filled");
+        check(is(row, @"document.getElementById('g2').offsetWidth<700&&vis('keepme')"), "column-with-content-keeps-its-place");
+        check(is(row, @"document.getElementById('s2').offsetWidth>280&&document.getElementById('s1').lastChild.getBoundingClientRect().right>930"), "card-row-takes-freed-space");
+        check(is(row, @"document.getElementById('s3').offsetWidth===183"), "card-row-without-an-ad-left-alone");
+
+        // A paid story in a list goes whole. When the story cannot be told apart, its notice stays.
+        WKWebView *paid = view(list, nil);
+        load(paid, @"<main><section><article id=a1><header><a href='/deals/x'><b>Pic</b></a></header><h2><a href='/deals/x'>Real story one</a></h2></article>"
+            "<article id=a2><header><a href='/paid-content/lamp'><b>Pic</b></a></header><h2><a href='/paid-content/lamp'>How a lamp maker controls light</a></h2><footer><span class=entry__sponsored-badge>Paid Content</span></footer></article>"
+            "<article id=a3><h2><a href='/tech/y'>Real story two</a></h2></article></section></main>");
+        check(is(paid, @"vis('a1')&&!vis('a2')&&vis('a3')"), "paid-story-removed-whole");
+        load(paid, @"<main><div class=cols><div class=col><ul><li><a href='/x1'><h3>Main column story</h3></a></li></ul></div>"
+            "<div class=col id=side><ul><li id=q1><a href='/ad1'>Ad Feature</a><a href='/ad1'><h3>How to watch the exhibition match</h3></a></li><li id=q2><a href='/n2'><h3>A real story about football</h3></a></li><li id=q3><a href='/n3'><h3>A real story about television</h3></a></li></ul></div></div></main>");
+        check(is(paid, @"!vis('q1')&&vis('q2')&&vis('q3')&&vis('side')"), "paid-item-does-not-take-its-column");
+        load(paid, @"<main><div id=z1 class='zone light'><h2>Paid Partner Content</h2><div class=ad-slot style='height:200px'></div></div><div id=z2 class='zone light'><h2>Games and quizzes</h2><a href='/g1'>Sudoku</a><a href='/g2'>Crossword</a></div></main>");
+        check(is(paid, @"!vis('z1')&&vis('z2')"), "emptied-paid-section-does-not-take-the-next-one");
+        load(paid, @"<main><h1>How a lamp maker controls light</h1><span id=badge class=sponsored-badge>Paid Content</span><p>Text of the paid story.</p></main>");
+        check(is(paid, @"vis('badge')"), "paid-notice-on-its-own-page-kept");
+
+        // Google's own prompt goes, the page's sign-in button stays.
+        WKWebView *tap = view(list, nil);
+        load(tap, @"<p id=lead>Story</p><div id=credential_picker_container style='position:fixed;top:0;right:0;width:390px;height:330px'><b>Sign in with Google</b></div><div id=btn class=g_id_signin><button>Sign in with Google</button></div>");
+        check(is(tap, @"!vis('credential_picker_container')&&vis('btn')"), "one-tap-prompt-removed-button-kept");
+        NSUInteger prompt = 0, script = 0;
+        for (NSDictionary *r in CKShieldBaseRules()) {
+            if (![r[@"action"][@"type"] isEqual:@"block"]) continue;
+            NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:r[@"trigger"][@"url-filter"] options:NSRegularExpressionCaseInsensitive error:NULL];
+            NSArray *types = r[@"trigger"][@"resource-type"];
+            for (NSString *u in @[ @"https://accounts.google.com/gsi/iframe/select?client_id=1", @"https://accounts.google.com/gsi/client", @"https://accounts.google.com/gsi/button?type=standard" ])
+                if ([re firstMatchInString:u options:0 range:NSMakeRange(0, u.length)]) { if ([u containsString:@"select"] && [types containsObject:@"document"]) prompt++; else if (!types || [types containsObject:@"script"] || [types containsObject:@"document"]) script++; }
+        }
+        NSString *thumb = @"https://video.primis.tech/uploads/cn1/video/users/converted/1/video_a/v.jpg?cbuster=1"; BOOL shown = NO, player = NO;
+        for (NSDictionary *r in CKShieldBaseRules()) {
+            NSString *f = r[@"trigger"][@"url-filter"], *type = r[@"action"][@"type"], *hls = @"https://video.primis.tech/uploads/cn1/video/users/hls/1/a.ts";
+            NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:f options:NSRegularExpressionCaseInsensitive error:NULL];
+            if ([type isEqual:@"block"] && [f containsString:@"primis"]) { shown = NO; if ([re firstMatchInString:hls options:0 range:NSMakeRange(0, hls.length)]) player = YES; }
+            if ([type isEqual:@"ignore-previous-rules"]) { if ([re firstMatchInString:thumb options:0 range:NSMakeRange(0, thumb.length)]) shown = YES; if ([re firstMatchInString:hls options:0 range:NSMakeRange(0, hls.length)]) player = NO; }
+        }
+        check(shown && player, "publisher-video-pictures-kept-player-blocked");
+        check(prompt == 1 && script == 0, "google-prompt-blocked-sign-in-button-not");
 
         printf("%d/%d passed\n", total - failures, total);
     }
