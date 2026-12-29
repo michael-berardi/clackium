@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.5 — 2026-12-29
+
+### Changed
+- Rebuilt the macOS and Windows desktop and headless releases with Clack 0.10.11 and Bezel 0.7.9.
+
 ## 0.7.4 — 2026-12-29
 
 ### Fixed
