@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0 — 2026-12-28
+
+### Added
+- **Built-in SponsorBlock in pure Clack (`desktop/native/clackium_youtube.cl`):** integrated directly into Clackium's Ad & Tracker Shield on both macOS and Windows with strict 4-hex SHA-256 k-anonymity lookups (`sponsor.ajay.app`), bounded 256-file local LRU cache, all 10 categories (`Sponsor`, `Self-Promo`, `Interaction`, `Intro`, `Outro`, `Preview`, `Non-Music`, `Filler`, `Highlight`, `Exclusive`), per-category modes (`Skip`, `Mute`, `Ask`, `Show`, `Off`), progress-bar segment markers, highlight jump pins, full-video badges, `Unskip` undo toast, and persisted skip/time-saved stats.
+- **uBlock Origin-parity YouTube ad blocking with live accuracy:** document-start `ytInitialPlayerResponse` and `ytInitialData` traps, `JSON.parse` + `Response.prototype.json`/`text` + `XMLHttpRequest` pruning across `/youtubei/v1/(player|get_watch|browse|next|search|reel/reel_watch_sequence)`, Shorts ad pruning (`adClientParams.isAd`), anti-adblock enforcement bypass (`bkaEnforcementMessageViewModel`, `onAbnormalityDetected`, `#player-ads` bait preservation), server-stitched ad (`SSAP, AD`) skip, and daily anonymous declarative rule refresh from `uBlockOrigin/uAssets` parsed natively in Clack.
+- **Shield popover SponsorBlock & rule sync controls:** master SponsorBlock toggle, skipped/time-saved counter, expandable 10-category mode pills, and YouTube rule freshness indicator with manual `Sync` button.
+- **Tests:** added Clack unit test suite (`tests/youtube_sponsorblock_test.cl`) and offscreen WebKit regression suite (`tests/youtube_shield_webkit_test.m`).
+
 ## 0.6.0 — 2026-12-28
 
 ### Ad blocking

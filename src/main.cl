@@ -18,10 +18,12 @@ mod server;
 mod update;
 mod gui;
 mod webapp;
+#[path = "../desktop/native/clackium_youtube.cl"]
+mod clackium_youtube;
 
 use serde_json::{json, Value};
 
-const VERSION: &str = "0.6.0";
+const VERSION: &str = "0.7.0";
 
 fn print_help() {
     println!("Clackium {} — fast native browser in Clack (desktop + headless QA/agent engine)", VERSION);

@@ -1,6 +1,6 @@
 [app]
 name = "Clackium"
-version = "0.6.0"
+version = "0.7.0"
 web = "web"
 
 [window]
@@ -40,6 +40,10 @@ capabilities = [
 csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; font-src 'self' data:; object-src 'none'"
 
 [native]
+clack_sources = [
+    "native/clackium_youtube.cl",
+    "native/clackium_desktop_hooks.cl"
+]
 macos_c_sources = [
     "native/clackium_shield.m",
     "native/clackium_darkmode.m",

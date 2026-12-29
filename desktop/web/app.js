@@ -17,7 +17,7 @@
     spot: false, spotIntent: 'go', spotItems: [], spotSel: 0,
     modal: null, popover: null, anchor: null, peek: false, appbar: false, find: false,
     qa: false, qaBusy: '', qaResult: null, settingsTab: 'general', install: null, editBm: null, bmFolder: '__all__', settingsBmFolder: '__all__', bmAddFolder: false, ctxOpen: false,
-    downloadsOpen: false, dlShowAll: false, dlPulse: false, dlPulseKind: ''
+    downloadsOpen: false, dlShowAll: false, dlPulse: false, dlPulseKind: '', sbMore: false, sbSyncing: false
   };
 
   // ---------- helpers ----------
@@ -151,6 +151,7 @@
       }
     }
     for (const k of MERGED) if (patch[k]) state[k] = { ...state[k], ...patch[k] };
+    if (patch.shield && patch.shield.sponsorblock && patch.shield.sponsorblock.rules) { ui.sbSyncing = false; clearTimeout(sbSyncTimer); }
     if (patch.bookmarkFeedback && mirror) showBookmarkPill(!!patch.bookmarkFeedback.added, patch.bookmarkFeedback.title || '');
     if (patch.openedRequestForm && ui.modal === 'settings') closeOverlays();
     if (ui.modal === 'install' && ui.install && (ui.install.tabId !== tab()?.id || ui.install.pageUrl !== pageUrl())) closeOverlays();
@@ -285,7 +286,7 @@
     const wasOpen = ui.spot || ui.modal || ui.popover;
     if (ui.spot) { ui.spot = false; hide($('spot')); }
     if (ui.modal) { ui.homeDraft = null; ui.modal = null; ui.install = null; ui.editBm = null; hide($('modal')); }
-    if (ui.popover) { ui.popover = null; ui.bmAddFolder = false; hide($('popover')); }
+    if (ui.popover) { ui.popover = null; ui.bmAddFolder = false; ui.sbMore = false; hide($('popover')); }
     if (ui.find && !keepFind) closeFind();
     if (wasOpen) { scrim(); syncOverlay(); render(); }
   }
@@ -929,12 +930,95 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
     }
     act('native.darkmode', payload);
   }
+  const SB_CATS_PRIMARY = [
+    ['sponsor', 'Sponsor', '#00d400'],
+    ['selfpromo', 'Self-Promo', '#ffff00'],
+    ['interaction', 'Interaction', '#cc00ff'],
+    ['intro', 'Intro', '#00ffff'],
+    ['outro', 'Outro', '#0202ed']
+  ];
+  const SB_CATS_MORE = [
+    ['music_offtopic', 'Non-Music', '#ff9900'],
+    ['preview', 'Preview', '#008fd6'],
+    ['filler', 'Filler', '#7300ff'],
+    ['poi_highlight', 'Highlight', '#ff1684', true],
+    ['exclusive_access', 'Exclusive', '#008a5c', true]
+  ];
+  const SB_MODES_STD = ['skip', 'mute', 'manual', 'off'];
+  const SB_MODES_POI = ['show', 'off'];
+  const SB_MODE_LABEL = { skip: 'Skip', mute: 'Mute', manual: 'Ask', show: 'Show', off: 'Off' };
+  const SB_DEFAULT_CATS = {
+    sponsor: 'skip', selfpromo: 'skip', interaction: 'skip', intro: 'skip', outro: 'skip',
+    preview: 'off', music_offtopic: 'skip', filler: 'off', exclusive_access: 'show', poi_highlight: 'show'
+  };
+  function sbState(s) {
+    const sb = (s && s.sponsorblock) || {};
+    const rawCfg = sb.config || {};
+    const rawRules = sb.rules || {};
+    return {
+      config: {
+        enabled: rawCfg.enabled !== false,
+        showNotice: rawCfg.showNotice !== false,
+        autoRefreshRules: rawCfg.autoRefreshRules !== false,
+        categories: { ...SB_DEFAULT_CATS, ...(rawCfg.categories || {}) },
+        segmentsSkipped: Number(rawCfg.segmentsSkipped || 0),
+        timeSavedSec: Number(rawCfg.timeSavedSec || 0)
+      },
+      rules: {
+        source: rawRules.source || 'baseline',
+        updatedAt: Number(rawRules.updatedAt || 0),
+        adKeys: Number(rawRules.adKeys || 0),
+        adRenderers: Number(rawRules.adRenderers || 0),
+        adElements: Number(rawRules.adElements || 0)
+      }
+    };
+  }
+  function formatSaved(sec) {
+    const total = Math.max(0, Math.round(Number(sec) || 0));
+    if (total < 60) return total + 's';
+    const hr = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (hr > 0) return m > 0 ? hr + 'h ' + m + 'm' : hr + 'h';
+    return s > 0 ? m + 'm ' + s + 's' : m + 'm';
+  }
+  let sbSyncTimer = 0;
   function setShield(payload) {
     if (mirror) {
       const s = state.shield;
-      if (payload.op === 'toggleGlobal') s.enabled = !s.enabled;
-      else s.disabledHosts = s.disabledHosts.includes(payload.host) ? s.disabledHosts.filter((x) => x !== payload.host) : [...s.disabledHosts, payload.host];
+      if (!s.sponsorblock || !s.sponsorblock.config || !s.sponsorblock.rules) s.sponsorblock = sbState(s);
+      const sb = s.sponsorblock;
+      const op = payload.op;
+      if (op === 'toggleGlobal') {
+        s.enabled = !s.enabled;
+        s.desiredEnabled = s.enabled;
+        s.active = s.enabled;
+        s.status = s.enabled ? 'active' : 'off';
+      } else if (op === 'toggleSite') {
+        const host = payload.host;
+        s.disabledHosts = s.disabledHosts.includes(host) ? s.disabledHosts.filter((x) => x !== host) : [...s.disabledHosts, host];
+        for (const t of state.tabs) t.shieldPaused = !!matchingExceptions(t.host, s.disabledHosts).length;
+      } else if (op === 'toggleSponsorBlock') {
+        sb.config.enabled = !sb.config.enabled;
+      } else if (op === 'setSponsorBlockEnabled') {
+        sb.config.enabled = !!payload.enabled;
+      } else if (op === 'setSponsorCategory') {
+        const modes = (payload.category === 'poi_highlight' || payload.category === 'exclusive_access') ? SB_MODES_POI : SB_MODES_STD;
+        if (modes.includes(payload.mode)) sb.config.categories[payload.category] = payload.mode;
+      } else if (op === 'setSponsorNotice') {
+        sb.config.showNotice = !!payload.showNotice;
+      } else if (op === 'refreshYoutubeRules') {
+        sb.rules.source = 'uAssets';
+        sb.rules.updatedAt = Math.floor(Date.now() / 1000);
+        toast('YouTube ad rules updated', 'info');
+      }
       render(); return;
+    }
+    if (payload.op === 'refreshYoutubeRules') {
+      ui.sbSyncing = true;
+      clearTimeout(sbSyncTimer);
+      sbSyncTimer = setTimeout(() => { ui.sbSyncing = false; if (ui.popover === 'shield') renderPopover(); }, 10000);
+      if (ui.popover === 'shield') renderPopover();
     }
     act('native.shield', payload);
   }
@@ -997,6 +1081,30 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
       const status = t?.shieldFailed ? 'Page script failed' : t?.shieldPending || s.status === 'pending' ? 'Preparing…'
         : s.status === 'failed' ? (s.active ? 'Failed · previous rules active' : 'Failed · unprotected')
         : s.enabled ? 'Active' : 'Off';
+      const sb = sbState(s);
+      const cfg = sb.config;
+      const ytRules = sb.rules;
+      const renderSbRow = ([key, label, color, isPoi]) => {
+        const modes = isPoi ? SB_MODES_POI : SB_MODES_STD;
+        const cur = modes.includes(cfg.categories[key]) ? cfg.categories[key] : modes[0];
+        const next = modes[(modes.indexOf(cur) + 1) % modes.length];
+        const curLabel = SB_MODE_LABEL[cur] || cur;
+        return h('div', { class: 'sb-row' },
+          h('span', { class: 'sb-cat' },
+            h('i', { class: 'sb-dot', style: 'background:' + color }),
+            h('span', { class: 'sb-name' }, label)),
+          h('button', {
+            type: 'button',
+            class: 'sb-pill',
+            'data-mode': cur,
+            'data-key': 'sb-' + key,
+            'aria-label': label + ': ' + curLabel,
+            title: modes.map((m) => SB_MODE_LABEL[m]).join(' · '),
+            on: { click: () => setShield({ op: 'setSponsorCategory', category: key, mode: next }) }
+          }, curLabel));
+      };
+      const rulesText = ui.sbSyncing ? 'Syncing…' : ytRules.source === 'uAssets' && ytRules.updatedAt > 0 ? 'uAssets · Synced' : 'Built-in';
+      const skipped = cfg.segmentsSkipped;
       return ['Ad & Tracker Shield', [
         toggle('Shield', s.desiredEnabled ?? s.enabled, () => setShield({ op: 'toggleGlobal' })),
         toggle(host ? 'On ' + bare(host) : 'On this site', s.enabled && !(t && t.shieldPaused), () => setShield({ op: 'toggleSite', host }), !host || !s.enabled),
@@ -1006,7 +1114,34 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
           h('p', null, 'Save your work before reloading to apply Shield changes.'),
           button('secondary', 'Reload page', () => { closeOverlays(); ACTIONS.reload(); }, t.loading || t.shieldPending || s.status === 'pending')) : null,
         line('Blocked on this page', (t && t.blockedCount) || 0),
-        line('Native rules', Number(s.ruleCount || 0).toLocaleString('en-US'))
+        line('Native rules', Number(s.ruleCount || 0).toLocaleString('en-US')),
+        h('div', { class: 'pop-sep' }),
+        toggle('SponsorBlock', cfg.enabled, () => setShield({ op: 'toggleSponsorBlock' })),
+        skipped > 0 ? h('div', { class: 'sb-stats' }, skipped.toLocaleString('en-US') + ' skipped · ' + formatSaved(cfg.timeSavedSec) + ' saved') : null,
+        cfg.enabled ? h('div', { class: 'sb-list' },
+          ...SB_CATS_PRIMARY.map(renderSbRow),
+          ui.sbMore ? SB_CATS_MORE.map(renderSbRow) : null,
+          h('button', {
+            type: 'button',
+            class: 'sb-more',
+            'data-key': 'sb-more',
+            'aria-expanded': String(ui.sbMore),
+            on: { click: () => { ui.sbMore = !ui.sbMore; renderPopover(); } }
+          }, h('span', null, ui.sbMore ? 'Less categories' : 'More categories'), icon(ui.sbMore ? 'up' : 'down'))
+        ) : null,
+        h('div', { class: 'pop-sep' }),
+        h('div', { class: 'sb-footer' },
+          h('div', { class: 'sb-rules' },
+            h('span', { class: 'sb-rules-k' }, 'YouTube rules'),
+            h('span', { class: 'sb-rules-v' }, rulesText)),
+          h('button', {
+            type: 'button',
+            class: 'sb-sync' + (ui.sbSyncing ? ' spin' : ''),
+            'data-key': 'sb-sync',
+            disabled: ui.sbSyncing,
+            title: 'Refresh YouTube ad rules',
+            on: { click: () => setShield({ op: 'refreshYoutubeRules' }) }
+          }, icon('sync'), 'Sync'))
       ]];
     },
     darkmode() {
@@ -1030,7 +1165,7 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
     const [title, body] = POPOVERS[ui.popover]();
     fill(pop, header(title), h('div', { class: 'body' }, body));
     const a = ui.anchor && ui.anchor.getBoundingClientRect();
-    const w = 288;
+    const w = 296;
     pop.style.left = pop.style.right = pop.style.top = pop.style.bottom = '';
     if (state.mode === 'webapp' || !a || !a.width) {
       if (state.mode === 'webapp') { pop.style.top = '54px'; pop.style.right = '16px'; }
@@ -1567,7 +1702,13 @@ bookmarks() {
     return {
       version: '0.3.0', mode: 'browser', appearance: 'dark', compact: false, tabs, activeTabId: 't1',
       webapp: null,
-      shield: { enabled: true, ruleCount: 148, disabledHosts: [] },
+      shield: {
+        enabled: true, active: true, desiredEnabled: true, status: 'active', ruleCount: 148, disabledHosts: [],
+        sponsorblock: {
+          config: { enabled: true, showNotice: true, autoRefreshRules: true, categories: { ...SB_DEFAULT_CATS }, segmentsSkipped: 12, timeSavedSec: 258 },
+          rules: { source: 'uAssets', updatedAt: Math.floor(Date.now() / 1000) - 3600, adKeys: 38, adRenderers: 14, adElements: 19 }
+        }
+      },
       darkMode: { mode: 'auto', systemDark: true, effectiveOn: true, disabledHosts: [] },
       bridge: { connected: true, hostInstalled: true, cookieCount: 1742, syncing: false, lastError: '' },
       bookmarks: [{ title: 'GitHub', url: 'https://github.com/' }, { title: 'MDN Web Docs', url: 'https://developer.mozilla.org/' }, { title: 'Wikipedia', url: 'https://www.wikipedia.org/' }],

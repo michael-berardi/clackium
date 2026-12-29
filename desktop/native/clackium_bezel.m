@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include "bezel_platform.h"
+#include "clackium_youtube_ffi.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -87,7 +88,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKFallbackVersion = @"0.6.0";
+static NSString *const CKFallbackVersion = @"0.7.0";
 static NSString *CKCurrentVersion(void) {
     static NSString *cached = nil;
     static dispatch_once_t onceToken;
@@ -3079,6 +3080,48 @@ static BOOL CKProtectedNavigation(NSURL *url) {
 
     if ([message.name isEqualToString:@"clackiumShield"]) {
         if ([message.body isKindOfClass:NSDictionary.class]) {
+            NSString *op = [message.body[@"op"] isKindOfClass:NSString.class] ? message.body[@"op"] : nil;
+            if ([op isEqualToString:@"sbLookup"]) {
+                NSString *vid = [message.body[@"videoId"] isKindOfClass:NSString.class] ? message.body[@"videoId"] : @"";
+                NSString *originHost = CKShieldNormalizeHost(message.frameInfo.securityOrigin.host ?: @"");
+                if (message.frameInfo.isMainFrame && vid.length == 11 &&
+                    ([originHost isEqualToString:@"youtube.com"] || [originHost hasSuffix:@".youtube.com"])) {
+                    __weak CKBezelTab *wtab = tab;
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                        char *raw = ck_yt_ffi_sb_lookup(vid.UTF8String);
+                        NSString *resJSON = raw ? [[NSString alloc] initWithBytesNoCopy:raw length:strlen(raw) encoding:NSUTF8StringEncoding freeWhenDone:YES] : @"{\"ok\":false,\"segments\":[]}";
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            CKBezelTab *st = wtab;
+                            if (!st || !st.webView) return;
+                            NSString *curHost = CKShieldNormalizeHost(st.webView.URL.host ?: @"");
+                            if (!([curHost isEqualToString:@"youtube.com"] || [curHost hasSuffix:@".youtube.com"])) return;
+                            NSString *js = [NSString stringWithFormat:@"try{window.__ckSBApply&&window.__ckSBApply(%@);}catch(_){}", resJSON];
+                            [st.webView evaluateJavaScript:js completionHandler:nil];
+                        });
+                    });
+                }
+                return;
+            }
+            if ([op isEqualToString:@"sbSkipped"]) {
+                NSString *originHost = CKShieldNormalizeHost(message.frameInfo.securityOrigin.host ?: @"");
+                if (message.frameInfo.isMainFrame &&
+                    ([originHost isEqualToString:@"youtube.com"] || [originHost hasSuffix:@".youtube.com"])) {
+                    double secs = [message.body[@"seconds"] isKindOfClass:NSNumber.class] ? [message.body[@"seconds"] doubleValue] : 0.0;
+                    tab.blockedCount += 1;
+                    [self scheduleDeltaEmitForTab:tab];
+                    __weak CKBezelController *wself = self;
+                    NSString *upd = [NSString stringWithFormat:@"{\"op\":\"recordSkip\",\"seconds\":%.3f}", MAX(0.0, MIN(secs, 86400.0))];
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                        char *raw = ck_yt_ffi_sb_update(upd.UTF8String);
+                        if (raw) free(raw);
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            CKBezelController *st = wself;
+                            if (st) [st emitPartialState:@{@"shield": [st shieldSnapshot]}];
+                        });
+                    });
+                }
+                return;
+            }
             NSNumber *b = message.body[@"blocked"];
             NSNumber *n = message.body[@"count"];
             if ([b isKindOfClass:NSNumber.class]) tab.blockedCount = MAX(tab.blockedCount, b.integerValue);
@@ -4104,6 +4147,30 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
     return arr;
 }
 
+- (NSDictionary *)sponsorBlockStateDict {
+    char *raw = ck_yt_ffi_sb_state();
+    if (!raw) return @{};
+    NSData *d = [NSData dataWithBytesNoCopy:raw length:strlen(raw) freeWhenDone:YES];
+    id parsed = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    return [parsed isKindOfClass:NSDictionary.class] ? parsed : @{};
+}
+
+- (void)refreshSponsorBlockAcrossTabsWithStateJSON:(NSString *)stateJSON {
+    if (self.shieldRuleList) {
+        self.cachedShieldScript = CKShieldUserScriptWithDisabledHosts(self.shieldDisabledHosts);
+        for (WKUserContentController *ucc in self.controllerUsers.keyEnumerator.allObjects) {
+            [self installUserScriptsOnController:ucc];
+        }
+    }
+    NSString *js = [NSString stringWithFormat:@"try{window.__ckSBRefresh&&window.__ckSBRefresh(%@);}catch(_){}", stateJSON.length ? stateJSON : @"{}"];
+    for (CKBezelTab *tab in self.tabs) {
+        NSString *host = CKShieldNormalizeHost(tab.webView.URL.host ?: @"");
+        if ([host isEqualToString:@"youtube.com"] || [host hasSuffix:@".youtube.com"]) {
+            [tab.webView evaluateJavaScript:js completionHandler:nil];
+        }
+    }
+}
+
 - (NSDictionary *)shieldSnapshot {
     return @{
         @"enabled": @(self.shieldEnabled),
@@ -4111,7 +4178,8 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
         @"active": @(self.shieldRuleList != nil),
         @"status": self.pendingShieldHosts ? @"pending" : self.shieldLastCompileFailed ? @"failed" : self.shieldRuleList ? @"active" : @"off",
         @"ruleCount": @(self.shieldRuleList ? CKShieldRuleCount() + self.shieldDisabledHosts.count : 0),
-        @"disabledHosts": [self.shieldDisabledHosts.allObjects sortedArrayUsingSelector:@selector(compare:)]
+        @"disabledHosts": [self.shieldDisabledHosts.allObjects sortedArrayUsingSelector:@selector(compare:)],
+        @"sponsorblock": [self sponsorBlockStateDict]
     };
 }
 
@@ -4714,6 +4782,27 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
                 [self toggleException:h inSet:hosts];
                 [self applyShieldPolicyEnabled:enabled disabledHosts:hosts];
             }
+        } else if ([op isEqual:@"toggleSponsorBlock"] || [op isEqual:@"setSponsorBlockEnabled"] ||
+                   [op isEqual:@"setSponsorCategory"] || [op isEqual:@"setSponsorNotice"] ||
+                   [op isEqual:@"setAutoRefreshRules"] || [op isEqual:@"clearSponsorCache"]) {
+            NSData *pd = [NSJSONSerialization dataWithJSONObject:p options:0 error:nil];
+            NSString *ps = pd ? [[NSString alloc] initWithData:pd encoding:NSUTF8StringEncoding] : @"{}";
+            char *raw = ck_yt_ffi_sb_update(ps.UTF8String);
+            NSString *stateStr = raw ? [[NSString alloc] initWithBytesNoCopy:raw length:strlen(raw) encoding:NSUTF8StringEncoding freeWhenDone:YES] : @"{}";
+            [self refreshSponsorBlockAcrossTabsWithStateJSON:stateStr];
+        } else if ([op isEqual:@"refreshYoutubeRules"]) {
+            __weak CKBezelController *wself = self;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                char *raw = ck_yt_ffi_sb_update("{\"op\":\"refreshYoutubeRules\"}");
+                NSString *stateStr = raw ? [[NSString alloc] initWithBytesNoCopy:raw length:strlen(raw) encoding:NSUTF8StringEncoding freeWhenDone:YES] : @"{}";
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    CKBezelController *st = wself;
+                    if (!st) return;
+                    [st refreshSponsorBlockAcrossTabsWithStateJSON:stateStr];
+                    [st emitPartialState:@{@"shield": [st shieldSnapshot]}];
+                    [st emitToast:@"YouTube ad rules updated" kind:@"info"];
+                });
+            });
         }
         return CKDupJSON(@{@"shield": [self shieldSnapshot], @"tabs": [self tabsSnapshot]});
     }

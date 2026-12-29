@@ -61,18 +61,26 @@ How the approaches differ:
 | --- | --- | --- | --- | --- | --- |
 | Runs as | Part of the browser and CLI | Extension | Part of the browser | Extension or app | Extension |
 | Rules from | Own rules | Community lists | Community lists | Own and community lists | Community lists |
-| Lists update separately | No, with each release | Yes | Yes | Yes | Yes |
+| Lists update separately | YouTube rules daily (uAssets) + SponsorBlock live | Yes | Yes | Yes | Yes |
 | Custom filters | No | Yes | Yes | Yes | Yes |
 | Cleans Markdown and MCP output | Yes | No | No | No | No |
 
 If you need custom filters or list subscriptions, use one of the others.
+
+## YouTube ad blocking & SponsorBlock
+
+Clackium ships a pure-Clack YouTube ad-shield and SponsorBlock engine (`desktop/native/clackium_youtube.cl`) compiled directly into both macOS and Windows desktop builds (and linked into the headless CLI) with zero extension overhead:
+
+- **uBlock Origin parity on YouTube:** strips `adPlacements`, `playerAds`, `adSlots`, `legacyImportant`, enforcement payloads (`bkaEnforcementMessageViewModel`), feed/search ad renderers, and Shorts ads (`adClientParams.isAd`) at document-start (`ytInitialPlayerResponse`, `ytInitialData`), `JSON.parse`, `Response.prototype.json`/`text` (`/youtubei/v1/player`, `/get_watch`, `/browse`, `/next`, `/search`, `/reel/reel_watch_sequence`), and `XMLHttpRequest`. Preserves YouTube's `#player-ads` anti-adblock bait element, neutralizes `onAbnormalityDetected`, skips server-stitched ads (`SSAP, AD`), and fast-skips fallback player ads.
+- **Automatic accuracy over time:** at most once per 24 hours in interactive desktop runs, Clackium's native Clack engine anonymously parses declarative YouTube JSON keys, custom-element ad renderers, and cosmetic exceptions (`#@#`) from uBlock Origin's public `uAssets` (`quick-fixes.txt` and `filters.txt`) with strict identifier allowlisting and zero remote code execution. You can also trigger an immediate sync from the Shield popover.
+- **Built-in SponsorBlock:** queries `sponsor.ajay.app` via strict k-anonymity (only the first 4 hex chars of `SHA-256(videoId)` leave the device) with a bounded 256-file local LRU cache. Supports all 10 SponsorBlock categories (`sponsor`, `selfpromo`, `interaction`, `intro`, `outro`, `preview`, `music_offtopic`, `filler`, `poi_highlight`, `exclusive_access`), per-category modes (`Skip`, `Mute`, `Ask`, `Show`, `Off`), colored progress-bar overlays, highlight jump pins, full-video badges, and a translucent `Unskip` toast.
 
 ## Limits
 
 - Ads served from the same address as the content, and ads stitched into a video stream, can get through.
 - A "Sponsored by" line on an article that is itself sponsored stays, so you can tell what you are reading.
 - Consent dialogs are left alone. They are the reader's choice to make.
-- On Windows the app has a smaller shield, without the page cleaner. Rendered pages on Linux and in the Windows CLI are left as served.
+- On Windows the desktop app includes the full YouTube uBlock-parity shield and Clack-backed SponsorBlock, while general-site cosmetic page cleaning remains macOS-only. Rendered pages on Linux and in the Windows CLI are left as served.
 
 ## Sources
 

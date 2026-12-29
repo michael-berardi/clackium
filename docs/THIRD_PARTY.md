@@ -24,3 +24,11 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## SponsorBlock API
+
+Clackium's built-in YouTube sponsor skipper queries the public [SponsorBlock](https://sponsor.ajay.app/) crowdsourced segment database (CC BY-NC-SA 4.0 data, Ajay Ramachandran and contributors) using strict 4-character SHA-256 hash-prefix k-anonymity.
+
+## uBlock Origin uAssets
+
+Clackium's native Clack YouTube rule refresher optionally reads declarative YouTube filter entries from [uBlockOrigin/uAssets](https://github.com/uBlockOrigin/uAssets) (`filters/quick-fixes.txt` and `filters/filters.txt`, GPL-3.0) at runtime on the user's machine; no uAssets files are bundled in Clackium's source or binaries.

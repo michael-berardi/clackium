@@ -14,12 +14,15 @@
  *   bookmarks/history/settings persistence in %LOCALAPPDATA%\Clackium\.
  */
 #include "clackium_win_internal.h"
+#include "clackium_youtube_ffi.h"
 
 extern void bezel_win_set_ephemeral_user_data_dir(const WCHAR *dir);
 
 #define CK_HOST_CLASS L"ClackiumTabHostWindow"
 #define CK_HOVER_CLASS L"ClackiumLinkHoverPill"
 #define CK_TIMER_LIFECYCLE 701
+#define CK_WM_SB_LOOKUP_DONE (WM_APP + 101)
+#define CK_WM_SB_UPDATE_DONE (WM_APP + 102)
 #define CK_DEFAULT_SUSPEND_GRACE_MS 60000ULL
 
 static const char *const k_browser_efficiency_args =
@@ -616,8 +619,11 @@ static struct {
 
 /* Forward declarations */
 static void ck_emit_state_tabs(void);
+static void ck_emit_state_shield(void);
 static void ck_emit_partial_json(const char *json);
 static void ck_emit_toast(const char *msg, const char *kind);
+static void ck_refresh_sponsorblock_across_tabs(const char *state_json);
+static void ck_ensure_host_hwnd(void);
 static CKTab *ck_create_tab(const char *url, int select);
 static void ck_select_tab(const char *id);
 static void ck_update_layout(void);
@@ -1032,8 +1038,140 @@ static void ck_update_result(const CKUpdateInfo *info, int ok)
              info->disabled ? "Not checked" : info->available ? "Update available" : "Clackium is up to date");
 }
 
+static int ck_is_youtube_host(const char *host)
+{
+    static char yt[] = "youtube.com";
+    char *list[1] = { yt };
+    return host && *host && ck_shield_host_in_list(host, list, 1);
+}
+
+static int ck_is_valid_yt_vid(const char *vid)
+{
+    int i;
+    if (!vid || strlen(vid) != 11) return 0;
+    for (i = 0; i < 11; i++) {
+        unsigned char c = (unsigned char)vid[i];
+        if (!isalnum(c) && c != '_' && c != '-') return 0;
+    }
+    return 1;
+}
+
+typedef struct CKSbLookupJob {
+    uint64_t tab_uid;
+    char video_id[16];
+    HWND target_hwnd;
+} CKSbLookupJob;
+
+typedef struct CKSbLookupResult {
+    uint64_t tab_uid;
+    char *json;
+} CKSbLookupResult;
+
+typedef struct CKSbUpdateJob {
+    char *payload_json;
+    int refresh_tabs;
+    char toast[128];
+    HWND target_hwnd;
+} CKSbUpdateJob;
+
+typedef struct CKSbUpdateResult {
+    char *state_json;
+    int refresh_tabs;
+    char toast[128];
+} CKSbUpdateResult;
+
+static DWORD WINAPI ck_sb_lookup_thread(void *ctx)
+{
+    CKSbLookupJob *job = (CKSbLookupJob *)ctx;
+    CKSbLookupResult *res;
+    char *raw;
+    if (!job) return 0;
+    raw = ck_yt_ffi_sb_lookup(job->video_id);
+    res = (CKSbLookupResult *)calloc(1, sizeof(*res));
+    if (res) {
+        res->tab_uid = job->tab_uid;
+        res->json = raw;
+        raw = NULL;
+        if (g.shutting_down || !job->target_hwnd ||
+            !PostMessageW(job->target_hwnd, CK_WM_SB_LOOKUP_DONE, 0, (LPARAM)res)) {
+            free(res->json);
+            free(res);
+        }
+    }
+    free(raw);
+    free(job);
+    return 0;
+}
+
+static DWORD WINAPI ck_sb_update_thread(void *ctx)
+{
+    CKSbUpdateJob *job = (CKSbUpdateJob *)ctx;
+    CKSbUpdateResult *res;
+    char *raw;
+    if (!job) return 0;
+    raw = ck_yt_ffi_sb_update(job->payload_json ? job->payload_json : "{}");
+    res = (CKSbUpdateResult *)calloc(1, sizeof(*res));
+    if (res) {
+        res->state_json = raw;
+        raw = NULL;
+        res->refresh_tabs = job->refresh_tabs;
+        snprintf(res->toast, sizeof(res->toast), "%s", job->toast);
+        if (g.shutting_down || !job->target_hwnd ||
+            !PostMessageW(job->target_hwnd, CK_WM_SB_UPDATE_DONE, 0, (LPARAM)res)) {
+            free(res->state_json);
+            free(res);
+        }
+    }
+    free(raw);
+    free(job->payload_json);
+    free(job);
+    return 0;
+}
+
 static LRESULT CALLBACK ck_host_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == CK_WM_SB_LOOKUP_DONE) {
+        CKSbLookupResult *res = (CKSbLookupResult *)lp;
+        if (res) {
+            if (!g.shutting_down) {
+                CKTab *t = ck_tab_by_uid(res->tab_uid);
+                if (t && t->webview && ck_is_youtube_host(t->host)) {
+                    CKBuf jsb;
+                    WCHAR *wjs;
+                    ck_buf_init(&jsb);
+                    ck_buf_append(&jsb, "try{window.__ckSBApply&&window.__ckSBApply(");
+                    ck_buf_append(&jsb, (res->json && res->json[0]) ? res->json : "{\"ok\":false,\"segments\":[]}");
+                    ck_buf_append(&jsb, ");}catch(_){}");
+                    wjs = ck_utf8_to_wide(jsb.data ? jsb.data : "");
+                    ck_buf_free(&jsb);
+                    if (wjs) {
+                        ICoreWebView2_ExecuteScript(t->webview, wjs, NULL);
+                        free(wjs);
+                    }
+                }
+            }
+            free(res->json);
+            free(res);
+        }
+        return 0;
+    }
+    if (msg == CK_WM_SB_UPDATE_DONE) {
+        CKSbUpdateResult *res = (CKSbUpdateResult *)lp;
+        if (res) {
+            if (!g.shutting_down) {
+                if (res->refresh_tabs) {
+                    ck_refresh_sponsorblock_across_tabs(res->state_json);
+                }
+                ck_emit_state_shield();
+                if (res->toast[0]) {
+                    ck_emit_toast(res->toast, "info");
+                }
+            }
+            free(res->state_json);
+            free(res);
+        }
+        return 0;
+    }
     if (msg == WM_TIMER && wp == CK_TIMER_LIFECYCLE) {
         ck_check_tab_lifecycle();
         if (g.startup_check && WaitForSingleObject(g.startup_check, 0) == WAIT_OBJECT_0) {
@@ -1686,11 +1824,51 @@ static HRESULT STDMETHODCALLTYPE ck_on_web_message(
         CoTaskMemFree(wmsg);
         if (u8) {
             char type[64] = {0}, href[512] = {0};
-            if (ck_json_get_string(u8, "type", type, sizeof(type)) &&
-                strcmp(type, "linkHover") == 0) {
-                ck_json_get_string(u8, "href", href, sizeof(href));
-                if (strcmp(t->id, g.active_tab_id) == 0) {
-                    ck_update_hover_pill(href);
+            if (ck_json_get_string(u8, "type", type, sizeof(type))) {
+                if (strcmp(type, "linkHover") == 0) {
+                    ck_json_get_string(u8, "href", href, sizeof(href));
+                    if (strcmp(t->id, g.active_tab_id) == 0) {
+                        ck_update_hover_pill(href);
+                    }
+                } else if (strcmp(type, "sbLookup") == 0) {
+                    char vid[32] = {0};
+                    if (ck_is_youtube_host(t->host) &&
+                        ck_json_get_string(u8, "videoId", vid, sizeof(vid)) &&
+                        ck_is_valid_yt_vid(vid)) {
+                        CKSbLookupJob *job = (CKSbLookupJob *)calloc(1, sizeof(*job));
+                        if (job) {
+                            HANDLE th;
+                            ck_ensure_host_hwnd();
+                            job->tab_uid = t->tab_uid;
+                            snprintf(job->video_id, sizeof(job->video_id), "%s", vid);
+                            job->target_hwnd = g.host_hwnd;
+                            th = CreateThread(NULL, 0, ck_sb_lookup_thread, job, 0, NULL);
+                            if (th) CloseHandle(th);
+                            else free(job);
+                        }
+                    }
+                } else if (strcmp(type, "sbSkipped") == 0) {
+                    if (ck_is_youtube_host(t->host)) {
+                        double secs = ck_json_get_double(u8, "seconds", 0.0);
+                        CKSbUpdateJob *job;
+                        if (!(secs >= 0.0)) secs = 0.0;
+                        if (secs > 86400.0) secs = 86400.0;
+                        t->blocked_count++;
+                        ck_emit_state_tabs();
+                        job = (CKSbUpdateJob *)calloc(1, sizeof(*job));
+                        if (job) {
+                            char upd[128];
+                            HANDLE th;
+                            snprintf(upd, sizeof(upd), "{\"op\":\"recordSkip\",\"seconds\":%.3f}", secs);
+                            ck_ensure_host_hwnd();
+                            job->payload_json = ck_strdup(upd);
+                            job->refresh_tabs = 0;
+                            job->target_hwnd = g.host_hwnd;
+                            th = CreateThread(NULL, 0, ck_sb_update_thread, job, 0, NULL);
+                            if (th) CloseHandle(th);
+                            else { free(job->payload_json); free(job); }
+                        }
+                    }
                 }
             }
             free(u8);
@@ -2242,6 +2420,28 @@ static void ck_refresh_shield_across_tabs(void)
     }
 }
 
+static void ck_refresh_sponsorblock_across_tabs(const char *state_json)
+{
+    CKBuf jsb;
+    WCHAR *wjs = NULL;
+    int i;
+    ck_buf_init(&jsb);
+    ck_buf_append(&jsb, "try{window.__ckSBRefresh&&window.__ckSBRefresh(");
+    ck_buf_append(&jsb, (state_json && state_json[0]) ? state_json : "{}");
+    ck_buf_append(&jsb, ");}catch(_){}");
+    wjs = ck_utf8_to_wide(jsb.data ? jsb.data : "");
+    ck_buf_free(&jsb);
+    for (i = 0; i < g.tab_count; i++) {
+        CKTab *t = g.tabs[i];
+        if (!t || !t->webview) continue;
+        if (g.shield_enabled) ck_tab_update_shield_script(t);
+        if (wjs && ck_is_youtube_host(t->host)) {
+            ICoreWebView2_ExecuteScript(t->webview, wjs, NULL);
+        }
+    }
+    free(wjs);
+}
+
 static void ck_refresh_darkmode_across_tabs(void)
 {
     int i;
@@ -2317,10 +2517,14 @@ static void ck_append_tabs_json(CKBuf *b)
 
 static void ck_append_shield_json(CKBuf *b)
 {
+    char *sb = ck_yt_ffi_sb_state();
     ck_buf_appendf(b, "{\"enabled\":%s,\"ruleCount\":%d,\"disabledHosts\":",
                    g.shield_enabled ? "true" : "false",
                    g.shield_enabled ? ck_shield_rule_count() : 0);
     ck_append_string_array(b, g.shield_disabled, g.shield_disabled_count);
+    ck_buf_append(b, ",\"sponsorblock\":");
+    ck_buf_append(b, (sb && sb[0]) ? sb : "{}");
+    free(sb);
     ck_buf_append_char(b, '}');
 }
 
@@ -2493,6 +2697,18 @@ static void ck_emit_state_tabs(void)
     ck_append_tabs_json(&b);
     ck_buf_append(&b, ",\"activeTabId\":");
     ck_buf_append_json_str(&b, g.active_tab_id);
+    ck_buf_append_char(&b, '}');
+    if (b.data) ck_emit_partial_json(b.data);
+    ck_buf_free(&b);
+}
+
+static void ck_emit_state_shield(void)
+{
+    CKBuf b;
+    if (!g.ready_for_events) return;
+    ck_buf_init(&b);
+    ck_buf_append(&b, "{\"shield\":");
+    ck_append_shield_json(&b);
     ck_buf_append_char(&b, '}');
     if (b.data) ck_emit_partial_json(b.data);
     ck_buf_free(&b);
@@ -2913,6 +3129,28 @@ char *bezel_app_ipc(const char *cmd, const char *payload_json)
             ck_host_list_toggle(g.shield_disabled, &g.shield_disabled_count, host);
             ck_save_settings();
             ck_refresh_shield_across_tabs();
+        } else if (strcmp(op, "toggleSponsorBlock") == 0 ||
+                   strcmp(op, "setSponsorBlockEnabled") == 0 ||
+                   strcmp(op, "setSponsorCategory") == 0 ||
+                   strcmp(op, "setSponsorNotice") == 0 ||
+                   strcmp(op, "setAutoRefreshRules") == 0 ||
+                   strcmp(op, "clearSponsorCache") == 0) {
+            char *raw = ck_yt_ffi_sb_update(p);
+            ck_refresh_sponsorblock_across_tabs(raw);
+            free(raw);
+        } else if (strcmp(op, "refreshYoutubeRules") == 0) {
+            CKSbUpdateJob *job = (CKSbUpdateJob *)calloc(1, sizeof(*job));
+            if (job) {
+                HANDLE th;
+                ck_ensure_host_hwnd();
+                job->payload_json = ck_strdup("{\"op\":\"refreshYoutubeRules\"}");
+                job->refresh_tabs = 1;
+                snprintf(job->toast, sizeof(job->toast), "%s", "YouTube ad rules updated");
+                job->target_hwnd = g.host_hwnd;
+                th = CreateThread(NULL, 0, ck_sb_update_thread, job, 0, NULL);
+                if (th) CloseHandle(th);
+                else { free(job->payload_json); free(job); }
+            }
         }
         ck_log_lifecycle("ipc:native.shield");
         ck_buf_init(&b);
@@ -3363,7 +3601,20 @@ void bezel_app_shutdown(void)
     g.dark_disabled_count = 0;
 
     if (g.hover_hwnd && IsWindow(g.hover_hwnd)) { DestroyWindow(g.hover_hwnd); g.hover_hwnd = NULL; }
-    if (g.host_hwnd && IsWindow(g.host_hwnd)) { DestroyWindow(g.host_hwnd); g.host_hwnd = NULL; }
+    if (g.host_hwnd && IsWindow(g.host_hwnd)) {
+        MSG qm;
+        while (PeekMessageW(&qm, g.host_hwnd, CK_WM_SB_LOOKUP_DONE, CK_WM_SB_UPDATE_DONE, PM_REMOVE)) {
+            if (qm.message == CK_WM_SB_LOOKUP_DONE) {
+                CKSbLookupResult *r = (CKSbLookupResult *)qm.lParam;
+                if (r) { free(r->json); free(r); }
+            } else if (qm.message == CK_WM_SB_UPDATE_DONE) {
+                CKSbUpdateResult *r = (CKSbUpdateResult *)qm.lParam;
+                if (r) { free(r->state_json); free(r); }
+            }
+        }
+        DestroyWindow(g.host_hwnd);
+        g.host_hwnd = NULL;
+    }
     if (g.hover_font) { DeleteObject(g.hover_font); g.hover_font = NULL; }
     if (g.dcomp_mod) { FreeLibrary(g.dcomp_mod); g.dcomp_mod = NULL; }
 

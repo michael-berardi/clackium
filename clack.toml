@@ -1,6 +1,6 @@
 [package]
 name = "clackium"
-version = "0.6.0"
+version = "0.7.0"
 description = "Fast native web browser in Clack: minimalist desktop app and headless engine for QA testing, scraping, and agentic web automation."
 license = "Apache-2.0"
 repository = "https://github.com/michael-berardi/clackium"
@@ -12,7 +12,7 @@ gui = []
 [dependencies]
 
 [build]
-c_flags = ["-Iplatform", "-Idesktop/native", "-O3"]
+c_flags = ["-Iplatform", "-Idesktop/native", "-O3", "-DCLACKIUM_HAS_YOUTUBE_CL=1"]
 c_sources = ["platform/clackium_bridge.c"]
 macos_frameworks = ["Cocoa", "WebKit", "JavaScriptCore", "Security", "CoreFoundation", "QuartzCore", "Metal", "VideoToolbox", "CoreMedia", "ImageIO", "UniformTypeIdentifiers"]
 macos_c_sources = ["platform/clackium_http.c", "platform/clackium_chrome_db.c", "platform/macos/clackium_webkit.m", "desktop/native/clackium_shield.m", "desktop/native/clackium_metal.m"]
@@ -21,5 +21,5 @@ linux_c_sources = ["platform/clackium_http.c", "platform/clackium_chrome_db.c", 
 linux_pkg_config = ["gtk+-3.0", "webkit2gtk-4.1", "libcurl", "sqlite3"]
 linux_link_libs = ["sqlite3", "curl"]
 windows_c_sources = ["platform/windows/clackium_http_win.c", "platform/windows/clackium_chrome_win.c", "platform/windows/clackium_webview2.c", "platform/windows/clackium_perf_win.c"]
-windows_c_flags = ["-Iplatform", "-Iplatform/windows", "-D_WIN32_WINNT=0x0A00", "-DCOBJMACROS", "-DCINTERFACE", "-O3", "-static-libgcc", "-Wl,-Bstatic,-lwinpthread"]
+windows_c_flags = ["-Iplatform", "-Iplatform/windows", "-D_WIN32_WINNT=0x0A00", "-DCOBJMACROS", "-DCINTERFACE", "-O3", "-DCLACKIUM_HAS_YOUTUBE_CL=1", "-static-libgcc", "-Wl,-Bstatic,-lwinpthread"]
 windows_link_libs = ["winhttp", "bcrypt", "ole32", "uuid", "advapi32", "user32", "gdi32", "ws2_32"]

@@ -26,7 +26,7 @@ Measured on Apple silicon (December 28, 2026) via `bench/run_bench.sh` against s
 ## Why Clackium
 
 - **One-click standalone macOS Web Apps:** Turn any site into a native Dock app with Liquid Glass chrome and zero Chromium footprint.
-- **Ads gone, and the holes they leave:** On macOS, screenshots, Markdown, MCP and the desktop app load pages without ads, trackers, empty slots or sponsored cards. [How it works and compares](docs/ADBLOCK.md)
+- **Ads gone, YouTube clean, and sponsors skipped:** Built-in ad and tracker blocking with uBlock-parity YouTube ad pruning (auto-synced daily from uAssets), native Clack SponsorBlock (k-anonymity SHA-256 prefix skip/mute/highlights across macOS and Windows), and page cleanup on screenshots, Markdown, MCP, and desktop tabs. [How it works and compares](docs/ADBLOCK.md)
 - **Smart dark mode:** Applies contextual automatic dark mode without extensions.
 - **Silent sound testing:** Headless pages never reach your speakers, yet `clackium session audio --seconds 3 -o out.wav` records what a game or app plays through Web Audio and reports its level.
 - **Zero-window headless QA and WCAG audits:** Capture mobile (`375px`) and desktop (`1920px`) full-page screenshots and run accessibility audits completely offscreen — zero windows ever pop onto your display.
