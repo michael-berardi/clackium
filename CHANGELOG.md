@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.2 — 2026-12-28
+
+### Fixed
+- **SponsorBlock green timeline highlight & hover tooltip (macOS & Windows):** select the visible active YouTube player and visible progress bar (`.ytp-progress-bar` plus YouTube's newer `.ytChapteredProgressBarHost`/`.ytProgressBarLineHost`/`.YtProgressBarLineHost` hosts) so hidden `0×0` Home/inline/miniplayer bars never swallow the overlay; align `.ck-sb-previewbar` (`z-index: 42`) with `ytp-delhi-modern` (`scaleY(0.667)`), fullscreen `ytp-big-mode`, and full-height hover expansion; preserve vivid `#00d400` Sponsor bars across overlapping categories; and show the category label on timeline hover.
+- **YouTube SPA navigation & playback stability (macOS & Windows):** stop blocking `/youtubei/v1/att/log` playback attestation, remove `#player-ads` from static Content Blocker CSS so YouTube's anti-adblock bait stays intact, tighten `/get_watch` and `/player` key-position replacement to unique keys (`"no_$1":`), and reset only per-video state on `yt-navigate-start` instead of tearing down observers and media listeners.
+
 ## 0.7.1 — 2026-12-28
 
 ### Fixed

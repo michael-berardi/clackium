@@ -535,7 +535,7 @@ pub fn parse_and_filter_segments(bucket_json: &str, video_id: &str, cfg: &SbConf
             let mut merged_into = false;
             let mut m: usize = 0;
             while m < merged.len() {
-                if merged[m].action == cur.action && cur.start <= merged[m].end + 0.15 {
+                if merged[m].action == cur.action && merged[m].category == cur.category && cur.start <= merged[m].end + 0.15 {
                     if cur.end > merged[m].end {
                         merged[m].end = cur.end;
                     }

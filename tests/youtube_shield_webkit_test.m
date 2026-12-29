@@ -205,11 +205,38 @@ int main(void) {
         }
         check(gotSkipped, "sponsorblock-skip-reported-to-native");
 
+        // 9. Verify yt-navigate-start does NOT pause/kill listeners and hidden 0x0 bar never shadows visible bar
+        id r9 = evalJS(wv, @"(function(){"
+            @"window.dispatchEvent(new Event('yt-navigate-start'));"
+            @"var hiddenP = document.createElement('div'); hiddenP.className = 'html5-video-player'; hiddenP.style.cssText = 'width:0;height:0;overflow:hidden;';"
+            @"var hiddenBar = document.createElement('div'); hiddenBar.className = 'ytp-progress-bar'; hiddenP.appendChild(hiddenBar);"
+            @"document.body.insertBefore(hiddenP, document.body.firstChild);"
+            @"var mp = document.getElementById('movie_player'); mp.style.cssText = 'width:800px;height:450px;position:relative;';"
+            @"var visBar = mp.querySelector('.ytp-progress-bar'); visBar.style.cssText = 'width:760px;height:6px;position:relative;';"
+            @"window.dispatchEvent(new Event('yt-navigate-finish'));"
+            @"window.__ckSBApply({ ok: true, enabled: true, showNotice: true, videoId: 'ByhVrrP1QkQ', segments: ["
+            @"  { uuid: 'sp-vis', category: 'sponsor', label: 'Sponsor', color: '#00d400', action: 'skip', start: 60, end: 120 }"
+            @"] });"
+            @"var inVis = !!visBar.querySelector('.ck-sb-previewbar .ck-sb-bar');"
+            @"var inHid = !!hiddenBar.querySelector('.ck-sb-previewbar');"
+            @"var seg = visBar.querySelector('.ck-sb-bar');"
+            @"var sr = seg ? seg.getBoundingClientRect() : {left:0,width:0,top:0,height:0};"
+            @"visBar.dispatchEvent(new MouseEvent('mousemove', { clientX: sr.left + sr.width / 2, clientY: sr.top + 2, bubbles: true }));"
+            @"var tip = document.querySelector('.ck-sb-tip');"
+            @"return { inVis: inVis, inHid: inHid, tipText: tip ? tip.textContent : '', tipDisp: tip ? getComputedStyle(tip).display : 'none' };"
+            @"})()");
+        check([r9[@"inVis"] boolValue] && ![r9[@"inHid"] boolValue], "visible-bar-chosen-after-spa-navigate");
+        check([r9[@"tipText"] isEqual:@"Sponsor"] && [r9[@"tipDisp"] isEqual:@"flex"], "hover-tooltip-shows-sponsor");
+
+        // 10. Verify static Content Blocker rules never block youtubei/v1/att/log or hide #player-ads
+        NSString *rulesJSON = CKShieldRulesJSON(@[]);
+        check(![rulesJSON containsString:@"youtubei/v1/att/log"] && ![rulesJSON containsString:@"#player-ads"], "content-rules-preserve-att-log-and-player-ads");
+
         if (gFailed > 0) {
             fprintf(stderr, "%d test(s) failed\n", gFailed);
             return 1;
         }
-        printf("ALL 11/11 YOUTUBE SHIELD + SPONSORBLOCK WEBKIT TESTS PASSED\n");
+        printf("ALL 14/14 YOUTUBE SHIELD + SPONSORBLOCK WEBKIT TESTS PASSED\n");
         return 0;
     }
 }

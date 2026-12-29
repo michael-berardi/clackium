@@ -74,6 +74,22 @@ fn main() {
     assert_eq!(segs[4].action, "poi");
     println!("PASS [segment-filter-and-overlap-merge]");
 
+    // 4b. Overlapping segments of different categories must NOT overwrite sponsor green
+    let cross_bucket = r#"[
+        {"videoID":"dQw4w9WgXcQ","segments":[
+            {"category":"intro","actionType":"skip","segment":[50.0,60.0],"UUID":"i1","votes":2,"locked":0},
+            {"category":"sponsor","actionType":"skip","segment":[59.9,140.0],"UUID":"sp1","votes":3,"locked":0},
+            {"category":"selfpromo","actionType":"skip","segment":[65.0,140.0],"UUID":"sf1","votes":1,"locked":0}
+        ]}
+    ]"#;
+    let csegs = clackium_youtube::parse_and_filter_segments(cross_bucket, "dQw4w9WgXcQ", &cfg);
+    assert_eq!(csegs.len(), 3);
+    assert_eq!(csegs[0].category, "intro");
+    assert_eq!(csegs[1].category, "sponsor");
+    assert_eq!(csegs[1].color, "#00d400");
+    assert_eq!(csegs[2].category, "selfpromo");
+    println!("PASS [cross-category-overlap-preserves-sponsor-green]");
+
     // 5. uAssets declarative rule parser safety & accuracy
     let uassets = r#"
 ! uBlock Origin quick-fixes sample
@@ -114,5 +130,5 @@ youtube.com##body
     assert!(bad.contains("\"ok\":false"));
     println!("PASS [invalid-lookup-rejected]");
 
-    println!("ALL 6/6 CLACK YOUTUBE+SPONSORBLOCK TESTS PASSED");
+    println!("ALL 7/7 CLACK YOUTUBE+SPONSORBLOCK TESTS PASSED");
 }
