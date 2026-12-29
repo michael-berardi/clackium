@@ -540,6 +540,15 @@ typedef struct CKTab {
     LPWSTR darkmode_script_id;
     uint64_t shield_script_gen;
     uint64_t darkmode_script_gen;
+    uint64_t installed_darkmode_script_gen;
+    uint64_t loading_dark_gen;
+    uint64_t dark_sync_gen;
+    uint64_t dark_inject_retry_gen;
+    int dark_mode_dirty;
+    int dark_needs_inject;
+    int document_dark;
+    int loading_dark;
+    int loading_dark_has_script;
 } CKTab;
 
 static struct {
@@ -635,6 +644,12 @@ static void ck_save_settings(void);
 static void ck_update_hover_pill(const char *href);
 static void ck_check_tab_lifecycle(void);
 static void ck_ensure_tab_webview(CKTab *t);
+static int ck_dark_for_host(const char *host);
+static int ck_tab_is_active_visible(CKTab *t);
+static void ck_tab_apply_bg_color(CKTab *t);
+static void ck_tab_apply_profile_color_scheme(CKTab *t);
+static void ck_tab_execute_dark_sync(CKTab *t, int include_fallback_init);
+static void ck_tab_flush_darkmode_if_dirty(CKTab *t);
 static void ck_append_string_array(CKBuf *b, char **list, int count);
 
 /* ---- Diagnostic lifecycle log (for headless PicoSoft verification) ---- */
@@ -728,12 +743,12 @@ static char *ck_resolve_input_url(const char *raw)
 
 /* ---- Host-list helpers ---- */
 
-static void ck_host_list_toggle(char **list, int *count, const char *raw_host)
+static int ck_host_list_toggle(char **list, int *count, const char *raw_host)
 {
     char norm[256];
     int i;
     ck_normalize_host(raw_host, norm, sizeof(norm));
-    if (!norm[0]) return;
+    if (!norm[0]) return 0;
     int removed = 0;
     for (i = *count - 1; i >= 0; --i) {
         if (!ck_shield_host_in_list(norm, &list[i], 1)) continue;
@@ -742,10 +757,31 @@ static void ck_host_list_toggle(char **list, int *count, const char *raw_host)
         (*count)--;
         removed = 1;
     }
-    if (!removed && *count < CK_MAX_HOSTS) {
+    if (removed) return 1;
+    if (*count >= CK_MAX_HOSTS) return -1;
+    {
         char *dup = ck_strdup(norm);
-        if (dup) list[(*count)++] = dup;
+        if (!dup) return -1;
+        list[(*count)++] = dup;
     }
+    return 1;
+}
+
+static int ck_host_list_remove_exact(char **list, int *count, const char *raw_host)
+{
+    char norm[256], entry[256];
+    int i, removed = 0;
+    ck_normalize_host(raw_host, norm, sizeof(norm));
+    if (!norm[0]) return 0;
+    for (i = *count - 1; i >= 0; --i) {
+        ck_normalize_host(list[i], entry, sizeof(entry));
+        if (!entry[0] || strcmp(entry, norm) != 0) continue;
+        free(list[i]);
+        if (i + 1 < *count) memmove(&list[i], &list[i + 1], sizeof(char *) * (size_t)(*count - i - 1));
+        (*count)--;
+        removed = 1;
+    }
+    return removed;
 }
 
 /* ---- Persistence (%LOCALAPPDATA%\Clackium\settings.json, bookmarks.json, history.json) ---- */
@@ -799,13 +835,16 @@ static void ck_load_settings(void)
     WCHAR path[MAX_PATH];
     char *json;
     int i;
-    if (g.private_mode) return;
     ck_data_file_w(L"settings.json", path, MAX_PATH);
     json = ck_read_file_utf8_w(path, NULL);
     if (!json) return;
     g.shield_enabled = ck_json_get_bool(json, "shieldEnabled", 1);
-    if (!ck_json_get_string(json, "darkMode", g.dark_mode, sizeof(g.dark_mode)))
+    if (!ck_json_get_string(json, "darkMode", g.dark_mode, sizeof(g.dark_mode)) ||
+        (strcmp(g.dark_mode, "auto") != 0 &&
+         strcmp(g.dark_mode, "on") != 0 &&
+         strcmp(g.dark_mode, "off") != 0)) {
         snprintf(g.dark_mode, sizeof(g.dark_mode), "auto");
+    }
     g.compact_mode = ck_json_get_bool(json, "compact", 0);
     g.update_auto = ck_json_get_bool(json, "autoUpdate", 0);
     ck_json_get_string(json, "homepage", g.homepage, sizeof(g.homepage));
@@ -1458,6 +1497,10 @@ static void ck_tab_resume(CKTab *t)
         t->discarded = 0;
     }
     ck_tab_set_memory_level(t, 0);
+    ck_tab_apply_bg_color(t);
+    if (t->dark_mode_dirty && !t->pending_navigation) {
+        ck_tab_flush_darkmode_if_dirty(t);
+    }
 }
 
 static void ck_tab_deactivate(CKTab *t)
@@ -1513,9 +1556,15 @@ static void ck_check_tab_lifecycle(void)
     for (i = 0; i < g.tab_count; i++) {
         CKTab *t = g.tabs[i];
         if (t && (t->shield_pending || t->dark_pending) && now >= t->script_deadline) {
-            if (t->shield_pending) t->shield_failed = 1;
+            int sp = t->shield_pending, dp = t->dark_pending;
+            if (sp) t->shield_failed = 1;
             t->shield_pending = t->dark_pending = 0;
-            ck_emit_toast("Page scripts timed out; protection may be incomplete", "error");
+            if (sp && dp)
+                ck_emit_toast("Shield and Dark Mode scripts timed out", "error");
+            else if (sp)
+                ck_emit_toast("Shield page script timed out; protection may be incomplete", "error");
+            else
+                ck_emit_toast("Smart Dark Mode script timed out", "error");
             ck_start_pending(t);
             ck_emit_state_tabs();
         }
@@ -1585,6 +1634,8 @@ static HRESULT STDMETHODCALLTYPE ck_on_nav_starting(
     t->navigating = t->loading = 1;
     t->progress = 0.2;
     t->loading_gen = t->shield_script_gen;
+    t->loading_dark_gen = t->installed_darkmode_script_gen;
+    t->loading_dark_has_script = (t->darkmode_script_id != NULL && t->installed_darkmode_script_gen != 0);
     t->loading_host[0] = '\0';
     if (SUCCEEDED(ICoreWebView2NavigationStartingEventArgs_get_Uri(args, &wuri)) && wuri) {
         char *u8 = ck_wide_to_utf8(wuri);
@@ -1593,6 +1644,9 @@ static HRESULT STDMETHODCALLTYPE ck_on_nav_starting(
         free(u8);
     }
     t->loading_shield = ck_shield_for_host(t->loading_host) && t->shield_script_id && !t->shield_pending;
+    t->loading_dark = ck_dark_for_host(t->loading_host);
+    ck_tab_apply_bg_color(t);
+    if (t == ck_active_tab()) ck_tab_apply_profile_color_scheme(t);
     ck_emit_state_tabs();
     return S_OK;
 }
@@ -1663,6 +1717,27 @@ static HRESULT STDMETHODCALLTYPE ck_on_nav_completed(
     t->blocked_count = t->loading_blocked;
     t->document_shield = t->loading_shield;
     t->shield_needs_reload = t->loading_gen != t->shield_script_gen || t->document_shield != ck_shield_for_host(t->host);
+    t->document_dark = t->loading_dark;
+    ck_tab_apply_bg_color(t);
+    if (t == ck_active_tab()) ck_tab_apply_profile_color_scheme(t);
+    {
+        int want_dark = ck_dark_for_host(t->host);
+        int need_reconcile = (t->loading_dark_gen != t->darkmode_script_gen) ||
+                             (t->document_dark != want_dark) ||
+                             !t->loading_dark_has_script;
+        t->dark_needs_inject = !t->loading_dark_has_script ? 1 : 0;
+        if (need_reconcile) {
+            t->dark_mode_dirty = 1;
+            t->dark_sync_gen = 0;
+            t->dark_inject_retry_gen = 0;
+            if (ck_tab_is_active_visible(t)) {
+                ck_tab_execute_dark_sync(t, t->dark_needs_inject);
+            }
+        } else {
+            t->dark_mode_dirty = 0;
+            t->dark_needs_inject = 0;
+        }
+    }
     ck_read_title(t, sender);
     if (sender) {
         ICoreWebView2_get_CanGoBack(sender, &back);
@@ -1990,15 +2065,27 @@ static HRESULT STDMETHODCALLTYPE ck_addscript_invoke(
         return S_OK;
     }
     LPWSTR *script = shield ? &t->shield_script_id : &t->darkmode_script_id;
+    int updated = 0;
     if (ok) {
-        *script = ck_wcsdup(id);
-        if (!*script) ICoreWebView2_RemoveScriptToExecuteOnDocumentCreated(t->webview, id);
+        LPWSTR next_id = ck_wcsdup(id);
+        if (next_id) {
+            LPWSTR old_id = *script;
+            *script = next_id;
+            updated = 1;
+            if (!shield) t->installed_darkmode_script_gen = h->script_gen;
+            if (old_id) {
+                ICoreWebView2_RemoveScriptToExecuteOnDocumentCreated(t->webview, old_id);
+                free(old_id);
+            }
+        } else {
+            ICoreWebView2_RemoveScriptToExecuteOnDocumentCreated(t->webview, id);
+        }
     }
     if (shield) {
         t->shield_pending = 0;
         t->shield_failed = !*script;
     } else t->dark_pending = 0;
-    if (!*script) ck_emit_toast(shield ? "Shield page script failed" : "Dark Mode page script failed", "error");
+    if (!updated) ck_emit_toast(shield ? "Shield page script failed" : "Dark Mode page script failed", "error");
     ck_start_pending(t);
     ck_emit_state_tabs();
     return S_OK;
@@ -2052,11 +2139,8 @@ static void ck_tab_update_darkmode_script(CKTab *t)
 {
     ++t->darkmode_script_gen;
     t->dark_pending = 1;
-    if (t->darkmode_script_id) {
-        ICoreWebView2_RemoveScriptToExecuteOnDocumentCreated(t->webview, t->darkmode_script_id);
-        free(t->darkmode_script_id);
-        t->darkmode_script_id = NULL;
-    }
+    /* Keep existing darkmode_script_id until the new registration succeeds
+     * in ck_addscript_invoke so navigations never commit without a script. */
     ck_register_script(t, 2, ck_darkmode_build_user_script_w(ck_effective_dark_global(),
                        g.dark_disabled, g.dark_disabled_count), t->darkmode_script_gen);
 }
@@ -2105,6 +2189,8 @@ static HRESULT STDMETHODCALLTYPE ck_on_ctrl_created(
     t->controller = controller;
     if (SUCCEEDED(ICoreWebView2Controller_get_CoreWebView2(controller, &wv)) && wv) {
         t->webview = wv;
+        ck_tab_apply_bg_color(t);
+        ck_tab_apply_profile_color_scheme(t);
 
         /* Attach Shield resource filter & event handlers */
         ICoreWebView2_AddWebResourceRequestedFilter(wv, L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
@@ -2316,6 +2402,8 @@ static void ck_select_tab(const char *id)
     if (!next->is_start_page || next->loading) ck_ensure_tab_webview(next);
     ck_update_hover_pill("");
     ck_update_layout();
+    ck_tab_apply_profile_color_scheme(next);
+    ck_tab_flush_darkmode_if_dirty(next);
     ck_emit_state_tabs();
 }
 
@@ -2442,21 +2530,241 @@ static void ck_refresh_sponsorblock_across_tabs(const char *state_json)
     free(wjs);
 }
 
+static int ck_dark_for_host(const char *host)
+{
+    if (!ck_effective_dark_global()) return 0;
+    if (host && *host && ck_shield_host_in_list(host, g.dark_disabled, g.dark_disabled_count))
+        return 0;
+    return 1;
+}
+
+static int ck_tab_is_active_visible(CKTab *t)
+{
+    if (!t || !t->webview || t->suspended || t->suspend_pending) return 0;
+    if (strcmp(t->id, g.active_tab_id) != 0) return 0;
+    if (g.overlay_open || (t->is_start_page && !t->loading)) return 0;
+    return 1;
+}
+
+static void ck_tab_apply_bg_color(CKTab *t)
+{
+    ICoreWebView2Controller2 *ctrl2 = NULL;
+    if (!t || !t->controller) return;
+    if (SUCCEEDED(ICoreWebView2Controller_QueryInterface(
+            t->controller, &CK_IID_ICoreWebView2Controller2, (void **)&ctrl2)) && ctrl2) {
+        const char *eff_host = (t->navigating && t->loading_host[0]) ? t->loading_host : t->host;
+        int dark = ck_dark_for_host(eff_host);
+        COREWEBVIEW2_COLOR c;
+        if (dark) {
+            c.A = 255; c.R = 18; c.G = 20; c.B = 24;
+        } else {
+            c.A = 255; c.R = 255; c.G = 255; c.B = 255;
+        }
+        ICoreWebView2Controller2_put_DefaultBackgroundColor(ctrl2, c);
+        ICoreWebView2Controller2_Release(ctrl2);
+    }
+}
+
+static void ck_tab_apply_profile_color_scheme(CKTab *t)
+{
+    ICoreWebView2_13 *wv13 = NULL;
+    ICoreWebView2Profile *profile = NULL;
+    ICoreWebView2 *wv = NULL;
+    CKTab *active = ck_active_tab();
+    const char *eff_host;
+    int active_paused = 0;
+    if (!active) active = t;
+    if (active) {
+        eff_host = (active->navigating && active->loading_host[0]) ? active->loading_host : active->host;
+        if (eff_host && *eff_host) {
+            active_paused = ck_shield_host_in_list(eff_host, g.dark_disabled, g.dark_disabled_count);
+        }
+        wv = active->webview;
+    }
+    if (!wv && t) wv = t->webview;
+    if (!wv) {
+        int i;
+        for (i = 0; i < g.tab_count; i++) {
+            if (g.tabs[i] && g.tabs[i]->webview) { wv = g.tabs[i]->webview; break; }
+        }
+    }
+    if (!wv) return;
+    if (SUCCEEDED(ICoreWebView2_QueryInterface(
+            wv, &CK_IID_ICoreWebView2_13, (void **)&wv13)) && wv13) {
+        if (SUCCEEDED(ICoreWebView2_13_get_Profile(wv13, &profile)) && profile) {
+            COREWEBVIEW2_PREFERRED_COLOR_SCHEME scheme =
+                (strcmp(g.dark_mode, "on") == 0 && !active_paused)
+                    ? COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
+                    : COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO;
+            ICoreWebView2Profile_put_PreferredColorScheme(profile, scheme);
+            ICoreWebView2Profile_Release(profile);
+        }
+        ICoreWebView2_13_Release(wv13);
+    }
+}
+
+typedef struct CKDarkExecHandler {
+    ICoreWebView2ExecuteScriptCompletedHandler iface;
+    LONG ref_count;
+    uint64_t tab_uid;
+    uint64_t dark_gen;
+    int target_on;
+    int did_fallback_inject;
+} CKDarkExecHandler;
+
+static int ck_darkexec_result_ok(LPCWSTR result)
+{
+    if (!result) return 0;
+    return wcsstr(result, L"\"ok\":true") != NULL ||
+           wcsstr(result, L"\\\"ok\\\":true") != NULL;
+}
+
+static HRESULT STDMETHODCALLTYPE ck_darkexec_qi(
+    ICoreWebView2ExecuteScriptCompletedHandler *self,
+    REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(riid, &CK_IID_IUnknown) ||
+        IsEqualGUID(riid, &CK_IID_ICoreWebView2ExecuteScriptCompletedHandler)) {
+        *out = self;
+        InterlockedIncrement(&((CKDarkExecHandler *)self)->ref_count);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE ck_darkexec_addref(
+    ICoreWebView2ExecuteScriptCompletedHandler *self)
+{
+    return (ULONG)InterlockedIncrement(&((CKDarkExecHandler *)self)->ref_count);
+}
+
+static ULONG STDMETHODCALLTYPE ck_darkexec_release(
+    ICoreWebView2ExecuteScriptCompletedHandler *self)
+{
+    CKDarkExecHandler *h = (CKDarkExecHandler *)self;
+    ULONG n = (ULONG)InterlockedDecrement(&h->ref_count);
+    if (n == 0) free(h);
+    return n;
+}
+
+static HRESULT STDMETHODCALLTYPE ck_darkexec_invoke(
+    ICoreWebView2ExecuteScriptCompletedHandler *self,
+    HRESULT err, LPCWSTR result)
+{
+    CKDarkExecHandler *h = (CKDarkExecHandler *)self;
+    CKTab *t = ck_tab_by_uid(h->tab_uid);
+    int ok;
+    if (!t) return S_OK;
+    ok = SUCCEEDED(err) && ck_darkexec_result_ok(result);
+    if (ok) {
+        t->document_dark = h->target_on;
+        t->dark_needs_inject = 0;
+        if (h->dark_gen == t->darkmode_script_gen) {
+            t->dark_mode_dirty = 0;
+        }
+    } else {
+        t->dark_mode_dirty = 1;
+        if (SUCCEEDED(err)) {
+            t->dark_needs_inject = 1;
+            if (!h->did_fallback_inject &&
+                h->dark_gen == t->darkmode_script_gen &&
+                t->dark_inject_retry_gen != h->dark_gen &&
+                !t->navigating &&
+                ck_tab_is_active_visible(t)) {
+                t->dark_inject_retry_gen = h->dark_gen;
+                t->dark_sync_gen = 0;
+                ck_tab_execute_dark_sync(t, 1);
+                return S_OK;
+            }
+        }
+        if (t->dark_sync_gen == h->dark_gen) {
+            t->dark_sync_gen = 0;
+        }
+    }
+    return S_OK;
+}
+
+static ICoreWebView2ExecuteScriptCompletedHandlerVtbl k_darkexec_vtbl = {
+    .QueryInterface = ck_darkexec_qi,
+    .AddRef = ck_darkexec_addref,
+    .Release = ck_darkexec_release,
+    .Invoke = ck_darkexec_invoke
+};
+
+static void ck_tab_execute_dark_sync(CKTab *t, int include_fallback_init)
+{
+    const char *eff_host;
+    int on;
+    int did_inject = 0;
+    WCHAR *js;
+    CKDarkExecHandler *h;
+    HRESULT hr;
+    if (!t || !t->webview) return;
+    eff_host = (t->navigating && t->loading_host[0]) ? t->loading_host : t->host;
+    on = ck_dark_for_host(eff_host);
+    if (include_fallback_init) {
+        WCHAR *init_js = ck_darkmode_build_user_script_w(ck_effective_dark_global(),
+                                                         g.dark_disabled, g.dark_disabled_count);
+        if (init_js) {
+            if (SUCCEEDED(ICoreWebView2_ExecuteScript(t->webview, init_js, NULL))) {
+                did_inject = 1;
+                t->dark_inject_retry_gen = t->darkmode_script_gen;
+            }
+            free(init_js);
+        }
+    }
+    js = ck_darkmode_toggle_script_w(on);
+    if (!js) {
+        t->dark_mode_dirty = 1;
+        t->dark_sync_gen = 0;
+        return;
+    }
+    h = (CKDarkExecHandler *)calloc(1, sizeof(*h));
+    if (!h) {
+        free(js);
+        t->dark_mode_dirty = 1;
+        t->dark_sync_gen = 0;
+        return;
+    }
+    h->iface.lpVtbl = &k_darkexec_vtbl;
+    h->ref_count = 1;
+    h->tab_uid = t->tab_uid;
+    h->dark_gen = t->darkmode_script_gen;
+    h->target_on = on;
+    h->did_fallback_inject = did_inject;
+    t->dark_sync_gen = t->darkmode_script_gen;
+    hr = ICoreWebView2_ExecuteScript(t->webview, js, &h->iface);
+    ck_darkexec_release(&h->iface);
+    free(js);
+    if (FAILED(hr)) {
+        t->dark_mode_dirty = 1;
+        t->dark_sync_gen = 0;
+    }
+}
+
+static void ck_tab_flush_darkmode_if_dirty(CKTab *t)
+{
+    if (!t || !t->dark_mode_dirty || !ck_tab_is_active_visible(t) || t->navigating) return;
+    if (t->dark_sync_gen && t->dark_sync_gen == t->darkmode_script_gen) return;
+    ck_tab_execute_dark_sync(t, t->dark_needs_inject);
+}
+
 static void ck_refresh_darkmode_across_tabs(void)
 {
     int i;
-    int global_on = ck_effective_dark_global();
+    ck_tab_apply_profile_color_scheme(ck_active_tab());
     for (i = 0; i < g.tab_count; i++) {
         CKTab *t = g.tabs[i];
-        int on;
-        WCHAR *js;
         if (!t || !t->webview) continue;
+        ck_tab_apply_bg_color(t);
         ck_tab_update_darkmode_script(t);
-        on = global_on && !ck_shield_host_in_list(t->host, g.dark_disabled, g.dark_disabled_count);
-        js = ck_darkmode_toggle_script_w(on);
-        if (js) {
-            ICoreWebView2_ExecuteScript(t->webview, js, NULL);
-            free(js);
+        t->dark_mode_dirty = 1;
+        t->dark_sync_gen = 0;
+        t->dark_inject_retry_gen = 0;
+        if (ck_tab_is_active_visible(t)) {
+            ck_tab_execute_dark_sync(t, t->dark_needs_inject);
         }
     }
 }
@@ -2776,6 +3084,8 @@ static int ck_on_window_event(const char *label, const char *event,
             ck_buf_init(&b);
             ck_buf_appendf(&b, "{\"appearance\":\"%s\",\"darkMode\":", g.system_dark ? "dark" : "light");
             ck_append_darkmode_json(&b);
+            ck_buf_append(&b, ",\"tabs\":");
+            ck_append_tabs_json(&b);
             ck_buf_append_char(&b, '}');
             if (b.data) ck_emit_partial_json(b.data);
             ck_buf_free(&b);
@@ -2885,6 +3195,7 @@ int bezel_app_start(void)
         SetEnvironmentVariableW(L"WEBVIEW2_USER_DATA_FOLDER", g.private_data_dir);
         bezel_win_set_ephemeral_user_data_dir(g.private_data_dir);
         ck_favicons_set_private(1);
+        ck_load_settings();
         ck_favicons_init();
     } else {
         /* Load persisted state from %LOCALAPPDATA%\Clackium\ */
@@ -2996,6 +3307,7 @@ char *bezel_app_ipc(const char *cmd, const char *payload_json)
     if (strcmp(cmd, "native.overlay") == 0) {
         g.overlay_open = ck_json_get_bool(p, "open", 0);
         ck_update_layout();
+        if (!g.overlay_open) ck_tab_flush_darkmode_if_dirty(ck_active_tab());
         return ck_ok_json();
     }
 
@@ -3126,9 +3438,17 @@ char *bezel_app_ipc(const char *cmd, const char *payload_json)
                 CKTab *t = ck_active_tab();
                 if (t) snprintf(host, sizeof(host), "%s", t->host);
             }
-            ck_host_list_toggle(g.shield_disabled, &g.shield_disabled_count, host);
-            ck_save_settings();
-            ck_refresh_shield_across_tabs();
+            if (host[0]) {
+                int tr = ck_host_list_toggle(g.shield_disabled, &g.shield_disabled_count, host);
+                if (tr < 0) {
+                    ck_emit_toast("Maximum site exceptions reached", "error");
+                    return bezel_ipc_error("maximum site exceptions reached");
+                }
+                if (tr > 0) {
+                    ck_save_settings();
+                    ck_refresh_shield_across_tabs();
+                }
+            }
         } else if (strcmp(op, "toggleSponsorBlock") == 0 ||
                    strcmp(op, "setSponsorBlockEnabled") == 0 ||
                    strcmp(op, "setSponsorCategory") == 0 ||
@@ -3164,7 +3484,7 @@ char *bezel_app_ipc(const char *cmd, const char *payload_json)
 
     /* 7. native.darkmode */
     if (strcmp(cmd, "native.darkmode") == 0) {
-        char op[64] = {0}, mode[32] = {0}, host[256] = {0};
+        char op[64] = {0}, mode[16] = {0}, host[256] = {0};
         CKBuf b;
         ck_json_get_string(p, "op", op, sizeof(op));
         if (strcmp(op, "setMode") == 0) {
@@ -3179,9 +3499,26 @@ char *bezel_app_ipc(const char *cmd, const char *payload_json)
                 CKTab *t = ck_active_tab();
                 if (t) snprintf(host, sizeof(host), "%s", t->host);
             }
-            ck_host_list_toggle(g.dark_disabled, &g.dark_disabled_count, host);
-            ck_save_settings();
-            ck_refresh_darkmode_across_tabs();
+            if (host[0]) {
+                int tr = ck_host_list_toggle(g.dark_disabled, &g.dark_disabled_count, host);
+                if (tr < 0) {
+                    ck_emit_toast("Maximum site exceptions reached", "error");
+                    return bezel_ipc_error("maximum site exceptions reached");
+                }
+                if (tr > 0) {
+                    ck_save_settings();
+                    ck_refresh_darkmode_across_tabs();
+                }
+            }
+        } else if (strcmp(op, "removeSite") == 0) {
+            if (!ck_json_get_string(p, "host", host, sizeof(host)) || !host[0]) {
+                CKTab *t = ck_active_tab();
+                if (t) snprintf(host, sizeof(host), "%s", t->host);
+            }
+            if (host[0] && ck_host_list_remove_exact(g.dark_disabled, &g.dark_disabled_count, host)) {
+                ck_save_settings();
+                ck_refresh_darkmode_across_tabs();
+            }
         }
         ck_log_lifecycle("ipc:native.darkmode");
         ck_buf_init(&b);

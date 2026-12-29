@@ -31,6 +31,7 @@ extern void CKShieldCompileRuleList(NSArray<NSString *> *disabledHosts,
 
 extern BOOL CKIsSystemDark(NSAppearance * _Nullable appearance);
 extern NSString *CKDarkModeToggleJS(BOOL enabled);
+extern NSString *CKDarkModeSyncJS(BOOL enabled, BOOL forceRefresh);
 extern WKUserScript *CKDarkModeUserScript(BOOL systemDark, BOOL enabledForHost);
 extern WKUserScript *CKDarkModeUserScriptWithHint(BOOL systemDark, BOOL enabledForHost, BOOL knownNativeDark);
 extern WKUserScript *CKDarkModeUserScriptWithConfig(BOOL globalEnabled, NSSet<NSString *> * _Nullable disabledHosts, NSSet<NSString *> * _Nullable knownNativeHosts);
@@ -88,7 +89,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKFallbackVersion = @"0.7.3";
+static NSString *const CKFallbackVersion = @"0.7.4";
 static NSString *CKCurrentVersion(void) {
     static NSString *cached = nil;
     static dispatch_once_t onceToken;
@@ -732,6 +733,8 @@ typedef NS_ENUM(NSInteger, CKTabLifecycleState) {
 @property(nonatomic, copy) NSString *darkModeSetting; // "auto" | "on" | "off"
 @property(nonatomic, strong) NSMutableSet<NSString *> *darkDisabledHosts;
 @property(nonatomic, strong) NSMutableSet<NSString *> *nativeDarkHosts;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *nativeDarkHits;
+@property(nonatomic) NSInteger darkSettingsWriteInFlight;
 @property(nonatomic) BOOL systemIsDark;
 @property(nonatomic) BOOL shieldLookupDone;
 @property(nonatomic) BOOL earlyBootStarted;
@@ -847,6 +850,7 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
     _darkModeSetting = @"auto";
     _darkDisabledHosts = [NSMutableSet new];
     _nativeDarkHosts = [NSMutableSet new];
+    _nativeDarkHits = [NSMutableDictionary new];
     _profileBoot = (getenv("CLACKIUM_PROFILE_BOOT") != NULL);
     _bootT0 = CFAbsoluteTimeGetCurrent();
     _bookmarks = [NSMutableArray new];
@@ -1056,9 +1060,9 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
     }
     patch[@"shieldEnabled"] = @(self.shieldEnabled);
     patch[@"shieldDisabledHosts"] = [self.shieldDisabledHosts.allObjects sortedArrayUsingSelector:@selector(compare:)];
-    patch[@"darkMode"] = self.darkModeSetting ?: @"auto";
-    patch[@"darkDisabledHosts"] = [self.darkDisabledHosts.allObjects sortedArrayUsingSelector:@selector(compare:)];
     if (!self.privateMode) {
+        patch[@"darkMode"] = self.darkModeSetting ?: @"auto";
+        patch[@"darkDisabledHosts"] = [self.darkDisabledHosts.allObjects sortedArrayUsingSelector:@selector(compare:)];
         NSArray *nd = [self.nativeDarkHosts.allObjects sortedArrayUsingSelector:@selector(compare:)];
         if (nd.count > 256) nd = [nd subarrayWithRange:NSMakeRange(0, 256)];
         patch[@"nativeDarkHosts"] = nd;
@@ -1078,9 +1082,12 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
     dispatch_sync(self.ioQueue, ^{}); // drain pending edits, even if settings are unchanged
 }
 
-- (void)saveSettings {
+- (void)saveSettingsWithCompletion:(void (^ _Nullable)(void))completion {
     NSDictionary *before = self.lastSettings, *patch = [self settingsPatchSnapshot];
-    if ([before isEqual:patch]) return;
+    if ([before isEqual:patch]) {
+        if (completion) dispatch_async(dispatch_get_main_queue(), completion);
+        return;
+    }
     self.lastSettings = patch;
     NSString *path = [CKDataDir() stringByAppendingPathComponent:@"settings.json"];
     dispatch_async(self.ioQueue, ^{
@@ -1098,7 +1105,12 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
             }
             return settings;
         });
+        if (completion) dispatch_async(dispatch_get_main_queue(), completion);
     });
+}
+
+- (void)saveSettings {
+    [self saveSettingsWithCompletion:nil];
 }
 
 - (void)scheduleSettingsSave {
@@ -1645,6 +1657,7 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
     [nc addObserver:self selector:@selector(windowDidDeminiaturize:) name:NSWindowDidDeminiaturizeNotification object:win];
     [nc addObserver:self selector:@selector(powerStateChanged:) name:NSProcessInfoPowerStateDidChangeNotification object:nil];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(accessibilityDisplayChanged:) name:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification object:nil];
+    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(externalDarkModeSettingsChanged:) name:@"dev.clackium.browser.darkModeSettingsChanged" object:nil];
 
     // Update App menu titles for standalone Web Apps (e.g. "Quit X" instead of "Quit Clackium")
     if (self.selfWebApp) {
@@ -2285,10 +2298,12 @@ static BOOL CKProtectedNavigation(NSURL *url) {
     [self applyDarkBackdropToWebView:wv dark:dark ready:NO];
     wv.alphaValue = (hide || tab.pendingDarkToggle) ? 0.0 : 1.0;
     // Normal reveal comes from the main-frame theme report or didFinishNavigation.
-    if (scheduleSafety && hide) {
+    // Always arm a bounded safety reveal whenever content is hidden so stalled provisional navigations never stay alpha 0.
+    if (hide) {
+        int64_t safetyMs = scheduleSafety ? 1500 : 2500;
         __weak CKBezelController *wself = self;
         __weak WKWebView *wwv = wv;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(safetyMs * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
             CKBezelController *st = wself;
             WKWebView *cur = wwv;
             if (!st || !cur) return;
@@ -2359,7 +2374,93 @@ static BOOL CKProtectedNavigation(NSURL *url) {
     [ucc addUserScript:CKAutofillUserScript()];
 }
 
-- (void)refreshDarkModeAcrossTabs {
+- (void)syncDarkModeOnWebView:(WKWebView *)wv tab:(CKBezelTab * _Nullable)tab forceRefresh:(BOOL)force allowRetry:(BOOL)allowRetry completion:(void (^ _Nullable)(BOOL ok))completion {
+    if (!wv) { if (completion) completion(NO); return; }
+    NSURL *u = wv.URL ?: [NSURL URLWithString:tab.url ?: @""];
+    BOOL active = [self isDarkActiveForHost:u.host];
+    NSUInteger gen = tab ? tab.navGen : 0;
+    __weak CKBezelController *wself = self;
+    __weak WKWebView *wwv = wv;
+    __weak CKBezelTab *wtab = tab;
+    [wv evaluateJavaScript:CKDarkModeSyncJS(active, force) completionHandler:^(id result, NSError *error) {
+        CKBezelController *st = wself;
+        WKWebView *curWV = wwv;
+        CKBezelTab *curTab = wtab;
+        if (!st || !curWV) { if (completion) completion(NO); return; }
+        BOOL ok = (!error && [result isKindOfClass:NSDictionary.class] && [result[@"ok"] boolValue]);
+        if (ok) {
+            NSString *tok = [result[@"token"] isKindOfClass:NSString.class] ? result[@"token"] : nil;
+            id stateVal = result[@"state"];
+            if (curTab && curTab.webView == curWV && curTab.navGen == gen && tok.length) {
+                if (!curTab.documentToken || curTab.committedGen != gen) {
+                    curTab.committedGen = gen;
+                    curTab.documentToken = tok;
+                }
+                [st acceptDarkReport:stateVal tab:curTab];
+            } else if (!curTab && [stateVal isKindOfClass:NSString.class] && ![stateVal isEqual:@"pending"]) {
+                [st revealWebView:curWV expectedGen:0 force:YES];
+            }
+            if (completion) completion(YES);
+            return;
+        }
+        NSString *scheme = curWV.URL.scheme.lowercaseString ?: @"";
+        BOOL isWeb = ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]);
+        if (allowRetry && isWeb && (!curTab || curTab.navGen == gen)) {
+            WKUserContentController *ucc = curWV.configuration.userContentController;
+            if (ucc) [st installUserScriptsOnController:ucc];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                CKBezelController *st2 = wself;
+                WKWebView *wv2 = wwv;
+                CKBezelTab *t2 = wtab;
+                if (!st2 || !wv2 || (t2 && (t2.webView != wv2 || t2.navGen != gen))) { if (completion) completion(NO); return; }
+                [st2 syncDarkModeOnWebView:wv2 tab:t2 forceRefresh:force allowRetry:NO completion:completion];
+            });
+            return;
+        }
+        if (completion) completion(NO);
+    }];
+}
+
+- (void)broadcastDarkModeSettingsChanged {
+    NSString *pid = [NSString stringWithFormat:@"%d", NSProcessInfo.processInfo.processIdentifier];
+    [NSDistributedNotificationCenter.defaultCenter postNotificationName:@"dev.clackium.browser.darkModeSettingsChanged" object:pid userInfo:nil deliverImmediately:YES];
+}
+
+- (void)externalDarkModeSettingsChanged:(NSNotification *)note {
+    if (self.privateMode || self.darkSettingsWriteInFlight > 0) return;
+    NSString *sender = [note.object isKindOfClass:NSString.class] ? (NSString *)note.object : @"";
+    NSString *myPid = [NSString stringWithFormat:@"%d", NSProcessInfo.processInfo.processIdentifier];
+    if ([sender isEqualToString:myPid]) return;
+    id s = CKReadJSONFile([CKDataDir() stringByAppendingPathComponent:@"settings.json"]);
+    if (![s isKindOfClass:NSDictionary.class]) return;
+    BOOL changed = NO;
+    NSMutableDictionary *updatedLast = [self.lastSettings mutableCopy] ?: [NSMutableDictionary new];
+    if ([s[@"darkMode"] isKindOfClass:NSString.class]) {
+        NSString *dm = s[@"darkMode"];
+        if (([dm isEqualToString:@"auto"] || [dm isEqualToString:@"on"] || [dm isEqualToString:@"off"])) {
+            updatedLast[@"darkMode"] = dm;
+            if (![dm isEqualToString:self.darkModeSetting]) {
+                self.darkModeSetting = dm;
+                changed = YES;
+            }
+        }
+    }
+    if ([s[@"darkDisabledHosts"] isKindOfClass:NSArray.class]) {
+        NSArray *canon = CKCanonicalHosts(s[@"darkDisabledHosts"]);
+        NSSet *diskSet = [NSSet setWithArray:canon];
+        updatedLast[@"darkDisabledHosts"] = [diskSet.allObjects sortedArrayUsingSelector:@selector(compare:)];
+        if (![diskSet isEqualToSet:self.darkDisabledHosts]) {
+            [self.darkDisabledHosts setSet:diskSet];
+            changed = YES;
+        }
+    }
+    if (changed) {
+        self.lastSettings = [updatedLast copy];
+        [self refreshDarkModeAcrossTabsForce:YES];
+    }
+}
+
+- (void)refreshDarkModeAcrossTabsForce:(BOOL)forceRefresh {
     NSHashTable<WKUserContentController *> *seen = [NSHashTable weakObjectsHashTable];
     for (CKBezelTab *t in self.tabs) {
         WKUserContentController *ucc = t.webView.configuration.userContentController;
@@ -2372,8 +2473,11 @@ static BOOL CKProtectedNavigation(NSURL *url) {
         if (t.webView) {
             [self applyDarkBackdropToWebView:t.webView dark:active ready:t.pageReady];
             if ([t.tabId isEqualToString:self.activeTabId] && !t.webView.hidden) {
-                t.darkModeDirty = NO;
-                [t.webView evaluateJavaScript:CKDarkModeToggleJS(active) completionHandler:nil];
+                t.darkModeDirty = YES;
+                __weak CKBezelTab *wt = t;
+                [self syncDarkModeOnWebView:t.webView tab:t forceRefresh:forceRefresh allowRetry:YES completion:^(BOOL ok) {
+                    if (ok && wt) wt.darkModeDirty = NO;
+                }];
             } else {
                 t.darkModeDirty = YES;
             }
@@ -2381,11 +2485,30 @@ static BOOL CKProtectedNavigation(NSURL *url) {
             t.darkModeDirty = YES;
         }
     }
+    // Also synchronize open popup windows (OAuth, sized popups, WebApp child windows).
+    for (NSWindow *popWin in [self.popupWindows copy]) {
+        for (NSView *sub in popWin.contentView.subviews) {
+            if (![sub isKindOfClass:WKWebView.class]) continue;
+            WKWebView *popWV = (WKWebView *)sub;
+            WKUserContentController *ucc = popWV.configuration.userContentController;
+            if (ucc && ![seen containsObject:ucc]) {
+                [seen addObject:ucc];
+                [self installUserScriptsOnController:ucc];
+            }
+            BOOL active = [self isDarkActiveForHost:popWV.URL.host];
+            [self applyDarkBackdropToWebView:popWV dark:active ready:YES];
+            [self syncDarkModeOnWebView:popWV tab:nil forceRefresh:forceRefresh allowRetry:YES completion:nil];
+        }
+    }
     [self emitPartialState:@{
         @"appearance": self.systemIsDark ? @"dark" : @"light",
         @"darkMode": [self darkModeSnapshot],
         @"tabs": [self tabsSnapshot]
     }];
+}
+
+- (void)refreshDarkModeAcrossTabs {
+    [self refreshDarkModeAcrossTabsForce:NO];
 }
 
 // ---- Tabs Management ----
@@ -2884,8 +3007,7 @@ static BOOL CKProtectedNavigation(NSURL *url) {
     if (target.webView) {
         [self applyDarkBackdropToWebView:target.webView dark:darkOn ready:target.pageReady];
         if (target.darkModeDirty) {
-            target.darkModeDirty = NO;
-            // A late reply or timeout must not uncover a newer toggle or navigation.
+            // Clear darkModeDirty only once the committed document acknowledges the sync.
             NSObject *token = [NSObject new];
             target.pendingDarkToggle = token;
             __weak CKBezelTab *weakTab = target;
@@ -2895,10 +3017,14 @@ static BOOL CKProtectedNavigation(NSURL *url) {
                 tab.pendingDarkToggle = nil;
                 if (!tab.darkVeiled) tab.webView.alphaValue = 1.0;
             };
-            [target.webView evaluateJavaScript:CKDarkModeToggleJS(darkOn) completionHandler:^(__unused id result, __unused NSError *error) {
+            [self syncDarkModeOnWebView:target.webView tab:target forceRefresh:YES allowRetry:YES completion:^(BOOL ok) {
+                CKBezelTab *tab = weakTab;
+                if (ok && tab) tab.darkModeDirty = NO;
                 finishToggle();
             }];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC), dispatch_get_main_queue(), finishToggle);
+        } else if (darkOn && target.pageReady) {
+            [target.webView evaluateJavaScript:@"window.__clackiumDark?.ping?.();" completionHandler:nil];
         }
     }
     if (self.bezelWindow) {
@@ -2973,7 +3099,7 @@ static BOOL CKProtectedNavigation(NSURL *url) {
         BOOL dark = CKIsSystemDark(NSApp.effectiveAppearance);
         if (dark != self.systemIsDark) {
             self.systemIsDark = dark;
-            [self refreshDarkModeAcrossTabs];
+            [self refreshDarkModeAcrossTabsForce:YES];
         }
         return;
     }
@@ -3009,18 +3135,33 @@ static BOOL CKProtectedNavigation(NSURL *url) {
     if (!tab.committedGen || tab.committedGen != tab.navGen || ![state isKindOfClass:NSString.class] || [state isEqual:@"pending"]) return;
     NSString *host = CKShieldNormalizeHost(tab.webView.URL.host ?: @"");
     BOOL native = [state isEqual:@"native-dark"];
-    if (!self.privateMode && host.length && (native || [state isEqual:@"themed"]) &&
-        native != [self.nativeDarkHosts containsObject:host]) {
-        if (native) [self.nativeDarkHosts addObject:host];
-        else [self.nativeDarkHosts removeObject:host];
-        [self scheduleSettingsSave];
-        if (!self.hintRefreshScheduled) {
-            self.hintRefreshScheduled = YES;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                self.hintRefreshScheduled = NO;
-                for (WKUserContentController *controller in self.controllerUsers.keyEnumerator.allObjects)
-                    [self installUserScriptsOnController:controller];
-            });
+    BOOL themed = [state isEqual:@"themed"];
+    if (!self.privateMode && host.length && (native || themed)) {
+        BOOL mutated = NO;
+        if (themed) {
+            [self.nativeDarkHits removeObjectForKey:host];
+            if ([self.nativeDarkHosts containsObject:host]) {
+                [self.nativeDarkHosts removeObject:host];
+                mutated = YES;
+            }
+        } else if (native && self.systemIsDark) {
+            NSInteger hits = [self.nativeDarkHits[host] integerValue] + 1;
+            self.nativeDarkHits[host] = @(hits);
+            if (hits >= 2 && ![self.nativeDarkHosts containsObject:host]) {
+                [self.nativeDarkHosts addObject:host];
+                mutated = YES;
+            }
+        }
+        if (mutated) {
+            [self scheduleSettingsSave];
+            if (!self.hintRefreshScheduled) {
+                self.hintRefreshScheduled = YES;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self.hintRefreshScheduled = NO;
+                    for (WKUserContentController *controller in self.controllerUsers.keyEnumerator.allObjects)
+                        [self installUserScriptsOnController:controller];
+                });
+            }
         }
     }
     [self revealWebView:tab.webView expectedGen:tab.committedGen force:NO];
@@ -3069,6 +3210,14 @@ static BOOL CKProtectedNavigation(NSURL *url) {
         if (!message.frameInfo.isMainFrame || ![message.body isKindOfClass:NSDictionary.class]) return;
         CKBezelTab *tab = [self tabForWebView:message.webView];
         NSString *host = CKShieldNormalizeHost(message.frameInfo.securityOrigin.host ?: @"");
+        if (!tab) {
+            id st = message.body[@"state"];
+            if ([st isKindOfClass:NSString.class] && ![st isEqual:@"pending"] &&
+                [host isEqual:message.body[@"host"]] && [host isEqual:CKShieldNormalizeHost(message.webView.URL.host ?: @"")]) {
+                [self revealWebView:message.webView expectedGen:0 force:YES];
+            }
+            return;
+        }
         if (!tab.documentToken || ![tab.documentToken isEqual:message.body[@"documentToken"]] ||
             ![host isEqual:message.body[@"host"]] || ![host isEqual:CKShieldNormalizeHost(tab.webView.URL.host ?: @"")]) return;
         [self acceptDarkReport:message.body[@"state"] tab:tab];
@@ -3346,28 +3495,17 @@ static BOOL CKProtectedNavigation(NSURL *url) {
         }
         commitTab.faviconHost = host;
     }
-    BOOL active = [self isDarkActiveForHost:webView.URL.host];
     [self beginNavigationVeilForWebView:webView hideContent:YES scheduleSafety:YES];
     // Bind only a token read from the committed top document. Reports may
     // precede the callback, so sample its current state in the same evaluation.
-    NSUInteger gen = commitTab.navGen;
-    commitTab.documentToken = nil;
-    NSString *script = [CKDarkModeToggleJS(active) stringByAppendingString:
-        @";[window.__clackiumDark?.documentToken, window.__clackiumDark?.state]"];
-    [webView evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
-        if (error || commitTab.webView != webView || commitTab.navGen != gen || ![result isKindOfClass:NSArray.class] ||
-            [result count] != 2 || ![result[0] isKindOfClass:NSString.class]) return;
-        commitTab.committedGen = gen;
-        commitTab.documentToken = result[0];
-        [self acceptDarkReport:result[1] tab:commitTab];
-    }];
+    if (commitTab) commitTab.documentToken = nil;
+    [self syncDarkModeOnWebView:webView tab:commitTab forceRefresh:NO allowRetry:YES completion:nil];
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(null_unspecified WKNavigation *)navigation {
     CKBezelTab *tab = [self tabForWebView:webView];
     NSURL *u = webView.URL;
-    BOOL darkActive = [self isDarkActiveForHost:u.host];
-    [webView evaluateJavaScript:CKDarkModeToggleJS(darkActive) completionHandler:nil];
+    [self syncDarkModeOnWebView:webView tab:tab forceRefresh:NO allowRetry:YES completion:nil];
     if (!tab) {
         // Popup window finished loading
         [self revealWebView:webView expectedGen:0 force:YES];
@@ -3543,8 +3681,12 @@ static BOOL CKProtectedNavigation(NSURL *url) {
 }
 
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(null_unspecified WKNavigation *)navigation withError:(NSError *)error {
+    CKBezelTab *failTab = [self tabForWebView:webView];
+    if (failTab && !webView.isLoading && failTab.committedGen > 0) {
+        failTab.navGen = failTab.committedGen;
+    }
     if (error.code == NSURLErrorCancelled || error.code == 102) {
-        if (!webView.isLoading && webView.URL) {
+        if (!webView.isLoading) {
             [self revealWebView:webView expectedGen:0 force:YES];
         }
         return;
@@ -4838,15 +4980,58 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
             NSString *m = p[@"mode"];
             if ([m isEqualToString:@"auto"] || [m isEqualToString:@"on"] || [m isEqualToString:@"off"]) {
                 self.darkModeSetting = m;
-                [self saveSettings];
-                [self refreshDarkModeAcrossTabs];
+                if (!self.privateMode) {
+                    self.darkSettingsWriteInFlight++;
+                    __weak CKBezelController *wself = self;
+                    [self saveSettingsWithCompletion:^{
+                        CKBezelController *st = wself;
+                        if (!st) return;
+                        st.darkSettingsWriteInFlight = MAX(0, st.darkSettingsWriteInFlight - 1);
+                        [st broadcastDarkModeSettingsChanged];
+                    }];
+                }
+                [self refreshDarkModeAcrossTabsForce:YES];
             }
         } else if ([op isEqualToString:@"toggleSite"]) {
             NSString *h = CKShieldNormalizeHost(p[@"host"] ?: [NSURL URLWithString:[self activeTab].url ?: @""].host ?: @"");
             if (h.length) {
                 [self toggleException:h inSet:self.darkDisabledHosts];
-                [self saveSettings];
-                [self refreshDarkModeAcrossTabs];
+                if (!self.privateMode) {
+                    self.darkSettingsWriteInFlight++;
+                    __weak CKBezelController *wself = self;
+                    [self saveSettingsWithCompletion:^{
+                        CKBezelController *st = wself;
+                        if (!st) return;
+                        st.darkSettingsWriteInFlight = MAX(0, st.darkSettingsWriteInFlight - 1);
+                        [st broadcastDarkModeSettingsChanged];
+                    }];
+                }
+                [self refreshDarkModeAcrossTabsForce:YES];
+            }
+        } else if ([op isEqualToString:@"removeSite"]) {
+            NSString *raw = [p[@"host"] isKindOfClass:NSString.class] ? p[@"host"] : @"";
+            NSString *norm = CKShieldNormalizeHost(raw);
+            NSString *trimmed = [[raw lowercaseString] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            BOOL removed = NO;
+            if (trimmed.length && [self.darkDisabledHosts containsObject:trimmed]) {
+                [self.darkDisabledHosts removeObject:trimmed];
+                removed = YES;
+            } else if (norm.length && [self.darkDisabledHosts containsObject:norm]) {
+                [self.darkDisabledHosts removeObject:norm];
+                removed = YES;
+            }
+            if (removed) {
+                if (!self.privateMode) {
+                    self.darkSettingsWriteInFlight++;
+                    __weak CKBezelController *wself = self;
+                    [self saveSettingsWithCompletion:^{
+                        CKBezelController *st = wself;
+                        if (!st) return;
+                        st.darkSettingsWriteInFlight = MAX(0, st.darkSettingsWriteInFlight - 1);
+                        [st broadcastDarkModeSettingsChanged];
+                    }];
+                }
+                [self refreshDarkModeAcrossTabsForce:YES];
             }
         }
         return CKDupJSON(@{@"darkMode": [self darkModeSnapshot], @"tabs": [self tabsSnapshot]});

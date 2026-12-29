@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.4 — 2026-12-29
+
+### Fixed
+- **Smart Contextual Dark Mode engine audit & remediation (macOS & Windows):** eliminated false `native-dark` classification on light SPAs and wide-viewport pages (including LinkedIn Following/Followers and narrow centered content columns `<55%` viewport width) via a 12-point viewport coverage grid + `<main>`/`<article>` check, non-self-contaminating batched ancestor style restoration with scoped transition freezing (`flushLayoutCommit` for transitioned nodes so dark backgrounds commit instantaneously without white flashes), and zero-size background-tab deferral.
+- **SPA hydration, same-origin iframes & closed Shadow DOM (macOS & Windows):** un-stuck `native-dark` classification across asynchronous SPA route swaps and DOM replacements (with trailing-throttled subtree observation plus deduplicated History/Navigation API post-hydration verification), added eligible same-origin application `<iframe>` theming with recursive toggle/refresh propagation (while keeping cross-origin payment, captcha, map, media, and tiny frames untouched), captured both open and closed shadow roots (`attachShadow` hooked only while Dark Mode is enabled and restored cleanly when disabled) with composed-tree `assignedSlot` background resolution, guaranteed dark root backing on transparent `html`/`body` canvases, repaired wiped owned stylesheets, and ignored non-color CSS custom property churn.
+- **Boot, print & lifecycle reliability (macOS & Windows):** fixed slow-streaming HTML and broken stylesheet links stalling in `pending`, isolated classification errors into a recoverable state instead of permanent teardown, cleared `printPaused` unconditionally on `afterprint`, added `@media screen` print/PDF protection on Windows, hardened `nativeDarkHosts` confirmation, fixed provisional-navigation `documentToken` and `navGen` recovery, verified dirty background-tab and popup synchronization on macOS & Windows (including WebView2 `DefaultBackgroundColor`, `PreferredColorScheme`, and script-registration race fixes), synchronized non-private dark mode settings across windows/WebApps after disk commit, and added `removeSite` exact exception removal plus platform-aware labels and accessibility polish in Desktop UI (`desktop/web/app.js`, `desktop/web/index.html`).
+
 ## 0.7.3 — 2026-12-29
 
 ### Fixed

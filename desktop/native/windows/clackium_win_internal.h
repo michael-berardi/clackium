@@ -60,7 +60,7 @@
 
 #include "bezel_platform.h"
 
-#define CLACKIUM_VERSION "0.7.0"
+#define CLACKIUM_VERSION "0.7.4"
 #define CLACKIUM_DEFAULT_REPO "michael-berardi/clackium"
 #define CK_MAX_TABS 64
 #define CK_MAX_HOSTS 128
@@ -90,6 +90,10 @@ static const GUID CK_IID_ICoreWebView2Controller2 = {
 static const GUID CK_IID_ICoreWebView2_3 = {
     0xA0D6DF20, 0x3B92, 0x416D,
     { 0xAA, 0x0C, 0x43, 0x7A, 0x9C, 0x72, 0x78, 0x57 }
+};
+static const GUID CK_IID_ICoreWebView2_13 = {
+    0xf75f09a8, 0x667e, 0x4983,
+    { 0x88, 0xd6, 0xc8, 0x77, 0x3f, 0x31, 0x5e, 0x84 }
 };
 static const GUID CK_IID_ICoreWebView2_8 = {
     0xE9632730, 0x6E1E, 0x43AB,

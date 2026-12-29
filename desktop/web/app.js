@@ -7,7 +7,7 @@
   const state = {
     version: '', mode: 'browser', webapp: null, appearance: 'dark', compact: false, fullscreen: false, privateMode: false, homepage: '', windowLights: null,
     shield: { enabled: false, ruleCount: 0, disabledHosts: [] },
-    darkMode: { mode: 'auto', systemDark: true, effectiveOn: false, disabledHosts: [] },
+    darkMode: { mode: 'auto', systemDark: true, effectiveOn: true, disabledHosts: [] },
     bridge: { connected: false, hostInstalled: false, cookieCount: 0, syncing: false, lastError: '' },
     tabs: [], activeTabId: '', bookmarks: [], bookmarkFolders: [], favicons: Object.create(null), history: [], downloads: [], webapps: [],
     update: { available: false, latest: '', notes: '', autoUpdate: false, checking: false, installing: false, status: '' },
@@ -42,6 +42,12 @@
   }
   const hostOf = (url) => { try { return new URL(url).host; } catch { return ''; } };
   const bare = (host) => (host || '').replace(/^(www|m|mobile)\./i, '');
+  const osLabel = () => {
+    const p = `${navigator.platform || ''} ${navigator.userAgent || ''}`;
+    if (/Win/i.test(p)) return 'Windows';
+    if (/Mac/i.test(p)) return 'macOS';
+    return 'System';
+  };
   const normHost = (urlOrHost) => {
     if (!urlOrHost) return '';
     const h = String(urlOrHost).trim();
@@ -397,10 +403,21 @@
       $(id).setAttribute('aria-label', $(id).title);
     }
     $('ab-downloads').classList.toggle('attention', state.downloads.some((d) => d.needsSave));
-    const darkOn = state.darkMode.effectiveOn && !darkSiteOff();
+    const darkSitePaused = darkSiteOff();
+    const darkOn = state.darkMode.effectiveOn && !darkSitePaused;
+    const darkLabel = darkOn
+      ? 'Smart Dark Mode: On'
+      : state.darkMode.effectiveOn && darkSitePaused
+        ? `Smart Dark Mode: Paused on ${bare(host) || 'this site'}`
+        : state.darkMode.mode === 'auto'
+          ? `Smart Dark Mode: Auto (${osLabel()} Light)`
+          : 'Smart Dark Mode: Off';
     setDot('d-shield', shieldOn);
     $('d-shield').querySelector('.count').textContent = shieldOn && t && t.blockedCount ? (t.blockedCount > 99 ? '99+' : String(t.blockedCount)) : '';
     setDot('d-dark', darkOn);
+    $('d-dark').title = darkLabel;
+    $('d-dark').setAttribute('aria-label', darkLabel);
+    $('d-dark').setAttribute('aria-expanded', String(ui.popover === 'darkmode'));
     document.body.classList.toggle('private', !!state.privateMode);
     const pp = $('priv-pill'); if (pp) pp.hidden = !state.privateMode;
     renderDownloads();
@@ -412,6 +429,8 @@
     $('ab-shield').classList.toggle('on', shieldOn);
     $('ab-dark').classList.toggle('on', darkOn);
     $('ab-dark').setAttribute('aria-pressed', String(darkOn));
+    $('ab-dark').title = darkLabel;
+    $('ab-dark').setAttribute('aria-label', darkLabel);
 
     const app = state.webapp || { name: (t && t.title) || 'Web App', host };
     $('ab-name').textContent = app.name;
@@ -907,28 +926,46 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
   }
 
   function matchingExceptions(host, list) {
-    const name = String(host || '').toLowerCase().replace(/^www\./, '');
+    const name = String(host || '').trim().toLowerCase().replace(/^\*\./, '').replace(/^www\./, '');
     return (list || []).filter((rule) => {
       const domain = String(rule).trim().toLowerCase().replace(/^\*\./, '').replace(/^www\./, '');
       return domain && (name === domain || name.endsWith('.' + domain));
     });
   }
   function darkSiteOff() {
-    return tab()?.darkModeSiteOff ?? !!matchingExceptions(pageHost(), state.darkMode.disabledHosts).length;
+    if (Array.isArray(state.darkMode.disabledHosts)) {
+      return !!matchingExceptions(pageHost(), state.darkMode.disabledHosts).length;
+    }
+    return !!tab()?.darkModeSiteOff;
   }
-  function setDark(payload) {
+  let darkReqSeq = 0;
+  async function setDark(payload) {
     if (mirror) {
-      const d = state.darkMode, host = pageHost();
+      const d = state.darkMode;
+      const host = payload.host !== undefined ? payload.host : pageHost();
       if (payload.op === 'setMode') d.mode = payload.mode;
-      else {
+      else if (payload.op === 'toggleSite') {
+        if (!host) return null;
         const rules = matchingExceptions(host, d.disabledHosts);
         d.disabledHosts = rules.length ? d.disabledHosts.filter((x) => !rules.includes(x)) : [...d.disabledHosts, host];
-        for (const t of state.tabs) t.darkModeSiteOff = !!matchingExceptions(t.host, d.disabledHosts).length;
+      } else if (payload.op === 'removeSite') {
+        if (!host) return null;
+        const target = String(host).trim().toLowerCase();
+        d.disabledHosts = (d.disabledHosts || []).filter((x) => String(x).trim().toLowerCase() !== target);
       }
       d.effectiveOn = d.mode === 'on' || (d.mode === 'auto' && d.systemDark);
-      render(); return;
+      for (const t of state.tabs) {
+        const siteOff = !!matchingExceptions(t.host, d.disabledHosts).length;
+        t.darkModeSiteOff = siteOff;
+        t.darkModeActive = d.effectiveOn && !siteOff;
+      }
+      render();
+      return { darkMode: d, tabs: state.tabs };
     }
-    act('native.darkmode', payload);
+    const seq = ++darkReqSeq;
+    const res = await call('native.darkmode', payload);
+    if (res && seq === darkReqSeq) apply(res);
+    return res;
   }
   const SB_CATS_PRIMARY = [
     ['sponsor', 'Sponsor', '#00d400'],
@@ -1150,9 +1187,9 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
       return ['Smart Dark Mode', [
         h('div', { class: 'seg', role: 'group', 'aria-label': 'Mode' }, [['auto', 'Auto'], ['on', 'Always On'], ['off', 'Off']].map(([mode, label]) =>
           h('button', { type: 'button', 'aria-pressed': String(d.mode === mode), 'data-key': 'm' + mode, on: { click: () => setDark({ op: 'setMode', mode }) } }, label))),
-        d.mode === 'auto' ? line('macOS', d.systemDark ? 'Dark' : 'Light') : null,
-        rules.length ? line('Enabling removes', rules.join(', ')) : null,
-        toggle(host ? 'On ' + bare(host) : 'On this site', !darkSiteOff(), () => setDark({ op: 'toggleSite', host }), !host || d.mode === 'off')
+        d.mode === 'auto' ? line(osLabel(), d.systemDark ? 'Dark' : 'Light') : null,
+        d.effectiveOn && rules.length ? line('Enabling removes', rules.join(', ')) : null,
+        toggle(host ? 'On ' + bare(host) : 'On this site', d.effectiveOn && !darkSiteOff(), () => setDark({ op: 'toggleSite', host }), !host || !d.effectiveOn)
       ]];
     },
     webapps() {
@@ -1179,7 +1216,7 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
     if (ui.popover === name) { closeOverlays(); return; }
     closeOverlays();
     ui.popover = name;
-    ui.anchor = anchor || $({ bookmarks: 'd-bookmarks', shield: state.mode === 'webapp' ? 'ab-shield' : 'd-shield', darkmode: 'd-dark', webapps: 'd-settings' }[name]);
+    ui.anchor = anchor || $({ bookmarks: 'd-bookmarks', shield: state.mode === 'webapp' ? 'ab-shield' : 'd-shield', darkmode: state.mode === 'webapp' ? 'ab-dark' : 'd-dark', webapps: 'd-settings' }[name]);
     show($('popover'));
     scrim();
     syncOverlay();
@@ -1255,8 +1292,20 @@ h('button', { type: 'button', class: 'nt-upd-x', title: 'Remind later', 'aria-la
       return [
         toggle('Compact sidebar', state.compact, () => toggleSidebarInPlace()),
         toggle('Ad & Tracker Shield', state.shield.desiredEnabled ?? state.shield.enabled, () => setShield({ op: 'toggleGlobal' })),
-        line('Smart Dark Mode', h('div', { class: 'seg' }, [['auto', 'Auto'], ['on', 'On'], ['off', 'Off']].map(([mode, label]) =>
+        line('Smart Dark Mode', h('div', { class: 'seg', role: 'group', 'aria-label': 'Smart Dark Mode' }, [['auto', 'Auto'], ['on', 'On'], ['off', 'Off']].map(([mode, label]) =>
           h('button', { type: 'button', 'aria-pressed': String(d.mode === mode), 'data-key': 'g' + mode, on: { click: () => setDark({ op: 'setMode', mode }) } }, label)))),
+        (d.disabledHosts && d.disabledHosts.length)
+          ? h('div', { class: 'field' }, 'Dark Mode exceptions',
+            h('div', { class: 'bm-folders', role: 'group', 'aria-label': 'Dark Mode site exceptions' },
+              d.disabledHosts.map((host) => h('button', {
+                type: 'button',
+                class: 'bm-chip',
+                'data-key': 'dmex-' + host,
+                title: 'Re-enable Dark Mode on ' + host,
+                'aria-label': 'Remove ' + host + ' from Dark Mode exceptions',
+                on: { click: () => setDark({ op: 'removeSite', host }) }
+              }, host, icon('x')))))
+          : null,
         (() => {
           const ic = (state.passwords && state.passwords.icloud) || { entitled: false, authState: 'unentitled' };
           const stLabel = ic.entitled
@@ -1558,11 +1607,19 @@ bookmarks() {
     qa: toggleQa,
     settings: () => { if (ui.modal === 'settings') closeOverlays(); else openModal('settings'); },
     spotlight: () => openSpot('go'),
-    darktoggle: () => {
-      const host = pageHost();
-      setDark(!host || !state.darkMode.effectiveOn
-        ? { op: 'setMode', mode: state.darkMode.effectiveOn ? 'off' : 'on' }
-        : { op: 'toggleSite', host });
+    darktoggle: async () => {
+      const d = state.darkMode, host = pageHost();
+      if (d.effectiveOn) {
+        await setDark(host ? { op: 'toggleSite', host } : { op: 'setMode', mode: 'off' });
+        return;
+      }
+      const nextMode = d.mode === 'off' && d.systemDark ? 'auto' : 'on';
+      const wasDisabled = !!(host && matchingExceptions(host, d.disabledHosts).length);
+      const seqAfterSetMode = darkReqSeq + 1;
+      const res = await setDark({ op: 'setMode', mode: nextMode });
+      if (wasDisabled && (mirror || (res && darkReqSeq === seqAfterSetMode)) && matchingExceptions(host, state.darkMode.disabledHosts).length) {
+        await setDark({ op: 'toggleSite', host });
+      }
     },
     copylink: () => copyText(pageUrl(), 'Link copied'),
     openext: () => act('native.nav', { op: 'openExternal', url: pageUrl() }),
