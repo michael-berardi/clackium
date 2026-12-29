@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.3 — 2026-12-29
+
+### Fixed
+- **LinkedIn ad & promoted post scrubbing (macOS & Windows):** strip sponsored updates and promoted job cards from LinkedIn Voyager API JSON responses while preserving organic posts, normalized `included` entities, and pagination; fix Ember `.update-components-actor__sub-description` matching inside actor `<a>` links and duplicated `aria-hidden` + `.visually-hidden` spans; support LinkedIn's React/SDUI `mainFeed` / `MAIN_FEED_*` / `data-display-contents` promoted posts, Thought Leader Ads (`Promoted by …`), follower-count combos, zero-width obfuscation, promoted jobs, Sponsored InMail, right-rail spotlight ads, and cross-origin/blocked ad iframes (`/tscp-serving/`, `/ad/start`, `iframe[title="Advertisement"]`, `iframe[componentkey$="_ad"]`).
+- **X (`x.com` / `twitter.com`) ad & promoted post scrubbing (macOS & Windows):** strip promoted tweets, reply ads inside `TweetDetail` conversation modules, promoted trends, promoted accounts, and video `preroll` payloads from X GraphQL/v2/v1.1 JSON responses (`JSON.parse`, `Response.json`/`text`, and `XMLHttpRequest.responseText`/`response`) while keeping pagination cursors intact; detect modern X plain `Ad` header labels, decoy hidden spans, `-impression-pixel` markers, promoted SVG icons, `twclid` / `promoted_trend_click` links, promoted trends with `role="link"`, promoted `UserCell` entries, standalone `Promoted Post` headings, and sidebar/inline Premium upsells; collapse single-item `cellInnerDiv` wrappers cleanly and restore them on virtualization reuse or node replacement; block first-party X/Twitter ad endpoints (`/videoads/`, `/i/api/1.1/promoted_content/`, `ads-api.x.com`, `ads.x.com`).
+- **Headless & MCP extraction (`src/extract.cl`):** strip nodes marked by the feed/cell/slot/wall shield (`data-ck-shield-feed`, `data-ck-shield-cell`, `data-ck-shield-slot`, `data-ck-shield-wall`) during HTML/Markdown/text extraction.
+
 ## 0.7.2 — 2026-12-28
 
 ### Fixed

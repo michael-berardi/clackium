@@ -115,8 +115,15 @@ pub fn strip_ads(doc: &mut Document) {
     let mut gone: Vec<usize> = Vec::new();
     for id in elements(doc, 0) {
         let tag = doc.nodes[id].tag.clone();
-        if tag == "html" || tag == "body" || tag == "main" || tag == "article" { continue; }
-        let vendor = doc.has_attr(id, "data-ck-ad")
+        if tag == "html" || tag == "body" || tag == "main" { continue; }
+        let shield_marked = doc.has_attr(id, "data-ck-ad")
+            || doc.has_attr(id, "data-ck-shield-feed")
+            || doc.has_attr(id, "data-ck-shield-cell")
+            || doc.has_attr(id, "data-ck-shield-slot")
+            || doc.has_attr(id, "data-ck-shield-wall");
+        if shield_marked { gone.push(id); continue; }
+        if tag == "article" { continue; }
+        let vendor = false
             || ad_vendor(doc.get_attr_str(id, "id").unwrap_or(""))
             || doc.get_attr_str(id, "class").unwrap_or("").split_whitespace().any(|c| ad_vendor(c));
         // A label is a small element of its own, never a link, heading or part of a sentence.
@@ -1797,7 +1804,7 @@ fn ads_are_stripped_and_prose_about_ads_is_kept() {
 
 #[test]
 fn nodes_marked_by_the_page_cleaner_are_stripped() {
-    let mut doc = crate::html::parse_html("<main><p>Kept</p><div data-ck-ad='sponsored'><a href='/x'>Paid story</a></div></main>");
+    let mut doc = crate::html::parse_html("<main><p>Kept</p><div data-ck-ad='sponsored'><a href='/x'>Paid story</a></div><article data-ck-shield-feed='disclosure'><p>Promoted tweet</p></article><div data-ck-shield-cell=''><p>Sponsored feed item</p></div></main>");
     strip_ads(&mut doc);
     assert_eq!(to_text(&doc, false).trim(), "Kept");
 }

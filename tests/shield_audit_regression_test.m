@@ -133,6 +133,195 @@ static void feedCases(WKWebView *view) {
     step(view, "feed-route", @"history.replaceState({},'', '/feed/')", @"hidden(paid)&&hidden(card)&&hidden(dormant)");
 }
 
+static void loadAt(WKWebView *view, NSString *url, NSString *html) {
+    [view loadHTMLString:[@"<!doctype html><meta charset=utf-8>" stringByAppendingString:html]
+                 baseURL:[NSURL URLWithString:url]];
+    for (int i = 0; i < 500 && view.loading; i++) pump(.01);
+    pump(.25);
+}
+
+static void linkedinRealCases(WKWebView *view) {
+    loadAt(view, @"https://www.linkedin.com/feed/",
+        @"<main>"
+        // 1. Ember promoted post with duplicated aria-hidden + visually-hidden inside actor <a>
+        "<div class=feed-shared-update-v2 id=liEmber>"
+            "<a class=update-components-actor__meta-link href='/company/acme/'>"
+                "<span class=update-components-actor__sub-description>"
+                    "<span aria-hidden=true>Promoted</span><span class=visually-hidden>Promoted</span>"
+                "</span>"
+            "</a>"
+            "<div class=feed-shared-update-v2__description><p>Buy widgets</p></div>"
+        "</div>"
+        // 2. Thought Leader Ad ("Promoted by Acme Corp")
+        "<div class=feed-shared-update-v2 id=liTla>"
+            "<span class=update-components-actor__sub-description--tla>Promoted by Acme Corp</span>"
+            "<div class=update-components-text><p>Great tool!</p></div>"
+        "</div>"
+        // 3. 2025/2026 React/SDUI mainFeed with hashed classes, actor <a>, zero-width chars & followers combo
+        "<div data-testid=mainFeed>"
+            "<div id=liSduiWrap data-display-contents=true>"
+                "<div role=listitem id=liSdui>"
+                    "<a href='/company/acme/'><p class=_a1>Acme</p><p class=_b2>Pro\u200bmoted</p></a>"
+                    "<div data-view-name=feed-commentary><p>Cloud offer</p></div>"
+                "</div>"
+            "</div>"
+            "<div id=liSduiOrganicWrap data-display-contents=true>"
+                "<div role=listitem id=liSduiOrganic>"
+                    "<a href='/in/jane/'><p class=_a1>Jane Doe</p><p class=_b2>2h</p></a>"
+                    "<div data-view-name=feed-commentary><p>Promoted</p><p>Excited to be promoted to Staff Engineer!</p></div>"
+                "</div>"
+            "</div>"
+            "<div id=liFollowersWrap data-display-contents=true>"
+                "<div role=listitem id=liFollowers>"
+                    "<div class=_c3><span>10,421 followers · Promoted</span></div>"
+                    "<div data-testid=expandable-text-box><p>Sponsored post body</p></div>"
+                "</div>"
+            "</div>"
+            "<div id=liAdHrefWrap data-display-contents=true>"
+                "<div role=listitem id=liAdHref>"
+                    "<a href='/ad/click?id=42'>Learn more</a>"
+                "</div>"
+            "</div>"
+        "</div>"
+        // 4. MAIN_FEED_RELEVANCE with aria-hidden leaf + visually-hidden duplicate
+        "<div componentkey='MAIN_FEED_RELEVANCE_1'>"
+            "<div role=listitem id=liRel>"
+                "<div class=_d4><span aria-hidden=true>Promoted</span><span class=visually-hidden>Promoted</span></div>"
+            "</div>"
+        "</div>"
+        // 5. Sponsored componentkey & data-is-sponsored
+        "<div id=liCompKey componentkey='urn:li:sponsoredContentV2:123'>Ad card</div>"
+        "<article id=liIsSpon data-is-sponsored=true>Sponsored article</article>"
+        "<article id=liNotSpon data-is-sponsored=false>Organic article</article>"
+        "<div data-testid=mainFeed><div data-display-contents=true><div role=listitem id=liWrapProse>"
+            "<div class=_outer><div data-view-name=feed-commentary><p>Promoted</p></div></div>"
+        "</div></div></div>"
+        // 6. Promoted Job card in scaffold list
+        "<ul class=jobs-search-results-list>"
+            "<li class=scaffold-layout__list-item id=liJobPromo><a href='/jobs/view/1'>Senior Dev</a><div class=_jf><span>Promoted</span></div></li>"
+            "<li class=scaffold-layout__list-item id=liJobOrganic><a href='/jobs/view/2'>Staff Dev</a><div class=_jf><span>Easy Apply</span></div></li>"
+        "</ul>"
+        // 7. Sponsored InMail in messaging overlay
+        "<ul class=msg-overlay-list-bubble__conversations-list>"
+            "<li class=msg-conversation-listitem id=liInmailPromo><span class=msg-conversation-card__pill>Sponsored</span><p>Special offer</p></li>"
+            "<li class=msg-conversation-listitem id=liInmailOrganic><p class=msg-conversation-card__message-snippet>Sponsored</p></li>"
+        "</ul>"
+        // 8. Right rail spotlight Ad + banner container + explicit ad iframe
+        "<aside class=scaffold-layout__aside>"
+            "<section id=liRailAd><div><span>Ad</span></div><p>Stay informed with Acme</p></section>"
+            "<section id=liRailOrganic><h3>LinkedIn News</h3><p>Top stories today</p></section>"
+            "<section class=ad-banner-container id=liBannerBox><iframe id=liAdIframe title=Advertisement componentkey='rail_ad'></iframe></section>"
+        "</aside>"
+        "</main>"
+        "<script>const hidden=e=>getComputedStyle(e).display==='none';</script>");
+    step(view, "linkedin-ember-sdui-tla-jobs-inmail-rail", nil,
+        @"hidden(liEmber)&&hidden(liTla)&&hidden(liSdui)&&hidden(liSduiWrap)&&!hidden(liSduiOrganic)&&!hidden(liSduiOrganicWrap)"
+        "&&hidden(liFollowers)&&hidden(liAdHref)&&hidden(liRel)&&hidden(liCompKey)&&hidden(liIsSpon)"
+        "&&hidden(liJobPromo)&&!hidden(liJobOrganic)&&hidden(liInmailPromo)&&!hidden(liInmailOrganic)"
+        "&&hidden(liRailAd)&&!hidden(liRailOrganic)&&hidden(liBannerBox)&&hidden(liAdIframe)&&!hidden(liNotSpon)&&!hidden(liWrapProse)");
+    // 9. LinkedIn Voyager API JSON pruning (preserves organic updates, included store & paging)
+    step(view, "linkedin-voyager-json-pruning", nil,
+        @"(()=>{const raw=JSON.stringify({"
+        "data:{'*elements':['urn:li:fsd_update:(urn:li:activity:1)','urn:li:admin:5','urn:li:fsd_ad:9','urn:li:fsd_update:(urn:li:sponsored:2)','urn:li:fsd_update:(urn:li:activity:3)','urn:li:jobPostingCard:4'],paging:{count:10,start:0}},"
+        "included:["
+            "{entityUrn:'urn:li:fsd_update:(urn:li:activity:1)',actor:{subDescription:{text:'2h'}}},"
+            "{entityUrn:'urn:li:fsd_update:(urn:li:sponsored:2)',metadata:{isSponsored:true}},"
+            "{entityUrn:'urn:li:fsd_update:(urn:li:activity:3)',adMetadata:{campaign:'x'},actor:{subDescription:{text:'Promoted by Acme'}}},"
+            "{entityUrn:'urn:li:jobPostingCard:4',footerItems:[{type:'PROMOTED',text:{text:'Promoted'}}]}"
+        "]});"
+        "const out=JSON.parse(raw);"
+        "return out.data['*elements'].length===2&&out.data['*elements'][0]==='urn:li:fsd_update:(urn:li:activity:1)'&&out.data['*elements'][1]==='urn:li:admin:5'"
+        "&&out.data.paging.count===10&&out.included.length===4;})()");
+}
+
+static void xRealCases(WKWebView *view) {
+    loadAt(view, @"https://x.com/home",
+        @"<main>"
+        // 1. Modern X tweet with plain <span>Ad</span> next to caret (no promotedIndicator/placementTracking)
+        "<div data-testid=cellInnerDiv id=xCell1><div id=xWrap1>"
+            "<article data-testid=tweet id=xTweetAd>"
+                "<div data-testid=User-Name><a href='/acme'><span>Acme</span></a></div>"
+                "<div id=xAdBadge><span style='display:none'>decoy</span><span id=xAdSpan>Ad</span></div>"
+                "<button data-testid=caret>More</button>"
+                "<div data-testid=tweetText><span>Buy our thing</span></div>"
+            "</article>"
+        "</div></div>"
+        // 2. Organic tweet that literally discusses "Ad" and "Promoted" in tweetText
+        "<div data-testid=cellInnerDiv id=xCell2><div id=xWrap2>"
+            "<article data-testid=tweet id=xTweetOrg>"
+                "<div data-testid=User-Name><a href='/alice'><span>Alice</span></a></div>"
+                "<button data-testid=caret>More</button>"
+                "<div class=_wrapText><div data-testid=tweetText><span>Ad</span></div></div>"
+            "</article>"
+        "</div></div>"
+        // 3. Tweet with impression pixel only
+        "<div data-testid=cellInnerDiv><div id=xWrapPix>"
+            "<article data-testid=tweet id=xTweetPix>"
+                "<div data-testid=promoted-impression-pixel></div>"
+                "<div data-testid=tweetText><span>Silent pixel ad</span></div>"
+            "</article>"
+        "</div></div>"
+        // 4. Tweet with promoted SVG arrow icon
+        "<div data-testid=cellInnerDiv><div id=xWrapSvg>"
+            "<article data-testid=tweet id=xTweetSvg>"
+                "<svg><path d='M19.498 3h-15c-1.381 0-2.5 1.12-2.5 2.5v13c0 1.38 1.119 2.5 2.5 2.5h15c1.381 0 2.5-1.12 2.5-2.5v-13c0-1.38-1.119-2.5-2.5-2.5zm-3.502 12h-2v-3.59l-5.293 5.3-1.414-1.42L12.581 10H8.996V8h7v7z'></path></svg>"
+                "<div data-testid=tweetText><span>Icon ad</span></div>"
+            "</article>"
+        "</div></div>"
+        // 5. Promoted trend with role=link on the trend card itself (previously broken!)
+        "<div data-testid=trend role=link id=xTrendAd><span>#BigSale</span><span>Promoted by MegaCorp</span></div>"
+        "<div data-testid=trend role=link id=xTrendOrg><span>#TechNews</span><span>12.4K posts</span></div>"
+        // 6. Shared cellInnerDiv module holding BOTH promoted UserCell & organic UserCell (no collateral!)
+        "<div data-testid=cellInnerDiv><div id=xSharedModWrap>"
+            "<div data-testid=UserCell role=button id=xUserAd><a href='/brand'>Brand</a><span>Promoted</span></div>"
+            "<div data-testid=UserCell role=button id=xUserOrg><a href='/dev'>Dev</a><span>Follows you</span></div>"
+        "</div></div>"
+        // 7. Standalone Promoted Post heading in cellInnerDiv
+        "<div data-testid=cellInnerDiv><div id=xPromoHeading><h2><span>Promoted Post</span></h2></div></div>"
+        // 8. Sidebar Premium upsell vs normal sidebar
+        "<div data-testid=sidebarColumn>"
+            "<section id=xPremSide><h2>Subscribe to Premium</h2><p>Subscribe to unlock new features and get rid of ads.</p></section>"
+            "<section id=xNormalSide><h2>What's happening</h2></section>"
+        "</div>"
+        "</main>"
+        "<script>const hidden=e=>getComputedStyle(e).display==='none';</script>");
+    step(view, "x-modern-ad-trend-usercell-pixel-svg-sidebar", nil,
+        @"hidden(xTweetAd)&&hidden(xWrap1)&&!hidden(xTweetOrg)&&!hidden(xWrap2)"
+        "&&hidden(xTweetPix)&&hidden(xWrapPix)&&hidden(xTweetSvg)&&hidden(xWrapSvg)"
+        "&&hidden(xTrendAd)&&!hidden(xTrendOrg)&&hidden(xUserAd)&&!hidden(xUserOrg)&&!hidden(xSharedModWrap)"
+        "&&hidden(xPromoHeading)&&hidden(xPremSide)&&!hidden(xNormalSide)");
+    // Virtualization reuse: in-place mutation AND full node replacement both clear cell wrapper!
+    step(view, "x-virtualized-cell-reuse-restores", @"xAdBadge.remove()",
+        @"!hidden(xTweetAd)&&!hidden(xWrap1)");
+    step(view, "x-virtualized-node-replacement-clears-cell",
+        @"xTweetPix.replaceWith(Object.assign(document.createElement('article'),{id:'xFreshOrg'}));xFreshOrg.setAttribute('data-testid','tweet');xFreshOrg.innerHTML='<div data-testid=tweetText><span>Fresh organic</span></div>'",
+        @"!hidden(xWrapPix)&&!hidden(xFreshOrg)");
+    step(view, "x-late-organic-sibling-releases-hidden-wrapper",
+        @"xWrapSvg.insertAdjacentHTML('beforeend','<article data-testid=tweet id=xLateOrg><div data-testid=tweetText><span>Late organic sibling</span></div></article>')",
+        @"!hidden(xWrapSvg)&&hidden(xTweetSvg)&&!hidden(xLateOrg)");
+    // X GraphQL JSON pruning (HomeTimeline + TweetDetail reply ads + trends + preroll + cursor preserved)
+    step(view, "x-graphql-json-pruning", nil,
+        @"(()=>{const raw=JSON.stringify({data:{home:{home_timeline_urt:{instructions:[{type:'TimelineAddEntries',entries:["
+        "{entryId:'tweet-100',content:{entryType:'TimelineTimelineItem',itemContent:{tweetDisplayType:'Tweet',tweet_results:{result:{legacy:{full_text:'organic post'},preroll:{ad:1}}}}}},"
+        "{entryId:'promoted-tweet-200',content:{entryType:'TimelineTimelineItem',itemContent:{promotedMetadata:{impressionId:'abc'},tweetDisplayType:'PromotedTweet'}}},"
+        "{entryId:'conversationthread-300',content:{entryType:'TimelineTimelineModule',items:["
+            "{entryId:'conversationthread-300-tweet-1',item:{itemContent:{tweetDisplayType:'Tweet'}}},"
+            "{entryId:'conversationthread-300-promoted-2',item:{itemContent:{promotedMetadata:{impressionId:'def'}}}}"
+        "]}},"
+        "{entryId:'module-all-ads',content:{entryType:'TimelineTimelineModule',items:["
+            "{entryId:'trend-ad-1',item:{itemContent:{promotedMetadata:{impressionId:'ghi'}}}}"
+        "]}},"
+        "{entryId:'cursor-bottom-999',content:{entryType:'TimelineTimelineCursor',cursorType:'Bottom',value:'NEXT'}}"
+        "]}]}}}});"
+        "const out=JSON.parse(raw);"
+        "const es=out.data.home.home_timeline_urt.instructions[0].entries;"
+        "const thread=es.find(e=>e.entryId==='conversationthread-300');"
+        "const org=es.find(e=>e.entryId==='tweet-100');"
+        "const cur=es.find(e=>e.entryId==='cursor-bottom-999');"
+        "return es.length===3&&!!org&&!org.content.itemContent.tweet_results.result.preroll"
+        "&&!!thread&&thread.content.items.length===1&&!!cur;})()");
+}
+
 static void frameCases(WKWebView *view) {
     load(view, @"<style>iframe{width:300px;height:250px}</style>"
         "<iframe id=learn srcdoc='<article>Promoted to manager? <a href=/learning/>Take a course</a></article>'></iframe>"
@@ -212,6 +401,8 @@ static void run(NSURL *dir) {
     check([invalid isEqual:@0], "zero-invalid-css-groups");
     frameCases(view);
     overlayCases(view);
+    linkedinRealCases(view);
+    xRealCases(view);
     [view stopLoading];
     puts("Windows script / fallback navigation");
     WKUserScript *script = windowsScript();
@@ -221,6 +412,8 @@ static void run(NSURL *dir) {
     feedCases(view);
     step(view, "top-page-only", nil, @"!child.contentWindow.__ckShieldInstalled&&!hidden(child.contentDocument.querySelector('.ad-slot'))");
     step(view, "disable-clears-shadow-marks", @"window.__ckShieldDisable()", @"!hidden(paid)&&!hidden(card)");
+    linkedinRealCases(view);
+    xRealCases(view);
     [view stopLoading];
 }
 
