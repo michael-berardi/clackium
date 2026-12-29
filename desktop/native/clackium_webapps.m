@@ -723,7 +723,7 @@ NSDictionary *CKWebAppInstallSync(NSDictionary *opts) {
         @"iconUrl": iconCandidates.firstObject ?: @"",
         @"themeColor": themeColor,
         @"installedAt": nowIso,
-        @"clackiumVersion": ([[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.7.8"),
+        @"clackiumVersion": ([[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.7.9"),
         @"engine": @"bezel"
     };
     NSData *cfgData = [NSJSONSerialization dataWithJSONObject:cfg options:NSJSONWritingPrettyPrinted error:nil];
@@ -738,8 +738,8 @@ NSDictionary *CKWebAppInstallSync(NSDictionary *opts) {
         @"CFBundleExecutable": execName,
         @"CFBundleIconFile": @"AppIcon",
         @"CFBundlePackageType": @"APPL",
-        @"CFBundleShortVersionString": ([[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.7.8"),
-        @"CFBundleVersion": ([[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"0.7.8"),
+        @"CFBundleShortVersionString": ([[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.7.9"),
+        @"CFBundleVersion": ([[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"0.7.9"),
         @"LSMinimumSystemVersion": @"14.0",
         @"NSHighResolutionCapable": @YES,
         @"NSPrincipalClass": @"NSApplication",
