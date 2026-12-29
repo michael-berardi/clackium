@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- macOS headless pages now advance CSS animations, transitions and native animation frames in real time, including between session commands. Screenshots and audits no longer see entrances and menus frozen at their initial opacity.
+
 ## 0.7.5 — 2026-12-29
 
 ### Changed

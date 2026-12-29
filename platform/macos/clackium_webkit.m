@@ -93,6 +93,21 @@ static void CKSleep(double ms) {
 
 #pragma mark - Session
 
+/* WebKit checks both window visibility and occlusion before advancing the
+ * document timeline. Report a drawable viewport, but never order the deferred
+ * window into the WindowServer, even if a view requests it. */
+@interface CKOffscreenWindow : NSWindow
+@end
+@implementation CKOffscreenWindow
+- (BOOL)isVisible { return YES; }
+- (NSWindowOcclusionState)occlusionState { return NSWindowOcclusionStateVisible; }
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeMainWindow { return NO; }
+- (void)orderWindow:(NSWindowOrderingMode)place relativeTo:(NSInteger)otherWin {
+    if (place == NSWindowOut) [super orderWindow:place relativeTo:otherWin];
+}
+@end
+
 @interface CKSession : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler>
 @property (nonatomic, strong) WKWebView *web;
 @property (nonatomic, strong) NSWindow *window;
@@ -436,7 +451,7 @@ static CKSession *CKCreate(void) {
         injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
 
     NSRect frame = NSMakeRect(0, 0, s.width, s.height);
-    s.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(-20000, -20000, s.width, s.height)
+    s.window = [[CKOffscreenWindow alloc] initWithContentRect:NSMakeRect(-20000, -20000, s.width, s.height)
                 styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:YES];
     s.window.releasedWhenClosed = NO;
     s.web = [[WKWebView alloc] initWithFrame:frame configuration:cfg];
@@ -1467,6 +1482,8 @@ static NSDictionary *CKRun(CKSession *s, NSDictionary *req) {
 }
 
 #pragma mark - C API
+
+void ck_session_idle(int64_t ms) { @autoreleasepool { CKSleep(ms); } }
 
 int ck_render_is_available(void) { return 1; }
 

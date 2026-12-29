@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<title>Offscreen animation clock</title>
+<style>
+  @keyframes enter { from { opacity: 0 } to { opacity: 1 } }
+  @keyframes spin { to { transform: rotate(1turn) } }
+  #hero { animation: enter 200ms linear both }
+  #panel { opacity: 0; transition: opacity 200ms linear }
+  #panel.open { opacity: 1 }
+  #spinner { width: 20px; height: 20px; background: teal; animation: spin 1s infinite linear }
+  @media (prefers-reduced-motion: reduce) { #spinner { animation: none } }
+</style>
+<h1 id="hero">Welcome</h1>
+<button onclick="document.querySelector('#panel').classList.add('open')">Open</button>
+<div id="panel">Menu</div>
+<div id="spinner"></div>
+<script>
+  let frames = 0;
+  let transitioned = false;
+  document.querySelector("#panel").addEventListener("transitionend", () => { transitioned = true; });
+  requestAnimationFrame(function tick() { frames++; requestAnimationFrame(tick); });
+  function sample() {
+    const time = document.querySelector('#spinner').getAnimations()[0]?.currentTime;
+    return {
+      entered: getComputedStyle(document.querySelector('#hero')).opacity === '1',
+      opened: getComputedStyle(document.querySelector('#panel')).opacity === '1',
+      reduced: matchMedia('(prefers-reduced-motion: reduce)').matches,
+      time: time ?? -1, frames, transitioned, now: performance.now()
+    };
+  }
+</script>
+</html>

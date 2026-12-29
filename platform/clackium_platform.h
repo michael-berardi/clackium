@@ -19,6 +19,10 @@ char *ck_jsc_eval_json(const char *script);
 int64_t ck_session_open(const char *opts_json);
 char *ck_session_cmd(int64_t sid, const char *cmd_json);
 void ck_session_close(int64_t sid);
+#ifdef __APPLE__
+/* Keep display updates flowing while the CLI waits for its next command. */
+void ck_session_idle(int64_t ms);
+#endif
 
 /* Desktop browser window; returns a process exit code. */
 int ck_gui_run(const char *initial_url, const char *cookie_jar_path, const char *data_dir);

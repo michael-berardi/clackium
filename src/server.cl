@@ -560,7 +560,7 @@ pub fn run_session_daemon(session_name: &str, cookie_jar_path: &str) -> i32 {
                 if last.elapsed().as_secs() >= SESSION_IDLE_SECS {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                crate::render::session_idle(20);
             }
         }
     }
