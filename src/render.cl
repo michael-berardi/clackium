@@ -23,6 +23,7 @@ extern "C" {
 
 /// Let WebKit deliver display updates between CLI session commands.
 pub fn session_idle(ms: i64) {
+    if ms <= 0 { return; }
     #[cfg(target_os = "macos")]
     unsafe { ck_session_idle(ms); }
     #[cfg(not(target_os = "macos"))]
@@ -148,4 +149,52 @@ fn offscreen_animation_clock() {
         let delta = b["time"].as_f64().unwrap() - a["time"].as_f64().unwrap();
         assert!(delta > elapsed * 0.6 && delta < elapsed * 1.4);
     }
+}
+
+#[test]
+fn audit_skip_link_i18n() {
+    if !is_available() { return; }
+    let has_skip_violation = |html: &str| -> bool {
+        let page = navigate_and_run(&serde_json::json!({
+            "html": html, "want_audit": true
+        })).unwrap();
+        page["audit"]["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["rule"].as_str() == Some("skip-link"))
+    };
+
+    // Translated Spanish skip link pointing to #main-content
+    assert!(!has_skip_violation(
+        "<!doctype html><html lang='es'><title>Inicio</title><a href='#main-content'>Saltar al contenido principal</a><main id='main-content'><h1>Hola</h1></main></html>"
+    ));
+    // Unlisted language (Finnish) pointing directly to <main> landmark
+    assert!(!has_skip_violation(
+        "<!doctype html><html lang='fi'><title>Etusivu</title><a href='#paa'>Siirry p\u{00e4}\u{00e4}sis\u{00e4}lt\u{00f6}\u{00f6}n</a><main id='paa'><h1>Hei</h1></main></html>"
+    ));
+    // English skip link pointing to a non-<main> content wrapper
+    assert!(!has_skip_violation(
+        "<!doctype html><html lang='en'><title>Home</title><a href='#content'>Skip to content</a><div id='content'><h1>Hi</h1></div></html>"
+    ));
+    // Regular nav section anchor must still trigger skip-link violation
+    assert!(has_skip_violation(
+        "<!doctype html><html lang='en'><title>Home</title><nav><a href='#pricing'>Pricing</a></nav><main><section id='pricing'><h1>Prices</h1></section></main></html>"
+    ));
+    // Back-to-top link placed after <main> must still trigger skip-link violation
+    assert!(has_skip_violation(
+        "<!doctype html><html lang='en'><title>Home</title><main id='main-content'><h1>Hi</h1></main><footer><a href='#main-content'>Back to top</a></footer></html>"
+    ));
+    // Generic jump/skip links to regular sections (including prefix traps like maintenance) must still trigger skip-link violation
+    assert!(has_skip_violation(
+        "<!doctype html><html lang='en'><title>Home</title><nav><a href='#pricing'>Jump to pricing</a><a href='#pricing'>Skip to pricing</a><a href='#maintenance'>Jump to maintenance</a></nav><main><section id='pricing'><h1>Prices</h1></section><section id='maintenance'><h2>Status</h2></section></main></html>"
+    ));
+    // Footer back-to-top link with Spanish/English jump wording must still trigger skip-link violation
+    assert!(has_skip_violation(
+        "<!doctype html><html lang='es'><title>Inicio</title><header id='inicio'><h1>Inicio</h1></header><main><p>Hola</p></main><footer><a href='#inicio'>Saltar al inicio</a></footer></html>"
+    ));
+    // Skip link targeting a nonexistent ID must still trigger skip-link violation
+    assert!(has_skip_violation(
+        "<!doctype html><html lang='en'><title>Home</title><a href='#missing'>Skip to content</a><main><h1>Hi</h1></main></html>"
+    ));
 }

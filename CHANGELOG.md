@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.7.6 — 2026-12-29
 
 ### Fixed
 - macOS headless pages now advance CSS animations, transitions and native animation frames in real time, including between session commands. Screenshots and audits no longer see entrances and menus frozen at their initial opacity.
+- `clackium audit` now recognizes translated and non-English skip-to-content links (e.g. `Saltar al contenido principal` targeting `#main-content`, as well as any early skip link pointing to `<main>` / `[role="main"]`), while continuing to flag pages that only have section anchors or back-to-top links.
 
 ## 0.7.5 — 2026-12-29
 

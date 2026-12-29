@@ -87,8 +87,18 @@ static BOOL CKPump(NSDate *deadline, BOOL (^ready)(void)) {
     return YES;
 }
 static void CKSleep(double ms) {
+    if (ms <= 0) return;
     NSDate *end = [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
-    while (end.timeIntervalSinceNow > 0) CKSpin(MIN(0.02, MAX(0.0, end.timeIntervalSinceNow)));
+    for (;;) {
+        NSTimeInterval rem = end.timeIntervalSinceNow;
+        if (rem <= 0) break;
+        NSTimeInterval step = MIN(0.02, rem);
+        BOOL ran = NO;
+        @autoreleasepool {
+            ran = [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:step]];
+        }
+        if (!ran) [NSThread sleepForTimeInterval:step];
+    }
 }
 
 #pragma mark - Session
