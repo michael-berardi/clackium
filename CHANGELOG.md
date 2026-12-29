@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.1 — 2026-12-28
+
+### Fixed
+- **Native SponsorBlock progress bar & SPA reliability (macOS & Windows):** render timeline markers inside a dedicated `.ck-sb-previewbar` overlay (`z-index: 41`, below YouTube's scrubber handle) with native `scaleY(0.6)` to `scaleY(1)` hover expansion so green Sponsor segments and other categories align cleanly with YouTube's play bar.
+- **SponsorBlock navigation & lookup reliability:** fix the `DocumentStart` lookup race when navigating from another site or start page, reset state on `yt-navigate-start`, watch `yt-page-data-updated` and `history.pushState`/`replaceState` for Shorts and playlist switches, guard markers during ad states, and self-heal markers if YouTube rebuilds `.ytp-progress-bar`.
+- **Automatic WebApp engine refresh (macOS):** automatically refresh installed standalone Clackium WebApps (such as `YouTube.app`) in the background when `Clackium.app` or a WebApp detects a newer Clackium version, and keep `webapps.json` `clackiumVersion` in sync.
+
 ## 0.7.0 — 2026-12-28
 
 ### Added

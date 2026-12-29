@@ -88,7 +88,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKFallbackVersion = @"0.7.0";
+static NSString *const CKFallbackVersion = @"0.7.1";
 static NSString *CKCurrentVersion(void) {
     static NSString *cached = nil;
     static dispatch_once_t onceToken;
@@ -3094,7 +3094,8 @@ static BOOL CKProtectedNavigation(NSURL *url) {
                             CKBezelTab *st = wtab;
                             if (!st || !st.webView) return;
                             NSString *curHost = CKShieldNormalizeHost(st.webView.URL.host ?: @"");
-                            if (!([curHost isEqualToString:@"youtube.com"] || [curHost hasSuffix:@".youtube.com"])) return;
+                            BOOL ytOrTransition = ([curHost isEqualToString:@"youtube.com"] || [curHost hasSuffix:@".youtube.com"] || !curHost.length || st.loading);
+                            if (!ytOrTransition) return;
                             NSString *js = [NSString stringWithFormat:@"try{window.__ckSBApply&&window.__ckSBApply(%@);}catch(_){}", resJSON];
                             [st.webView evaluateJavaScript:js completionHandler:nil];
                         });
@@ -4524,6 +4525,30 @@ decisionHandler:(void (^)(WKPermissionDecision))decisionHandler API_AVAILABLE(ma
     }];
     dispatch_async(dispatch_get_main_queue(), ^{ [wself tryEarlyBoot]; });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{ [wself tryEarlyBoot]; });
+    if (!self.selfWebApp) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2500 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSString *curVer = CKCurrentVersion();
+            if (!curVer.length) return;
+            BOOL needsRefresh = NO;
+            for (NSDictionary *w in CKWebAppList()) {
+                NSString *ap = [w[@"appPath"] isKindOfClass:NSString.class] ? w[@"appPath"] : @"";
+                if (!ap.length || ![NSFileManager.defaultManager fileExistsAtPath:ap]) continue;
+                NSDictionary *pl = [NSDictionary dictionaryWithContentsOfFile:[ap stringByAppendingPathComponent:@"Contents/Info.plist"]];
+                NSString *wv = [pl[@"CFBundleShortVersionString"] isKindOfClass:NSString.class] ? pl[@"CFBundleShortVersionString"] : @"";
+                if (![wv isEqualToString:curVer]) { needsRefresh = YES; break; }
+            }
+            if (needsRefresh) { (void)CKWebAppRefreshAll(); }
+        });
+    } else {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2500 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSDictionary *appPl = [NSDictionary dictionaryWithContentsOfFile:@"/Applications/Clackium.app/Contents/Info.plist"];
+            NSString *hostVer = [appPl[@"CFBundleShortVersionString"] isKindOfClass:NSString.class] ? appPl[@"CFBundleShortVersionString"] : @"";
+            NSString *selfVer = CKCurrentVersion();
+            if (hostVer.length && selfVer.length && ![hostVer isEqualToString:selfVer]) {
+                (void)CKWebAppRefreshAll();
+            }
+        });
+    }
 }
 
 - (void)tryEarlyBoot {

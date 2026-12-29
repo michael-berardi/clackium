@@ -1135,7 +1135,7 @@ static LRESULT CALLBACK ck_host_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         if (res) {
             if (!g.shutting_down) {
                 CKTab *t = ck_tab_by_uid(res->tab_uid);
-                if (t && t->webview && ck_is_youtube_host(t->host)) {
+                if (t && t->webview && (ck_is_youtube_host(t->host) || t->loading || !t->host[0])) {
                     CKBuf jsb;
                     WCHAR *wjs;
                     ck_buf_init(&jsb);
