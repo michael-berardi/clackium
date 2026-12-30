@@ -89,7 +89,7 @@ extern NSDictionary *CKImportChromeLoginsOffline(void);
 extern NSDictionary *CKImportApplePasswordsCSV(NSString *csvPath);
 extern NSDictionary *CKImportChromeCookiesOffline(NSString *jarPath);
 
-static NSString *const CKFallbackVersion = @"0.7.9";
+static NSString *const CKFallbackVersion = @"0.7.10";
 static NSString *CKCurrentVersion(void) {
     static NSString *cached = nil;
     static dispatch_once_t onceToken;
@@ -687,7 +687,7 @@ typedef NS_ENUM(NSInteger, CKTabLifecycleState) {
 - (NSView * _Nullable)hitTest:(NSPoint)point { (void)point; return nil; }
 @end
 
-@interface CKBezelController : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate>
+@interface CKBezelController : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate, WKHTTPCookieStoreObserver>
 @property(nonatomic, weak, nullable) NSWindow *bezelWindow;
 @property(nonatomic, weak, nullable) WKWebView *chromeWebView;
 @property(nonatomic, strong, nullable) NSView *pageContainer;
@@ -768,6 +768,11 @@ typedef NS_ENUM(NSInteger, CKTabLifecycleState) {
 @property(nonatomic, strong) NSMutableDictionary *updateState;
 @property(nonatomic, strong, nullable) NSTimer *bridgeTimer;
 @property(nonatomic) NSTimeInterval lastJarMtime;
+@property(nonatomic) NSInteger cookieImportDepth;
+@property(nonatomic, strong, nullable) NSTimer *cookieExportTimer;
+@property(nonatomic) BOOL cookieExportInFlight;
+@property(nonatomic) BOOL cookieExportPending;
+@property(nonatomic) BOOL cookieObserverRegistered;
 @property(nonatomic) BOOL initialized;
 @property(nonatomic) BOOL readyForEvents;
 @property(nonatomic, copy, nullable) NSString *pendingOpenURL;
@@ -873,6 +878,10 @@ static WKContentWorld *CKLinkHoverContentWorld(void) {
         if ([arg isEqualToString:@"--private"] || [arg isEqualToString:@"--incognito"]) { _privateMode = YES; break; }
     }
     _store = _privateMode ? [WKWebsiteDataStore nonPersistentDataStore] : [WKWebsiteDataStore defaultDataStore];
+    if (!_privateMode) {
+        [_store.httpCookieStore addObserver:self];
+        _cookieObserverRegistered = YES;
+    }
     _selfWebApp = CKWebAppDetectSelfConfig();
     _bridgeState = [@{
         @"connected": @NO,
@@ -2043,6 +2052,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
             };
         }
         dispatch_group_t g = dispatch_group_create();
+        BOOL didBumpImportDepth = NO;
         double now = NSDate.date.timeIntervalSince1970;
         for (id item in jar) {
             if (![item isKindOfClass:NSDictionary.class]) continue;
@@ -2072,15 +2082,209 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
 
             NSHTTPCookie *c = [NSHTTPCookie cookieWithProperties:p];
             if (!c) continue;
+            if (!didBumpImportDepth) {
+                didBumpImportDepth = YES;
+                st.cookieImportDepth += 1;
+            }
             dispatch_group_enter(g);
             [cs setCookie:c completionHandler:^{ dispatch_group_leave(g); }];
         }
                 dispatch_group_notify(g, dispatch_get_main_queue(), ^{
+                    if (didBumpImportDepth && st.cookieImportDepth > 0) {
+                        st.cookieImportDepth -= 1;
+                    }
                     if (done) done();
                 });
             }];
         });
     });
+}
+
+// Acquire the same exclusive `.lock` file protocol as src/cookies.cl::lock_jar
+static BOOL CKAcquireCookieJarLock(NSString *jarPath, NSString * _Nullable *outLockPath) {
+    NSString *dir = [jarPath stringByDeletingLastPathComponent];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir
+                            withIntermediateDirectories:YES
+                                             attributes:@{NSFilePosixPermissions: @(0700)}
+                                                  error:nil];
+    NSString *lockPath = [jarPath stringByAppendingString:@".lock"];
+    const char *cLock = lockPath.fileSystemRepresentation;
+    for (int i = 0; i < 400; i++) {
+        int fd = open(cLock, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            close(fd);
+            if (outLockPath) *outLockPath = lockPath;
+            return YES;
+        }
+        if (errno != EEXIST) {
+            return NO;
+        }
+        struct stat sb;
+        if (stat(cLock, &sb) == 0) {
+            time_t now = time(NULL);
+            if (now - sb.st_mtime > 10) {
+                unlink(cLock);
+            }
+        }
+        usleep(5000);
+    }
+    return NO;
+}
+
+static NSDictionary * _Nullable CKDictFromHTTPCookie(NSHTTPCookie *c, double now) {
+    if (!c.name.length || !c.domain.length) return nil;
+    long long exp = 0;
+    if (c.expiresDate) {
+        double t = c.expiresDate.timeIntervalSince1970;
+        if (t <= now) return nil;
+        exp = (long long)llround(t);
+    }
+    NSString *ss = @"";
+    if (c.sameSitePolicy.length) {
+        NSString *lower = c.sameSitePolicy.lowercaseString;
+        if ([lower isEqualToString:@"lax"]) ss = @"Lax";
+        else if ([lower isEqualToString:@"strict"]) ss = @"Strict";
+        else if ([lower isEqualToString:@"none"]) ss = @"None";
+    }
+    return @{
+        @"name": c.name,
+        @"value": c.value ?: @"",
+        @"domain": c.domain.lowercaseString,
+        @"path": c.path.length ? c.path : @"/",
+        @"expires": @(exp),
+        @"secure": @((BOOL)c.isSecure),
+        @"http_only": @((BOOL)c.isHTTPOnly),
+        @"same_site": ss
+    };
+}
+
+- (void)cookiesDidChangeInCookieStore:(WKHTTPCookieStore *)cookieStore {
+    (void)cookieStore;
+    if (self.privateMode) return;
+    if (self.cookieImportDepth > 0) return;
+    [self scheduleCookieExportToJar];
+}
+
+- (void)scheduleCookieExportToJar {
+    if (self.privateMode) return;
+    [self.cookieExportTimer invalidate];
+    self.cookieExportTimer = nil;
+    __weak CKBezelController *wself = self;
+    self.cookieExportTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:NO block:^(__unused NSTimer *timer) {
+        CKBezelController *st = wself;
+        if (!st) return;
+        st.cookieExportTimer = nil;
+        [st exportCookiesToJar];
+    }];
+    self.cookieExportTimer.tolerance = 0.25;
+}
+
+- (void)exportCookiesToJar {
+    if (self.privateMode) return;
+    if (self.cookieImportDepth > 0) {
+        self.cookieExportPending = YES;
+        [self scheduleCookieExportToJar];
+        return;
+    }
+    if (self.cookieExportInFlight) {
+        self.cookieExportPending = YES;
+        return;
+    }
+    self.cookieExportInFlight = YES;
+    self.cookieExportPending = NO;
+
+    __weak CKBezelController *wself = self;
+    [self.store.httpCookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *wkCookies) {
+        CKBezelController *st = wself;
+        if (!st || st.privateMode) {
+            if (st) st.cookieExportInFlight = NO;
+            return;
+        }
+        double now = NSDate.date.timeIntervalSince1970;
+        NSMutableArray<NSDictionary *> *snapshot = [NSMutableArray arrayWithCapacity:wkCookies.count];
+        for (NSHTTPCookie *c in wkCookies) {
+            NSDictionary *d = CKDictFromHTTPCookie(c, now);
+            if (d) [snapshot addObject:d];
+        }
+        NSString *jarPath = CKJarPath();
+        dispatch_async(st.ioQueue, ^{
+            NSString *lockPath = nil;
+            BOOL didWrite = NO;
+            NSTimeInterval newMtime = 0;
+            NSUInteger mergedCount = 0;
+
+            if (CKAcquireCookieJarLock(jarPath, &lockPath)) {
+                @try {
+                    id raw = CKReadJSONFile(jarPath);
+                    NSArray *diskArr = nil;
+                    if ([raw isKindOfClass:NSArray.class]) {
+                        diskArr = raw;
+                    } else if ([raw isKindOfClass:NSDictionary.class] && [raw[@"cookies"] isKindOfClass:NSArray.class]) {
+                        diskArr = raw[@"cookies"];
+                    } else if (!raw && ![NSFileManager.defaultManager fileExistsAtPath:jarPath]) {
+                        diskArr = @[];
+                    }
+                    if (diskArr) {
+                        NSMutableArray<NSDictionary *> *merged = [NSMutableArray arrayWithCapacity:diskArr.count + snapshot.count];
+                        NSMutableDictionary<NSString *, NSNumber *> *indexByKey = [NSMutableDictionary dictionaryWithCapacity:diskArr.count];
+                        for (id item in diskArr) {
+                            if (![item isKindOfClass:NSDictionary.class]) continue;
+                            NSDictionary *d = (NSDictionary *)item;
+                            NSString *nm = d[@"name"], *dm = d[@"domain"], *pt = d[@"path"];
+                            if (![nm isKindOfClass:NSString.class] || ![dm isKindOfClass:NSString.class]) continue;
+                            NSString *k = CKCookieKey(nm, dm, [pt isKindOfClass:NSString.class] ? pt : @"/");
+                            indexByKey[k] = @(merged.count);
+                            [merged addObject:d];
+                        }
+                        BOOL changed = NO;
+                        for (NSDictionary *wk in snapshot) {
+                            NSString *k = CKCookieKey(wk[@"name"], wk[@"domain"], wk[@"path"]);
+                            NSNumber *idxNum = indexByKey[k];
+                            if (idxNum) {
+                                NSUInteger idx = idxNum.unsignedIntegerValue;
+                                NSDictionary *old = merged[idx];
+                                long long oldExp = [old[@"expires"] longLongValue];
+                                long long newExp = [wk[@"expires"] longLongValue];
+                                if (CKCookieDictEqual(old, wk) && llabs(oldExp - newExp) <= 1) {
+                                    continue;
+                                }
+                                merged[idx] = wk;
+                                changed = YES;
+                            } else {
+                                indexByKey[k] = @(merged.count);
+                                [merged addObject:wk];
+                                changed = YES;
+                            }
+                        }
+                        mergedCount = merged.count;
+                        if (changed) {
+                            CKWriteJSONFile(jarPath, merged);
+                            NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:jarPath error:nil];
+                            newMtime = [attrs.fileModificationDate timeIntervalSince1970];
+                            didWrite = YES;
+                        }
+                    }
+                } @finally {
+                    if (lockPath.length) unlink(lockPath.fileSystemRepresentation);
+                }
+            }
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                CKBezelController *mst = wself;
+                if (!mst) return;
+                if (didWrite) {
+                    mst.lastJarMtime = newMtime;
+                    mst.lastImportedJarMtime = newMtime;
+                    mst.bridgeState[@"cookieCount"] = @(mergedCount);
+                }
+                mst.cookieExportInFlight = NO;
+                if (mst.cookieExportPending) {
+                    mst.cookieExportPending = NO;
+                    [mst scheduleCookieExportToJar];
+                }
+            });
+        });
+    }];
 }
 
 - (void)pollBridgeStatusAsync:(void (^ _Nullable)(void))done {
@@ -2115,7 +2319,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
                     self.bridgeState[@"extensionPath"] = st[@"extension_path"];
                 }
             }
-            if (jarChanged) {
+            if (jarChanged && !self.cookieExportInFlight && mtime > self.lastJarMtime + 0.1) {
                 self.lastJarMtime = mtime;
                 [self importCookiesOverwriting:YES done:^{
                     [self emitPartialState:@{@"bridge": [self.bridgeState copy]}];
@@ -2134,6 +2338,7 @@ static BOOL CKCookieMatchesPriorityHost(NSString *domain, NSString *rootDom) {
         NSTimeInterval mtime = [attrs.fileModificationDate timeIntervalSince1970];
         if (mtime > self.lastJarMtime + 0.1) {
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (self.cookieExportInFlight || mtime <= self.lastJarMtime + 0.1) return;
                 self.lastJarMtime = mtime;
                 [self importCookiesOverwriting:NO done:^{
                     self.lastImportedJarMtime = mtime;
@@ -5797,6 +6002,12 @@ void bezel_app_shutdown(void) {
     if (gCtrl) {
         [gCtrl.bridgeTimer invalidate];
         gCtrl.bridgeTimer = nil;
+        [gCtrl.cookieExportTimer invalidate];
+        gCtrl.cookieExportTimer = nil;
+        if (gCtrl.cookieObserverRegistered) {
+            [gCtrl.store.httpCookieStore removeObserver:gCtrl];
+            gCtrl.cookieObserverRegistered = NO;
+        }
         [gCtrl.lifecycleTimer invalidate];
         gCtrl.lifecycleTimer = nil;
         if (gCtrl.memoryPressureSource) {

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.10 — 2026-12-30
+
+### Fixed
+- **Clackium Desktop -> headless cookie sync (macOS)**: Added `clackium cookies sync-desktop [--domain D]` to import cookies from Clackium.app's WebKit `binarycookies` store into the shared cookie jar, added Clackium Desktop as a read-only automatic fallback in `clackium bridge pull`/`sync` when Chrome is unavailable, and registered a debounced `WKHTTPCookieStoreObserver` in `Clackium.app` so logins completed in the desktop browser merge back into `cookies.json` without re-import loops.
+
 ## 0.7.9 — 2026-12-29
 
 ### Changed

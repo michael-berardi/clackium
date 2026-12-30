@@ -1029,7 +1029,13 @@ fn fetch_cookies(via: &str, cdp_url: &str, profile: &str, domain: &str) -> Resul
             Ok((cookies_from_array(&res["cookies"]), 0))
         }
         "profile" => parse_profile_reply(&unsafe { ck_chrome_read_profile_cookies(profile.to_string()) }),
-        _ => Err(format!("unknown --via '{}': use auto, extension, cdp or profile", via)),
+        "desktop" => {
+            let p = crate::cookies::default_desktop_binary_cookies_path()
+                .ok_or_else(|| "Clackium Desktop cookie store is only available on macOS".to_string())?;
+            let list = crate::cookies::read_desktop_binary_cookies(&p)?;
+            Ok((list, 0))
+        }
+        _ => Err(format!("unknown --via '{}': use auto, extension, cdp, profile or desktop", via)),
     }
 }
 
@@ -1058,7 +1064,11 @@ pub fn pull_cookies(via: &str, cdp_url: &str, profile: &str, domain: &str, exclu
 /// Like `pull_cookies`, also returning what the browser holds.
 fn pull_with_remote(via: &str, cdp_url: &str, profile: &str, domain: &str, exclude: &str, jar: &mut CookieJar) -> Result<(String, Vec<Cookie>), String> {
     let mut errors: Vec<String> = Vec::new();
-    for way in candidates(via, cdp_url, true) {
+    let mut ways = candidates(via, cdp_url, true);
+    if (via == "auto" || via.is_empty()) && crate::cookies::default_desktop_binary_cookies_path().is_some() {
+        ways.push("desktop".to_string());
+    }
+    for way in ways {
         match fetch_cookies(&way, cdp_url, profile, domain) {
             Ok(got) => {
                 let (list, skipped) = got;
@@ -1093,6 +1103,7 @@ fn send_cookies(way: &str, cdp_url: &str, list: &[Cookie]) -> Result<(i64, i64),
             Ok((list.len() as i64, 0))
         }
         "profile" => Err("a browser profile can only be read; push with the extension bridge or --cdp".to_string()),
+        "desktop" => Err("Clackium Desktop cookie store is read-only; Clackium.app automatically imports cookies.json".to_string()),
         _ => Err(format!("unknown --via '{}': use auto, extension or cdp", way)),
     }
 }
@@ -1152,8 +1163,12 @@ pub fn sync_cookies(via: &str, cdp_url: &str, profile: &str, domain: &str, exclu
         .map_err(|e| format!("sync: {}", e))?;
     let way = text(&pulled, "via");
     let mut out = json!({ "ok": true, "via": way.clone(), "pulled": pulled.clone() });
-    if way == "profile" {
-        out["push_skipped"] = json!("a browser profile can only be read");
+    if way == "profile" || way == "desktop" {
+        out["push_skipped"] = json!(if way == "desktop" {
+            "Clackium Desktop cookie store is read-only"
+        } else {
+            "a browser profile can only be read"
+        });
     } else {
         let wanted = select_cookies(&jar.cookies, domain, exclude);
         let to_push = delta(&remote, &wanted);
@@ -1317,6 +1332,13 @@ mod tests {
         assert_eq!(candidates("auto", "", true).join(","), "extension,profile");
         assert_eq!(candidates("auto", "http://127.0.0.1:1", false).join(","), "cdp,extension");
         assert_eq!(candidates("profile", "", true).join(","), "profile");
+    }
+
+    #[test]
+    fn desktop_backend_is_read_only() {
+        assert_eq!(candidates("desktop", "", true).join(","), "desktop");
+        let err = send_cookies("desktop", "", &[]).unwrap_err();
+        assert!(err.contains("read-only"));
     }
 
     #[test]

@@ -23,7 +23,7 @@ mod clackium_youtube;
 
 use serde_json::{json, Value};
 
-const VERSION: &str = "0.7.9";
+const VERSION: &str = "0.7.10";
 
 fn print_help() {
     println!("Clackium {} — fast native browser in Clack (desktop + headless QA/agent engine)", VERSION);
@@ -76,7 +76,7 @@ fn print_help() {
     println!("  mcp                        Start MCP server over stdio (--http HOST:PORT for Streamable HTTP)");
     println!("");
     println!("COOKIES & CHROME LOGIN BRIDGE:");
-    println!("  cookies list|get|set|clear|import|export");
+    println!("  cookies list|get|set|clear|import|export|sync-desktop");
     println!("  bridge status|install-host|extension-path|host|pull|push|sync   Bi-directional Chrome login/cookie bridge");
     println!("");
     println!("MAINTENANCE:");
@@ -722,8 +722,49 @@ fn cmd_cookies(args: &[String]) -> i32 {
             println!("{{\"ok\":true,\"imported\":{},\"total\":{}}}", merged, jar.cookies.len());
             0
         }
+        "sync-desktop" => {
+            let file = match get_flag_val(rest, "--file", "-f") {
+                Some(f) => f,
+                None => match cookies::default_desktop_binary_cookies_path() {
+                    Some(p) => p,
+                    None => {
+                        eprintln!("error: Clackium Desktop binarycookies path is only available on macOS (pass --file PATH)");
+                        return 1;
+                    }
+                },
+            };
+            let incoming = match cookies::read_desktop_binary_cookies(&file) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    return 1;
+                }
+            };
+            let domain = get_flag_val(rest, "--domain", "-d").unwrap_or_default();
+            let exclude = get_flag_val(rest, "--exclude", "").unwrap_or_default();
+            let mut filtered: Vec<cookies::Cookie> = Vec::new();
+            for c in &incoming {
+                if !domain.trim().is_empty() && !cookies::in_domains(&c.domain, &domain) {
+                    continue;
+                }
+                if cookies::in_domains(&c.domain, &exclude) {
+                    continue;
+                }
+                filtered.push(c.clone());
+            }
+            let fetched = incoming.len();
+            let merged = filtered.len();
+            if !filtered.is_empty() {
+                if let Err(e) = jar.save_merged(&jpath, &filtered) {
+                    eprintln!("error: {}", e);
+                    return 1;
+                }
+            }
+            println!("{{\"ok\":true,\"source\":\"desktop\",\"fetched\":{},\"merged\":{}}}", fetched, merged);
+            0
+        }
         _ => {
-            eprintln!("error: unknown cookies subcommand `{}` (expected list|get|set|clear|import|export)", sub);
+            eprintln!("error: unknown cookies subcommand `{}` (expected list|get|set|clear|import|export|sync-desktop)", sub);
             2
         }
     }
