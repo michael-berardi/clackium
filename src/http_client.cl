@@ -69,6 +69,243 @@ fn text(v: &Value, key: &str) -> String {
     }
 }
 
+
+/// Network address space for Private Network Access / SSRF protection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AddressSpace {
+    Loopback = 0,
+    Private = 1,
+    Public = 2,
+}
+
+impl AddressSpace {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AddressSpace::Loopback => "loopback",
+            AddressSpace::Private => "private",
+            AddressSpace::Public => "public",
+        }
+    }
+}
+
+fn parse_ipv4_part(part: &str) -> Option<u64> {
+    if part.is_empty() { return None; }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if hex.is_empty() { return None; }
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        if part.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return u64::from_str_radix(&part[1..], 8).ok();
+        }
+        return None;
+    }
+    if !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
+
+/// Parses standard and legacy WHATWG IPv4 forms (1-4 parts, decimal/octal/hex).
+fn parse_ipv4_u32(host: &str) -> Option<u32> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 { return None; }
+    let mut nums: Vec<u64> = Vec::with_capacity(parts.len());
+    for part in &parts {
+        nums.push(parse_ipv4_part(part)?);
+    }
+    for i in 0..nums.len() - 1 {
+        if nums[i] > 255 { return None; }
+    }
+    let last_max: u64 = 1u64 << (8 * (5 - nums.len()));
+    if *nums.last().unwrap() >= last_max { return None; }
+    let mut ip: u64 = *nums.last().unwrap();
+    for i in 0..nums.len() - 1 {
+        ip |= nums[i] << (8 * (3 - i));
+    }
+    Some(ip as u32)
+}
+
+fn classify_ipv4_u32(ip: u32) -> AddressSpace {
+    let a = ((ip >> 24) & 0xff) as u8;
+    let b = ((ip >> 16) & 0xff) as u8;
+    if a == 127 || a == 0 {
+        return AddressSpace::Loopback;
+    }
+    if a == 10
+        || (a == 172 && b >= 16 && b <= 31)
+        || (a == 192 && b == 168)
+        || (a == 169 && b == 254)
+        || (a == 100 && b >= 64 && b <= 127)
+        || a >= 224
+    {
+        return AddressSpace::Private;
+    }
+    AddressSpace::Public
+}
+
+fn parse_ipv6_groups(raw: &str) -> Option<[u16; 8]> {
+    let trimmed = raw.trim_start_matches('[').trim_end_matches(']');
+    let no_zone = match trimmed.split_once('%') {
+        Some((h, _)) => h,
+        None => trimmed,
+    };
+    let (head_str, tail_str, has_double) = match no_zone.split_once("::") {
+        Some((h, t)) => {
+            if t.contains("::") { return None; }
+            (h, t, true)
+        }
+        None => (no_zone, "", false),
+    };
+    let parse_side = |side: &str| -> Option<Vec<u16>> {
+        let mut out: Vec<u16> = Vec::new();
+        if side.is_empty() { return Some(out); }
+        let parts: Vec<&str> = side.split(':').collect();
+        for (idx, p) in parts.iter().enumerate() {
+            if p.contains('.') {
+                if idx + 1 != parts.len() { return None; }
+                let ip4 = parse_ipv4_u32(p)?;
+                out.push(((ip4 >> 16) & 0xffff) as u16);
+                out.push((ip4 & 0xffff) as u16);
+            } else {
+                if p.is_empty() || p.len() > 4 { return None; }
+                out.push(u16::from_str_radix(p, 16).ok()?);
+            }
+        }
+        Some(out)
+    };
+    let head = parse_side(head_str)?;
+    let tail = parse_side(tail_str)?;
+    if has_double {
+        if head.len() + tail.len() >= 8 { return None; }
+    } else if head.len() != 8 {
+        return None;
+    }
+    let mut groups = [0u16; 8];
+    for (i, v) in head.iter().enumerate() {
+        groups[i] = *v;
+    }
+    let tail_start = 8 - tail.len();
+    for (i, v) in tail.iter().enumerate() {
+        groups[tail_start + i] = *v;
+    }
+    Some(groups)
+}
+
+fn classify_ipv6(raw: &str) -> AddressSpace {
+    let Some(g) = parse_ipv6_groups(raw) else {
+        // Fail closed for malformed bracketed/IPv6 literals.
+        return AddressSpace::Private;
+    };
+    let first7_zero = g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 && g[6] == 0;
+    if first7_zero && (g[7] == 0 || g[7] == 1) {
+        return AddressSpace::Loopback;
+    }
+    // IPv4-mapped IPv6 (::ffff:0:0/96)
+    if g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0xffff {
+        let ip4 = ((g[6] as u32) << 16) | (g[7] as u32);
+        return classify_ipv4_u32(ip4);
+    }
+    // ULA fc00::/7, link-local fe80::/10, multicast ff00::/8
+    if (g[0] & 0xfe00) == 0xfc00 || (g[0] & 0xffc0) == 0xfe80 || (g[0] & 0xff00) == 0xff00 {
+        return AddressSpace::Private;
+    }
+    AddressSpace::Public
+}
+
+fn percent_decode_ascii_host(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() { return None; }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let val = ((hi << 4) | lo) as u8;
+            if val == 0 || !val.is_ascii() { return None; }
+            out.push(val);
+            i += 3;
+        } else {
+            if !bytes[i].is_ascii() { return None; }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+pub fn address_space_of_host(raw_host: &str) -> AddressSpace {
+    // Percent-decode and require pure ASCII so %31 / %6cocalhost / Unicode homoglyphs (e.g. ⓛocalhost)
+    // cannot bypass classification via downstream IDNA/NFKC normalization.
+    let Some(decoded) = percent_decode_ascii_host(raw_host.trim()) else {
+        return AddressSpace::Private;
+    };
+    let host = decoded.to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    if host.is_empty() {
+        return AddressSpace::Private;
+    }
+    if host.starts_with('[') || host.contains(':') {
+        return classify_ipv6(host);
+    }
+    if host == "localhost" || host.ends_with(".localhost") {
+        return AddressSpace::Loopback;
+    }
+    if let Some(ip4) = parse_ipv4_u32(host) {
+        return classify_ipv4_u32(ip4);
+    }
+    AddressSpace::Public
+}
+
+pub fn address_space_of_url(url: &str) -> AddressSpace {
+    match crate::cookies::parse_url(url) {
+        Some(u) => address_space_of_host(&u.host),
+        None => AddressSpace::Private,
+    }
+}
+
+pub fn private_network_allowed() -> bool {
+    match std::env::var("CLACKIUM_ALLOW_PRIVATE_NETWORK") {
+        Ok(v) => {
+            let low = v.trim().to_ascii_lowercase();
+            low == "1" || low == "true" || low == "yes"
+        }
+        Err(_) => false,
+    }
+}
+
+/// Returns an error message when `initiator_url` may not reach a more private `target_url`.
+pub fn private_network_refusal(target_url: &str, initiator_url: &str) -> Option<String> {
+    if private_network_allowed() {
+        return None;
+    }
+    let Some(target) = crate::cookies::parse_url(target_url) else {
+        return Some("private network access blocked: unparseable target URL".to_string());
+    };
+    if target.scheme != "http" && target.scheme != "https" {
+        return None;
+    }
+    let target_space = address_space_of_host(&target.host);
+    if target_space == AddressSpace::Public {
+        return None;
+    }
+    let initiator_space = if initiator_url.is_empty() {
+        AddressSpace::Public
+    } else {
+        address_space_of_url(initiator_url)
+    };
+    if target_space >= initiator_space {
+        return None;
+    }
+    Some(format!(
+        "private network access blocked: {} document may not reach {} address {} (set CLACKIUM_ALLOW_PRIVATE_NETWORK=1 to allow)",
+        initiator_space.as_str(),
+        target_space.as_str(),
+        target.host
+    ))
+}
+
 fn origin_of(url: &str) -> String {
     match crate::cookies::parse_url(url) {
         Some(u) => format!("{}://{}:{}", u.scheme, u.host, u.port),
@@ -181,8 +418,16 @@ pub fn fetch(url: &str, opts: &FetchOptions, jar: Option<&mut crate::cookies::Co
                 method = "GET".to_string();
                 body = String::new();
             }
+            let resolved_next = crate::html::resolve_url(&current, &next);
+            if let Some(reason) = private_network_refusal(&resolved_next, &current) {
+                let mut r = failure(&resolved_next, &reason);
+                r.status = status;
+                r.set_cookies = set_cookies;
+                r.elapsed_ms = elapsed;
+                return r;
+            }
             initiator = current.clone();
-            current = crate::html::resolve_url(&current, &next);
+            current = resolved_next;
             continue;
         }
         let mut headers: Vec<(String, String)> = Vec::new();
@@ -379,6 +624,9 @@ pub fn crawl(start_url: &str, opts: &CrawlOptions, jar: Option<&crate::cookies::
                         if opts.same_origin && origin_of(link) != origin {
                             continue;
                         }
+                        if private_network_refusal(link, &page.final_url).is_some() {
+                            continue;
+                        }
                         if !seen.contains(link) {
                             seen.insert(link.clone());
                             next.push(link.clone());
@@ -490,4 +738,44 @@ fn crawl_respects_base_href() {
     assert_eq!(v["pages_crawled"].as_u64(), Some(2));
     assert_eq!(v["pages"][0]["links"][0].as_str(), Some(expected.as_str()));
     assert_eq!(v["pages"][1]["final_url"].as_str(), Some(expected.as_str()));
+}
+
+
+#[test]
+fn private_network_address_spaces_and_redirects() {
+    assert_eq!(address_space_of_url("http://127.0.0.1:8080/a"), AddressSpace::Loopback);
+    assert_eq!(address_space_of_url("http://localhost./a"), AddressSpace::Loopback);
+    assert_eq!(address_space_of_url("http://app.localhost/a"), AddressSpace::Loopback);
+    assert_eq!(address_space_of_url("http://[::1]:9000/"), AddressSpace::Loopback);
+    assert_eq!(address_space_of_url("http://[::ffff:127.0.0.1]/"), AddressSpace::Loopback);
+    assert_eq!(address_space_of_url("http://[::ffff:7f00:1]/"), AddressSpace::Loopback);
+    assert_eq!(address_space_of_url("http://0x7f000001/"), AddressSpace::Loopback);
+    assert_eq!(address_space_of_url("http://2130706433/"), AddressSpace::Loopback);
+    assert_eq!(address_space_of_url("http://0177.0.0.1/"), AddressSpace::Loopback);
+
+    assert_eq!(address_space_of_url("http://169.254.169.254/latest/meta-data/"), AddressSpace::Private);
+    assert_eq!(address_space_of_url("http://10.0.0.5/"), AddressSpace::Private);
+    assert_eq!(address_space_of_url("http://172.16.0.1/"), AddressSpace::Private);
+    assert_eq!(address_space_of_url("http://192.168.1.1/"), AddressSpace::Private);
+    assert_eq!(address_space_of_url("http://100.64.0.1/"), AddressSpace::Private);
+    assert_eq!(address_space_of_url("http://[fe80::1]/"), AddressSpace::Private);
+    assert_eq!(address_space_of_url("http://[fd00::1]/"), AddressSpace::Private);
+    assert_eq!(address_space_of_url("http://[::ffff:169.254.169.254]/"), AddressSpace::Private);
+
+    assert_eq!(address_space_of_url("https://example.com/"), AddressSpace::Public);
+    assert_eq!(address_space_of_url("https://1.1.1.1/"), AddressSpace::Public);
+
+    // Public -> loopback / private is blocked; loopback -> loopback / public is allowed.
+    assert!(private_network_refusal("http://127.0.0.1:8787/", "https://example.com/").is_some());
+    assert!(private_network_refusal("http://169.254.169.254/latest/meta-data/", "https://example.com/").is_some());
+    assert!(private_network_refusal("http://127.0.0.1:8787/", "http://127.0.0.1:3000/").is_none());
+    assert!(private_network_refusal("https://example.com/", "http://127.0.0.1:3000/").is_none());
+    assert!(private_network_refusal("http://192.168.1.1/", "http://127.0.0.1:3000/").is_none());
+    assert!(private_network_refusal("http://127.0.0.1/", "http://192.168.1.1/").is_some());
+
+    // Percent-encoded, Unicode homoglyph, and unparseable targets must fail closed.
+    assert!(private_network_refusal("http://127.0.0.%31:8080/", "https://example.com/").is_some());
+    assert!(private_network_refusal("http://%6cocalhost:8080/", "https://example.com/").is_some());
+    assert!(private_network_refusal("http://\u{24db}ocalhost:8080/", "https://example.com/").is_some());
+    assert!(private_network_refusal("not-a-valid-url", "https://example.com/").is_some());
 }

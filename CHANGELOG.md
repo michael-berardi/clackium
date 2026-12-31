@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.0 — 2026-12-31
+
+### Added
+- **Private Network Access (SSRF) navigation & redirect guard**: HTTP(S) redirect hops and crawl links (all platforms) plus macOS headless WebKit main-frame and iframe navigations cannot cross from a public address space into a more private literal IP or hostname (`127/8`, `0/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`, `224+`, `::1`, `::`, `fc00::/7`, `fe80::/10`, `ff00::/8`, IPv4-mapped IPv6, legacy octal/hex/integer IPv4, percent-encoded/non-ASCII hosts, and `localhost` / `*.localhost`) unless `CLACKIUM_ALLOW_PRIVATE_NETWORK=1` or `--allow-private-network` is set. Direct local QA on loopback/private hosts and operator history traversal remain unaffected. (DNS-resolved private IPs behind public hostnames and subresource fetches are not intercepted.)
+- **Playwright-compatible `storageState` & CDP `DOMStorage`**: Full cookies + per-origin `localStorage` save/restore with pre-navigation document-start hydration across MCP (`storage_state_get`, `storage_state_set`), CLI sessions (`clackium session state-save` / `state-load`), and CDP (`DOMStorage.*`, `Storage.getStorageState`, `Storage.setStorageState`), with strict control-character validation, cookie/origin caps, and `0600` private file writes.
+- **WebMCP (`navigator.modelContext` & declarative `<form toolname>`)**: Automatic document-start `navigator.modelContext` support plus declarative `<form toolname="..." tooldescription="...">` JSON Schema discovery and bounded tool invocation via CLI (`clackium tools <URL>`, `clackium session tools`, `clackium session call-tool`), MCP (`page_tools`, `page_tool_call`), and CDP (`WebMCP.enable`, `WebMCP.disable`, `WebMCP.listTools`, `WebMCP.invokeTool`).
+- **Playwright & Puppeteer CDP upgrades**:
+  - Isolated per-`BrowserContext` in-memory cookie jars shared across sibling targets within the same context (routed by `browserContextId` for `Storage.*`/`Network.*` calls without touching the disk cookie jar) and tracked `Target.getBrowserContexts` / `Target.disposeBrowserContext` (emitting `detachedFromTarget` before `targetDestroyed`).
+  - Real `Page.setDocumentContent`, `Page.getResourceTree`, `Page.captureScreenshot` `clip`, `Page.printToPDF` (`landscape`, `paperWidth`, `paperHeight`), and `Page.startScreencast` / `stopScreencast` / `screencastFrameAck`.
+  - Real `DOM.describeNode`, `DOM.resolveNode`, `DOM.requestNode`, `DOM.getAttributes`, `DOM.getBoxModel`, `DOM.getContentQuads`, `DOM.getNodeForLocation`, `DOM.focus`, and `DOM.scrollIntoViewIfNeeded`.
+  - `Emulation.setEmulatedMedia` with native macOS `WKWebView.mediaType` (`@media print`/`screen`) and `NSAppearance` (`prefers-color-scheme`), plus compound-query `matchMedia` emulation for `prefers-reduced-motion`, `forced-colors`, and `prefers-contrast` (preserving media when updating features alone).
+  - Protocol compatibility improvements: `Page.navigate` returns `isDownload: false`, `Target.closeTarget` emits `Target.detachedFromTarget` before `Target.targetDestroyed`, `/json/list` includes `devtoolsFrontendUrl`, and CDP WebSocket upgrades accept `devtools://devtools` for `chrome://inspect`.
+
 ## 0.7.10 — 2026-12-30
 
 ### Fixed

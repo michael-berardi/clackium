@@ -1,6 +1,6 @@
 [package]
 name = "clackium-headless"
-version = "0.7.10"
+version = "0.8.0"
 description = "Fast native headless web browser in Clack for QA testing, scraping, CDP/WebDriver/MCP automation, and Chrome cookie bridging."
 license = "Apache-2.0"
 repository = "https://github.com/michael-berardi/clackium"

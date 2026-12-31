@@ -182,10 +182,15 @@ fn same_secret(a: &str, b: &str) -> bool {
 pub fn authorize(cfg: &ServerConfig, req: &HttpRequest) -> Result<(), HttpReply> {
     let origin = req.header("origin");
     if !origin.is_empty() {
-        let rest = match origin.split_once("://") { Some((_, r)) => r.to_string(), None => String::new() };
-        // Another port on this machine is another origin.
-        if !is_loopback_host(rest.as_str()) || rest.to_lowercase() != req.header("host").to_lowercase() {
-            return Err(error_reply(403, "cross-origin requests are refused"));
+        let is_devtools_cdp = cfg.cdp
+            && req.path.starts_with("/devtools/")
+            && origin.to_lowercase() == "devtools://devtools";
+        if !is_devtools_cdp {
+            let rest = match origin.split_once("://") { Some((_, r)) => r.to_string(), None => String::new() };
+            // Another port on this machine is another origin.
+            if !is_loopback_host(rest.as_str()) || rest.to_lowercase() != req.header("host").to_lowercase() {
+                return Err(error_reply(403, "cross-origin requests are refused"));
+            }
         }
     }
     if cfg.token.is_empty() {
@@ -647,4 +652,34 @@ fn origin_must_match_host_including_port() {
     assert!(authorize(&open, &other).is_err());
     let same = parse_request_head("GET /health HTTP/1.1\r\nHost: localhost:9222\r\nOrigin: http://localhost:9222\r\n\r\n").unwrap();
     assert!(authorize(&open, &same).is_ok());
+}
+
+
+#[test]
+fn devtools_origin_allowed_only_on_cdp_devtools_path() {
+    let mut cfg = test_config("");
+    cfg.cdp = true;
+    let ok_req = HttpRequest {
+        method: "GET".to_string(),
+        path: "/devtools/page/T1".to_string(),
+        query: String::new(),
+        headers: vec![
+            ("host".to_string(), "127.0.0.1:9222".to_string()),
+            ("origin".to_string(), "devtools://devtools".to_string()),
+        ],
+        body: String::new(),
+    };
+    assert!(authorize(&cfg, &ok_req).is_ok());
+
+    let bad_path = HttpRequest { path: "/v1/eval".to_string(), ..ok_req.clone() };
+    assert!(authorize(&cfg, &bad_path).is_err());
+
+    let bad_origin = HttpRequest {
+        headers: vec![
+            ("host".to_string(), "127.0.0.1:9222".to_string()),
+            ("origin".to_string(), "https://evil.example".to_string()),
+        ],
+        ..ok_req
+    };
+    assert!(authorize(&cfg, &bad_origin).is_err());
 }

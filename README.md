@@ -1,25 +1,25 @@
 # Clackium
 
-A minimalist native macOS browser and headless agent engine — together in 3.3 MB.
+A minimalist native macOS browser and headless agent engine — together in 3.7 MB.
 
-**450× smaller than Chrome** (3.3 MB vs. 1.5 GB). **1.9× faster cold screenshots** (330 ms vs. 633 ms) using **54% less RAM** (30.1 MiB vs. 64.7 MiB), with ads and trackers already gone. **~3,100 pages/sec** pure-Clack crawling. Native macOS and Windows desktop apps with zero Chromium.
+**405× smaller than Chrome** (3.7 MB vs. 1.5 GB). **37 ms warm screenshots** and **317 ms cold screenshots** (vs. 372 ms) using **31% less RAM** (44.1 MiB vs. 64.1 MiB), with ads and trackers already gone. **~2,400 pages/sec** pure-Clack crawling. Native macOS and Windows desktop apps with zero Chromium.
 
 [Website](https://paretocybernetics.com/projects/clackium/) · [Benchmarks](docs/BENCHMARKS.md) · [Architecture](docs/ARCHITECTURE.md) · [Chrome Bridge](docs/CHROME_BRIDGE.md) · [CDP & WebDriver](docs/CDP.md) · [MCP Tools](docs/MCP.md) · [Releases](https://github.com/michael-berardi/clackium/releases)
 
-Automated QA, site crawls, and AI agents normally burn 1.5 GB of disk and hundreds of megabytes of RAM on headless Chrome — and still cannot access your signed-in sessions. Clackium replaces both with a **1.5 MB Liquid Glass desktop browser** powered by [Bezel](https://github.com/michael-berardi/bezel) and a **1.8 MB headless binary** written in [Clack](https://github.com/michael-berardi/clack), combining offscreen native WebKit rendering with a pure-Clack HTML5/CSS4 extraction engine.
+Automated QA, site crawls, and AI agents normally burn 1.5 GB of disk and hundreds of megabytes of RAM on headless Chrome — and still cannot access your signed-in sessions. Clackium replaces both with a **1.7 MB Liquid Glass desktop browser** powered by [Bezel](https://github.com/michael-berardi/bezel) and a **2.0 MB headless binary** written in [Clack](https://github.com/michael-berardi/clack), combining offscreen native WebKit rendering with a pure-Clack HTML5/CSS4 extraction engine.
 
 ## Benchmarks: Clackium vs. Stock Headless Chrome
 
-Measured on Apple silicon (December 28, 2026) via `bench/run_bench.sh` against stock Google Chrome (`--headless=new`, local fixtures, median of three rounds of 5 runs):
+Measured on Apple silicon (December 31, 2026) via `bench/run_bench.sh` against stock Google Chrome (`--headless=new`, local fixtures, median of three rounds of 5 runs):
 
-| Workload | Clackium 0.6.0 | Headless Chrome | Advantage |
+| Workload | Clackium 0.8.0 | Headless Chrome | Advantage |
 |---|---:|---:|---:|
-| Size on disk | **3.3 MB** (1.8 MB CLI + 1.5 MB UI) | 1.5 GB | **450× smaller** |
-| Cold 1280×720 PNG (JS on) | **330 ms** (30.1 MiB) | 633 ms (64.7 MiB) | **1.9× faster, 54% less RAM** |
-| Single-page HTML (JS on) | **327 ms** (28.9 MiB) | 394 ms (59.1 MiB) | **1.2× faster, 51% less RAM** |
-| Warm session screenshot | **178 ms** | — | Persistent offscreen session |
-| Fast Markdown (no JS) | **22 ms** (7.7 MiB) | — | Pure-Clack HTML5/CSS4 |
-| 200-page crawl (8 workers) | **63 ms** (11.9 MiB) | — | ~3,100 pages/sec |
+| Size on disk | **3.7 MB** (2.0 MB CLI + 1.7 MB UI) | 1.5 GB | **405× smaller** |
+| Cold 1280×720 PNG (JS on) | **317 ms** (44.1 MiB) | 372 ms (64.1 MiB) | **1.2× faster, 31% less RAM** |
+| Single-page HTML (JS on) | **301 ms** (43.4 MiB) | 325 ms (58.2 MiB) | **1.1× faster, 25% less RAM** |
+| Warm session screenshot | **37 ms** | — | Persistent offscreen session |
+| Fast Markdown (no JS) | **37 ms** (24.6 MiB) | — | Pure-Clack HTML5/CSS4 |
+| 200-page crawl (8 workers) | **83 ms** (38.0 MiB) | — | ~2,400 pages/sec |
 
 [Full benchmarks and reproduction script](docs/BENCHMARKS.md)
 
@@ -31,7 +31,7 @@ Measured on Apple silicon (December 28, 2026) via `bench/run_bench.sh` against s
 - **Silent sound testing:** Headless pages never reach your speakers, yet `clackium session audio --seconds 3 -o out.wav` records what a game or app plays through Web Audio and reports its level.
 - **Zero-window headless QA and WCAG audits:** Capture mobile (`375px`) and desktop (`1920px`) full-page screenshots and run accessibility audits completely offscreen — zero windows ever pop onto your display.
 - **Bi-directional Chrome login bridge:** Reuse signed-in sessions from Chrome on demand for authenticated QA and agent workflows. [Chrome Bridge guide](docs/CHROME_BRIDGE.md)
-- **Drop-in Playwright, Selenium, and MCP support:** Expose CDP and WebDriver with `clackium serve`, or attach directly to coding agents via `clackium mcp`.
+- **Drop-in Playwright, Puppeteer, WebDriver, MCP, and WebMCP support:** Expose isolated-context CDP (`DOM`, `DOMStorage`, `Emulation`, `Screencast`, `WebMCP`; screenshot `clip` and custom PDF paper sizes on macOS) and WebDriver with `clackium serve`, save/load Playwright `storageState` (cookies + `localStorage`), discover page `navigator.modelContext` tools via `clackium tools`, or attach directly to coding agents via `clackium mcp` — with Private Network Access redirect/navigation protection enabled by default.
 
 ## Install
 

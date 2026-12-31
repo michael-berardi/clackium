@@ -7,6 +7,8 @@ mod html;
 mod css;
 mod extract;
 mod cookies;
+mod storage_state;
+mod webmcp;
 mod http_client;
 mod ws;
 mod render;
@@ -23,7 +25,7 @@ mod clackium_youtube;
 
 use serde_json::{json, Value};
 
-const VERSION: &str = "0.7.10";
+const VERSION: &str = "0.8.0";
 
 fn print_help() {
     println!("Clackium {} — fast native browser in Clack (desktop + headless QA/agent engine)", VERSION);
@@ -53,6 +55,7 @@ fn print_help() {
     println!("  eval <URL> --script <JS>   Evaluate JavaScript on page (--jsc for lightweight JSC-only)");
     println!("  snapshot <URL>             Live accessibility tree with @e1..@eN refs (--js)");
     println!("  audit <URL>                QA + WCAG 2.1 AA accessibility & responsive audit (--mobile, --wide)");
+    println!("  tools <URL>                Discover WebMCP tools (navigator.modelContext & <form toolname>) on a page");
     println!("  run <URL> --actions JSON   Run an array of click/fill/type/select/check/hover/press/scroll/wait steps; -o saves a final screenshot");
     println!("  hover                      Simulates JS pointer/mouse events; does not activate CSS :hover");
     if cfg!(target_os = "macos") {
@@ -133,14 +136,14 @@ fn has_flag(args: &[String], long: &str, short: &str) -> bool {
 
 fn takes_value(a: &str) -> bool {
     let value_flags = [
-        "-o", "-e", "-s", "-n", "-d", "-c", "-v", "-p", "-f", "-b",
+        "-o", "-e", "-s", "-n", "-d", "-c", "-v", "-p", "-f", "-b", "-a",
         "--output", "--spec", "--script", "--width", "--height", "--dpr",
         "--selector", "--format", "--quality", "--wait-until", "--wait-ms",
         "--wait-selector", "--timeout", "--user-agent", "--cookies", "--jar",
         "--host", "--port", "--token", "--session", "--via", "--cdp-url",
         "--profile", "--domain", "--exclude", "--extension-id", "--browser",
         "--max-pages", "--depth", "--concurrency", "--actions", "--http",
-        "--name", "--value", "--path", "--file", "--input", "--seconds",
+        "--name", "--value", "--path", "--file", "--input", "--seconds", "--args",
     ];
     value_flags.contains(&a)
 }
@@ -997,6 +1000,31 @@ fn cmd_session(args: &[String]) -> i32 {
             if let Some(p) = get_flag_val(rest, "--output", "-o") { cmd["path"] = json!(p); }
             cmd
         }
+        "state-save" => json!({
+            "op": "storage_state_get",
+            "path": get_flag_val(rest, "--output", "-o").or_else(|| first_positional(rest)).unwrap_or_default()
+        }),
+        "state-load" => json!({
+            "op": "storage_state_set",
+            "path": first_positional(rest).unwrap_or_default()
+        }),
+        "tools" => json!({"op": "page_tools"}),
+        "call-tool" => {
+            let name = first_positional(rest).unwrap_or_default();
+            let raw_args = get_flag_val(rest, "--args", "-a").unwrap_or_else(|| "{}".to_string());
+            let parsed_args: Value = match serde_json::from_str(&raw_args) {
+                Ok(v) if v.is_object() => v,
+                Ok(_) => {
+                    eprintln!("error: --args must be a JSON object");
+                    return 2;
+                }
+                Err(e) => {
+                    eprintln!("error: invalid --args JSON: {}", e);
+                    return 2;
+                }
+            };
+            json!({"op": "page_tool_call", "name": name, "arguments": parsed_args})
+        }
         "stop" | "close" => json!({"op": "stop"}),
         _ => json!({"op": sub}),
     };
@@ -1050,6 +1078,47 @@ fn cmd_mcp(args: &[String]) -> i32 {
         return mcp::run_mcp_http(&host, port, &jpath);
     }
     mcp::run_mcp_stdio(&jpath)
+}
+
+fn cmd_tools(args: &[String]) -> i32 {
+    let Some(raw_url) = first_positional(args) else {
+        eprintln!("usage: clackium tools <URL>");
+        return 2;
+    };
+    let url = normalize_url(&raw_url);
+    if !mcp::url_allowed(&url) {
+        eprintln!("error: unsupported URL scheme: {}", url);
+        return 1;
+    }
+    let jpath = jar_path_from_args(args);
+    let mut b = mcp::new_browser(&jpath);
+    b.adblock = wants_adblock(args, true);
+    let nav_args = json!({
+        "url": url,
+        "wait_until": get_flag_val(args, "--wait-until", "").unwrap_or_default(),
+        "wait_ms": get_flag_val(args, "--wait-ms", "").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0)
+    });
+    if let Err(e) = mcp::call_tool(&mut b, "navigate", &nav_args) {
+        b.close();
+        eprintln!("error: {}", e);
+        return 1;
+    }
+    let res = mcp::call_tool(&mut b, "page_tools", &json!({}));
+    b.close();
+    match res {
+        Ok(out) => {
+            if let Ok(v) = serde_json::from_str::<Value>(&out.text) {
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or(out.text));
+            } else {
+                println!("{}", out.text);
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            1
+        }
+    }
 }
 
 fn cmd_doctor() -> i32 {
@@ -1108,6 +1177,10 @@ fn main() {
             std::env::set_var("CLACKIUM_SOUND", "1");
             return false;
         }
+        if options && a == "--allow-private-network" {
+            std::env::set_var("CLACKIUM_ALLOW_PRIVATE_NETWORK", "1");
+            return false;
+        }
         skip = options && takes_value(a);
         true
     });
@@ -1151,6 +1224,7 @@ fn main() {
         "fetch" | "html" | "markdown" | "text" | "links" | "meta" | "tables" | "extract" => cmd_extract_family(cmd, rest),
         "screenshot" | "pdf" | "eval" | "snapshot" | "audit" | "run" => cmd_render_family(cmd, rest),
         "crawl" => cmd_crawl(rest),
+        "tools" => cmd_tools(rest),
         "cookies" => cmd_cookies(rest),
         "bridge" => cmd_bridge(rest),
         "webapp" | "webapps" => webapp::run_webapp_cli(rest),

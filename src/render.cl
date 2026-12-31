@@ -198,3 +198,90 @@ fn audit_skip_link_i18n() {
         "<!doctype html><html lang='en'><title>Home</title><a href='#missing'>Skip to content</a><main><h1>Hi</h1></main></html>"
     ));
 }
+
+
+#[test]
+fn public_document_cannot_navigate_to_loopback_unless_allowed() {
+    if !is_available() || !cfg!(target_os = "macos") { return; }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = format!("http://127.0.0.1:{}/secret", port);
+    let handle = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let body = "<!doctype html><title>Secret</title><body>secret-ok</body>";
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    // Public base URL trying to navigate to loopback must be blocked by default.
+    let blocked_html = format!("<!doctype html><script>location.href='{}';</script>", target);
+    let res = navigate_and_run(&serde_json::json!({
+        "url": "https://public.example.test/",
+        "html": blocked_html,
+        "timeout_ms": 3000
+    }));
+    assert!(res.is_err(), "expected public->loopback redirect to be blocked");
+    let err = res.unwrap_err();
+    assert!(err.contains("private network"), "unexpected error: {}", err);
+
+    // Same redirect succeeds when allow_private_network is explicitly enabled.
+    let allowed = navigate_and_run(&serde_json::json!({
+        "url": "https://public.example.test/",
+        "html": format!("<!doctype html><script>location.href='{}';</script>", target),
+        "allow_private_network": true,
+        "want_html": true,
+        "timeout_ms": 3000
+    })).unwrap();
+    assert!(allowed["html"].as_str().unwrap_or("").contains("secret-ok"));
+    let _ = handle.join();
+}
+
+
+#[test]
+fn operator_history_back_from_public_to_loopback_succeeds() {
+    if !is_available() || !cfg!(target_os = "macos") { return; }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let local1 = format!("http://127.0.0.1:{}/page1", port);
+    let local2 = format!("http://127.0.0.1:{}/page2", port);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = stop.clone();
+    let handle = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Ok((mut s, _)) = listener.accept() {
+                if stop_srv.load(std::sync::atomic::Ordering::SeqCst) { break; }
+                std::thread::spawn(move || {
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("/page2") {
+                        "<!doctype html><title>P2</title><body>p2</body>"
+                    } else {
+                        "<!doctype html><title>P1</title><body>p1</body>"
+                    };
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = s.write_all(resp.as_bytes());
+                });
+            }
+        }
+    });
+    let sid = session_open(&serde_json::json!({"width": 800, "height": 600})).unwrap();
+    assert_eq!(session_cmd(sid, &serde_json::json!({"url": local1})).unwrap()["ok"].as_bool(), Some(true));
+    assert_eq!(session_cmd(sid, &serde_json::json!({"url": local2})).unwrap()["ok"].as_bool(), Some(true));
+    // Now enter Public navSpace (like navigating onto a public origin) while backItem is 127.0.0.1/page1.
+    assert_eq!(session_cmd(sid, &serde_json::json!({"url": "https://public.example.test/", "html": "<!doctype html><title>Pub</title><body>pub</body>"})).unwrap()["ok"].as_bool(), Some(true));
+    // Operator-initiated history back must reset navSpace from the history item and reach 127.0.0.1/page1.
+    let r3 = session_cmd(sid, &serde_json::json!({"navigation": "back"})).unwrap();
+    assert_eq!(r3["ok"].as_bool(), Some(true), "back failed: {:?}", r3);
+    assert!(r3["url"].as_str().unwrap_or("").contains("/page1"), "unexpected back url: {:?}", r3);
+    session_close(sid);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = std::net::TcpStream::connect(format!("127.0.0.1:{}", port));
+    let _ = handle.join();
+}

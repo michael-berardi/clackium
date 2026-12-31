@@ -2,6 +2,7 @@
  * process never gets a Dock icon and never takes focus. TLS uses system defaults. */
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
+#include <arpa/inet.h>
 #import <JavaScriptCore/JavaScriptCore.h>
 #import <ImageIO/ImageIO.h>
 #import <Security/Security.h>
@@ -136,13 +137,82 @@ static void CKSleep(double ms) {
 @property (nonatomic, assign) NSUInteger navGeneration;
 @property (nonatomic, copy) NSString *navError;
 @property (nonatomic, assign) BOOL navDone;
-@property (nonatomic, assign) BOOL navCommitted, navSalvaged, allowFileNav;
+@property (nonatomic, assign) BOOL navCommitted, navSalvaged, allowFileNav, allowPrivateNetwork;
+@property (nonatomic, assign) NSInteger navSpace;
 @property (nonatomic, assign) BOOL persistent, parked, userPausedMedia;
 @property (nonatomic, strong) WKUserScript *shield;
 @property (nonatomic, assign) long long shieldHits;
 @property (nonatomic, assign) NSInteger status;
 @property (nonatomic, assign) double width, height, dpr, timeoutMs;
 @end
+
+enum { CKAddrLoopback = 0, CKAddrPrivate = 1, CKAddrPublic = 2 };
+
+static NSInteger CKClassifyIPv4(uint32_t ip) {
+    uint8_t a = (uint8_t)((ip >> 24) & 0xff);
+    uint8_t b = (uint8_t)((ip >> 16) & 0xff);
+    if (a == 127 || a == 0) return CKAddrLoopback;
+    if (a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168) ||
+        (a == 169 && b == 254) || (a == 100 && b >= 64 && b <= 127) || a >= 224) {
+        return CKAddrPrivate;
+    }
+    return CKAddrPublic;
+}
+
+static NSInteger CKAddressSpaceForURL(NSURL *u) {
+    NSString *rawHost = u.host ?: @"";
+    NSString *decoded = [rawHost stringByRemovingPercentEncoding];
+    if (!decoded) return CKAddrPrivate;
+    const char *rawBytes = decoded.UTF8String;
+    if (!rawBytes || !*rawBytes) return CKAddrPrivate;
+    for (const unsigned char *q = (const unsigned char *)rawBytes; *q; q++) {
+        if (*q >= 0x80 || *q < 0x20) return CKAddrPrivate;
+    }
+    NSString *host = decoded.lowercaseString;
+    while ([host hasSuffix:@"."]) host = [host substringToIndex:host.length - 1];
+    if (!host.length) return CKAddrPrivate;
+    if ([host isEqualToString:@"localhost"] || [host hasSuffix:@".localhost"]) return CKAddrLoopback;
+    NSString *clean = host;
+    if ([clean hasPrefix:@"["] && [clean hasSuffix:@"]"] && clean.length > 2) {
+        clean = [clean substringWithRange:NSMakeRange(1, clean.length - 2)];
+    }
+    NSRange pct = [clean rangeOfString:@"%"];
+    if (pct.location != NSNotFound) clean = [clean substringToIndex:pct.location];
+    const char *cs = clean.UTF8String;
+    if (!cs) return CKAddrPrivate;
+    struct in_addr a4;
+    if (inet_pton(AF_INET, cs, &a4) == 1) {
+        return CKClassifyIPv4(ntohl(a4.s_addr));
+    }
+    struct in6_addr a6;
+    if (inet_pton(AF_INET6, cs, &a6) == 1) {
+        const uint8_t *b = a6.s6_addr;
+        BOOL z15 = YES;
+        for (int i = 0; i < 15; i++) if (b[i] != 0) { z15 = NO; break; }
+        if (z15 && (b[15] == 0 || b[15] == 1)) return CKAddrLoopback;
+        BOOL mapped = YES;
+        for (int i = 0; i < 10; i++) if (b[i] != 0) { mapped = NO; break; }
+        if (mapped && b[10] == 0xff && b[11] == 0xff) {
+            uint32_t ip4 = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) | ((uint32_t)b[14] << 8) | (uint32_t)b[15];
+            return CKClassifyIPv4(ip4);
+        }
+        uint16_t g0 = ((uint16_t)b[0] << 8) | (uint16_t)b[1];
+        if ((g0 & 0xfe00) == 0xfc00 || (g0 & 0xffc0) == 0xfe80 || (g0 & 0xff00) == 0xff00) return CKAddrPrivate;
+        return CKAddrPublic;
+    }
+    // Catch legacy numeric IPv4 (e.g. 0x7f000001, 2130706433, 0177.0.0.1) via inet_aton.
+    if (inet_aton(cs, &a4) == 1) {
+        return CKClassifyIPv4(ntohl(a4.s_addr));
+    }
+    return CKAddrPublic;
+}
+
+static BOOL CKPrivateNetworkAllowed(NSDictionary *req) {
+    if (req && CKFlag(req, @"allow_private_network", NO)) return YES;
+    const char *env = getenv("CLACKIUM_ALLOW_PRIVATE_NETWORK");
+    if (!env || !*env) return NO;
+    return (!strcmp(env, "1") || !strcasecmp(env, "true") || !strcasecmp(env, "yes"));
+}
 
 /* Anchor jumps may go through policy without any provisional load callbacks. */
 static BOOL CKFragmentOnly(NSURL *from, NSURL *to) {
@@ -231,8 +301,22 @@ static NSString *CKLogURL(NSURL *url) {
         decide(WKNavigationActionPolicyCancel);
         return;
     }
-    if (a.targetFrame.isMainFrame && ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])) {
-        self.allowFileNav = NO;
+    if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"]) {
+        NSInteger targetSpace = CKAddressSpaceForURL(u);
+        if (!self.allowPrivateNetwork && targetSpace < self.navSpace) {
+            if (a.targetFrame.isMainFrame) {
+                self.navGeneration++;
+                self.navError = [NSString stringWithFormat:@"private network navigation blocked: %@ (set CLACKIUM_ALLOW_PRIVATE_NETWORK=1 to allow)", u.host ?: @""];
+                self.navDone = YES;
+                CKWake();
+            }
+            decide(WKNavigationActionPolicyCancel);
+            return;
+        }
+        if (a.targetFrame.isMainFrame) {
+            self.allowFileNav = NO;
+            if (targetSpace > self.navSpace) self.navSpace = targetSpace;
+        }
     }
     if (a.targetFrame.isMainFrame && !CKFragmentOnly(w.URL, u)) {
         self.previousRequest = self.documentRequest;
@@ -792,7 +876,17 @@ static NSString *CKNavigate(CKSession *s, NSDictionary *req, NSDate *deadline) {
     s.navDone = NO;
     s.navCommitted = NO;
     s.navError = nil;
+    s.allowPrivateNetwork = CKPrivateNetworkAllowed(req);
     if (!op.length) s.allowFileNav = u.fileURL;
+    {
+        NSURL *spaceURL = refresh ? (s.web.URL ?: u) : u;
+        NSString *ns = spaceURL.scheme.lowercaseString ?: @"";
+        if ([ns isEqualToString:@"http"] || [ns isEqualToString:@"https"]) {
+            s.navSpace = CKAddressSpaceForURL(spaceURL);
+        } else {
+            s.navSpace = CKAddrLoopback;
+        }
+    }
     if (item) {
         s.pending = [s.web goToBackForwardListItem:item];
     } else if (refresh) {
@@ -1049,14 +1143,15 @@ static NSString *CKWriteCGImageAtomically(CGImageRef cg, NSString *path, BOOL jp
 
 /* Snapshot `rect` (view points) returning a retained CGImageRef at exactly rect * dpr pixels.
  * Uses Metal box downscale when downscaling snapshots >= 1,000,000 source pixels, with CPU fallback. */
-static CGImageRef CKCaptureCGImage(CKSession *s, NSRect rect, NSDate *deadline, NSString **err) CF_RETURNS_RETAINED {
+static CGImageRef CKCaptureCGImageScaled(CKSession *s, NSRect rect, double extraScale, NSDate *deadline, NSString **err) CF_RETURNS_RETAINED {
     @autoreleasepool {
         NSImage *image = CKSnapshotImage(s, rect, deadline, err);
         CGImageRef cg = image ? [image CGImageForProposedRect:NULL context:nil hints:nil] : NULL;
         if (!cg) { if (err && !*err) *err = @"no image"; return NULL; }
 
-        size_t w = (size_t)MAX(1LL, llround(rect.size.width * s.dpr));
-        size_t h = (size_t)MAX(1LL, llround(rect.size.height * s.dpr));
+        double scale = s.dpr * (extraScale > 0.0 ? extraScale : 1.0);
+        size_t w = (size_t)MAX(1LL, llround(rect.size.width * scale));
+        size_t h = (size_t)MAX(1LL, llround(rect.size.height * scale));
         size_t srcW = CGImageGetWidth(cg), srcH = CGImageGetHeight(cg);
         if (srcW == w && srcH == h) {
             return CGImageRetain(cg);
@@ -1078,7 +1173,90 @@ static CGImageRef CKCaptureCGImage(CKSession *s, NSRect rect, NSDate *deadline, 
     }
 }
 
+static CGImageRef CKCaptureCGImage(CKSession *s, NSRect rect, NSDate *deadline, NSString **err) CF_RETURNS_RETAINED {
+    return CKCaptureCGImageScaled(s, rect, 1.0, deadline, err);
+}
+
 static void CKWaitForImages(CKSession *s, double cap, NSDate *deadline);
+static CGImageRef CKTiledClipCGImage(CKSession *s, double cx, double cy, double cw, double ch, double clipScale, double viewH, NSDate *deadline, NSString **err) CF_RETURNS_RETAINED {
+    double scale = s.dpr * (clipScale > 0.0 ? clipScale : 1.0);
+    if (ch > CKMaxTiledPagePoints || cw > CKMaxPagePoints) {
+        if (err) *err = @"clip rect exceeds max page dimensions";
+        return NULL;
+    }
+    double totalPx = (cw * scale) * (ch * scale);
+    if (totalPx > (double)CKMaxFullPagePixels) {
+        if (err) *err = @"clip rect exceeds max pixel budget";
+        return NULL;
+    }
+    size_t totalW = (size_t)MAX(1LL, llround(cw * scale));
+    size_t totalH = (size_t)MAX(1LL, llround(ch * scale));
+    CGColorSpaceRef cs = CKCaptureColorSpace();
+    CGBitmapInfo bi = (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big;
+    CGContextRef ctx = CGBitmapContextCreate(NULL, totalW, totalH, 8, totalW * 4, cs, bi);
+    if (!ctx) {
+        if (err) *err = @"clip bitmap allocation failed";
+        return NULL;
+    }
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    double offY = 0.0;
+    int iter = 0;
+    while (offY + 0.5 < ch && iter++ < 64 && deadline.timeIntervalSinceNow > 0) {
+        BOOL tileFailed = NO;
+        @autoreleasepool {
+            double docY = cy + offY;
+            CKEval(s, [NSString stringWithFormat:@"scrollTo({left: %f, top: %f, behavior: 'instant'})", cx, docY], deadline, NULL);
+            CKSleep(35);
+            if (offY > 0.0) CKWaitForImages(s, 1.5, deadline);
+            NSDictionary *actual = CKEval(s, @"({x: scrollX, y: scrollY})", deadline, NULL);
+            double actualX = [actual isKindOfClass:[NSDictionary class]] ? CKNum(actual, @"x", 0.0) : 0.0;
+            double actualY = [actual isKindOfClass:[NSDictionary class]] ? CKNum(actual, @"y", 0.0) : 0.0;
+            double curW = s.web.bounds.size.width;
+            double curH = s.web.bounds.size.height;
+            double viewX = cx - actualX;
+            double viewY = docY - actualY;
+            if (viewX < -0.5 || viewX + cw > curW + 0.5 || viewY < -0.5 || viewY >= curH - 0.5) {
+                if (err) *err = @"clip rect is outside the capturable document bounds";
+                tileFailed = YES;
+            } else {
+                double maxTileH = CKMaxHeightForBudget(curW, CKEffectiveScale(s), CKMaxTilePixels, CKMaxPagePoints);
+                double availH = MIN(curH - MAX(0.0, viewY), maxTileH);
+                double takeH = MIN(ch - offY, availH);
+                if (takeH < 0.5) {
+                    if (err) *err = @"clip rect is outside the capturable document bounds";
+                    tileFailed = YES;
+                } else {
+                    NSString *snapErr = nil;
+                    NSImage *strip = CKSnapshotImage(s, NSMakeRect(MAX(0.0, viewX), MAX(0.0, viewY), cw, takeH), deadline, &snapErr);
+                    CGImageRef cg = strip ? [strip CGImageForProposedRect:NULL context:nil hints:nil] : NULL;
+                    if (!cg) {
+                        if (err) *err = snapErr ?: @"clip tile capture failed";
+                        tileFailed = YES;
+                    } else {
+                        NSInteger topPx = llround(offY * scale);
+                        NSInteger stripPxH = MAX(1, MIN((NSInteger)totalH - topPx, llround(takeH * scale)));
+                        CGContextDrawImage(ctx, CGRectMake(0, (CGFloat)((NSInteger)totalH - topPx - stripPxH), (CGFloat)totalW, (CGFloat)stripPxH), cg);
+                        offY += takeH;
+                    }
+                }
+            }
+        }
+        if (tileFailed) {
+            CGContextRelease(ctx);
+            return NULL;
+        }
+    }
+    if (offY + 0.5 < ch) {
+        if (err && !*err) *err = @"timeout capturing tiled clip";
+        CGContextRelease(ctx);
+        return NULL;
+    }
+    CGImageRef out = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!out && err) *err = @"clip bitmap image creation failed";
+    return out;
+}
+
 static CGImageRef CKTiledFullPageCGImage(CKSession *s, double fullHeight, double viewH, double *capturedOut, NSString **truncReasonOut, NSDate *deadline, NSString **err) CF_RETURNS_RETAINED {
     double maxFullH = CKMaxHeightForBudget(s.width, s.dpr, CKMaxFullPagePixels, CKMaxTiledPagePoints);
     double targetH = MIN(fullHeight, maxFullH);
@@ -1215,17 +1393,21 @@ static void CKWaitForImages(CKSession *s, double cap, NSDate *deadline) {
 static NSString *CKScreenshot(CKSession *s, NSDictionary *req, NSDate *deadline, NSMutableDictionary *resp) {
     NSString *path = CKStr(req, @"screenshot"), *element = CKStr(req, @"screenshot_selector");
     BOOL full = CKFlag(req, @"full_page", NO), b64 = CKFlag(req, @"screenshot_base64", NO);
-    if (!path.length && !b64 && !element.length && !full) return nil;
+    NSDictionary *clip = [req[@"screenshot_clip"] isKindOfClass:[NSDictionary class]] ? req[@"screenshot_clip"] : nil;
+    if (!path.length && !b64 && !element.length && !full && !clip) return nil;
     BOOL jpeg = [CKStr(req, @"screenshot_format").lowercaseString isEqualToString:@"jpeg"];
     double quality = MIN(MAX(CKNum(req, @"screenshot_quality", 85), 1), 100) / 100.0;
 
     NSRect rect = NSMakeRect(0, 0, s.width, s.height);
     BOOL grown = NO;
     BOOL tiled = NO;
+    BOOL tiledClip = NO;
+    double clipDocX = 0.0, clipDocY = 0.0, clipDocW = 0.0, clipDocH = 0.0;
     double fullH = s.height;
     double tileH = CKMaxHeightForBudget(s.width, CKEffectiveScale(s), CKMaxTilePixels, CKMaxPagePoints);
     double maxFullH = CKMaxHeightForBudget(s.width, s.dpr, CKMaxFullPagePixels, CKMaxTiledPagePoints);
     NSDictionary *scroll = nil;
+    double clipScale = 1.0;
     NSString *error = nil;
     if (element.length) {
         scroll = CKEval(s, @"({x: scrollX, y: scrollY})", deadline, NULL);
@@ -1252,6 +1434,80 @@ static NSString *CKScreenshot(CKSession *s, NSDictionary *req, NSDate *deadline,
                 if (NSIsEmptyRect(rect)) error = @"screenshot: element has no visible area";
                 else if (!NSEqualRects(rect, er)) error = @"screenshot: element would be clipped by the viewport; increase width or height";
                 else CKSleep(30);
+            }
+        }
+    } else if (clip) {
+        double cx = CKNum(clip, @"x", 0.0);
+        double cy = CKNum(clip, @"y", 0.0);
+        double cw = CKNum(clip, @"width", 0.0);
+        double ch = CKNum(clip, @"height", 0.0);
+        double sc = CKNum(clip, @"scale", 1.0);
+        if (cw <= 0.0 || ch <= 0.0 || cx < 0.0 || cy < 0.0 || !isfinite(cx) || !isfinite(cy) || !isfinite(cw) || !isfinite(ch)) {
+            error = @"screenshot: clip x/y must be non-negative and width/height must be positive";
+        } else if (!isfinite(sc) || sc <= 0.0 || sc > 4.0) {
+            error = @"screenshot: clip scale must be in (0, 4]";
+        } else {
+            clipScale = sc;
+            scroll = CKEval(s, @"({x: scrollX, y: scrollY})", deadline, NULL);
+            if (ch > tileH) {
+                double targetW = MAX(s.width, ceil(cw));
+                double targetH = MAX(s.height, tileH);
+                if (targetW > CKMaxPagePoints) {
+                    error = @"screenshot: clip width exceeds max page dimensions";
+                } else {
+                    if (targetW != s.width || targetH != s.height) {
+                        CKResize(s, targetW, targetH);
+                        grown = YES;
+                        CKSleep(80);
+                    }
+                    CKWaitReadyToPaint(s, deadline);
+                    tiledClip = YES;
+                    clipDocX = cx; clipDocY = cy; clipDocW = cw; clipDocH = ch;
+                }
+            } else {
+                CKEval(s, [NSString stringWithFormat:@"scrollTo({left: %f, top: %f, behavior: 'instant'})", cx, cy], deadline, NULL);
+                CKWaitReadyToPaint(s, deadline);
+                NSDictionary *actual = CKEval(s, @"({x: scrollX, y: scrollY})", deadline, NULL);
+                double sx = [actual isKindOfClass:[NSDictionary class]] ? CKNum(actual, @"x", 0.0) : 0.0;
+                double sy = [actual isKindOfClass:[NSDictionary class]] ? CKNum(actual, @"y", 0.0) : 0.0;
+                double vx = cx - sx;
+                double vy = cy - sy;
+                double curW = s.web.bounds.size.width;
+                double curH = s.web.bounds.size.height;
+                double needW = ceil(MAX(curW, vx + cw));
+                double needH = ceil(MAX(curH, vy + ch));
+                if ((needW > curW || needH > curH) && needW <= CKMaxPagePoints && needH <= tileH) {
+                    CKResize(s, needW, needH);
+                    grown = YES;
+                    CKSleep(60);
+                    CKEval(s, [NSString stringWithFormat:@"scrollTo({left: %f, top: %f, behavior: 'instant'})", cx, cy], deadline, NULL);
+                    CKWaitReadyToPaint(s, deadline);
+                    actual = CKEval(s, @"({x: scrollX, y: scrollY})", deadline, NULL);
+                    sx = [actual isKindOfClass:[NSDictionary class]] ? CKNum(actual, @"x", 0.0) : 0.0;
+                    sy = [actual isKindOfClass:[NSDictionary class]] ? CKNum(actual, @"y", 0.0) : 0.0;
+                    vx = cx - sx;
+                    vy = cy - sy;
+                    curW = s.web.bounds.size.width;
+                    curH = s.web.bounds.size.height;
+                }
+                if (vx < -0.5 || vy < -0.5 || vx + cw > curW + 0.5 || vy + ch > curH + 0.5) {
+                    // Fall back to tiled clip when vy + ch exceeds one tile (e.g. near document bottom).
+                    double targetW = MAX(s.width, ceil(cw));
+                    double targetH = MAX(s.height, tileH);
+                    if (targetW <= CKMaxPagePoints) {
+                        if (targetW != s.web.bounds.size.width || targetH != s.web.bounds.size.height) {
+                            CKResize(s, targetW, targetH);
+                            grown = YES;
+                            CKSleep(60);
+                        }
+                        tiledClip = YES;
+                        clipDocX = cx; clipDocY = cy; clipDocW = cw; clipDocH = ch;
+                    } else {
+                        error = @"screenshot: clip rect is outside the capturable viewport bounds";
+                    }
+                } else {
+                    rect = NSMakeRect(MAX(0.0, vx), MAX(0.0, vy), MIN(cw, curW - MAX(0.0, vx)), MIN(ch, curH - MAX(0.0, vy)));
+                }
             }
         }
     } else if (full) {
@@ -1282,11 +1538,13 @@ static NSString *CKScreenshot(CKSession *s, NSDictionary *req, NSDate *deadline,
         CGImageRef cg = NULL;
         double capturedH = rect.size.height;
         NSString *tileTruncReason = nil;
-        if (tiled) {
+        if (tiledClip) {
+            cg = CKTiledClipCGImage(s, clipDocX, clipDocY, clipDocW, clipDocH, clipScale, s.web.bounds.size.height, deadline, &imgErr);
+        } else if (tiled) {
             capturedH = tileH;
             cg = CKTiledFullPageCGImage(s, fullH, tileH, &capturedH, &tileTruncReason, deadline, &imgErr);
         } else {
-            cg = CKCaptureCGImage(s, rect, deadline, &imgErr);
+            cg = CKCaptureCGImageScaled(s, rect, clipScale, deadline, &imgErr);
         }
         if (full) {
             BOOL trunc = (capturedH + 0.5 < fullH);
@@ -1315,9 +1573,21 @@ static NSString *CKPDF(CKSession *s, NSDictionary *req, NSDate *deadline, NSMuta
     BOOL b64 = CKFlag(req, @"pdf_base64", NO);
     if (!path.length && !b64) return nil;
     BOOL landscape = CKFlag(req, @"landscape", NO);
+    double paperWIn = CKNum(req, @"paper_width", 0.0);
+    double paperHIn = CKNum(req, @"paper_height", 0.0);
     WKPDFConfiguration *cfg = [WKPDFConfiguration new];
     BOOL swapped = NO;
-    if (landscape) {
+    if (paperWIn > 0.0 || paperHIn > 0.0) {
+        double pw = paperWIn > 0.0 ? MIN(MAX(paperWIn * 72.0, 72.0), 4096.0) : s.width;
+        double ph = paperHIn > 0.0 ? MIN(MAX(paperHIn * 72.0, 72.0), 4096.0) : s.height;
+        if (landscape && ph > pw) { double tmp = pw; pw = ph; ph = tmp; }
+        if (fabs(pw - s.width) > 0.5) {
+            CKResize(s, pw, s.height);
+            swapped = YES;
+            CKSleep(80);
+        }
+        // Leave cfg.rect as CGRectNull so WebKit captures the full document height instead of cropping.
+    } else if (landscape) {
         double landW = MAX(s.width, s.height);
         double landH = MIN(s.width, s.height);
         if (landW <= landH) landW = ceil(landH * 11.0 / 8.5);
@@ -1326,7 +1596,6 @@ static NSString *CKPDF(CKSession *s, NSDictionary *req, NSDate *deadline, NSMuta
             swapped = YES;
             CKSleep(80);
         }
-        cfg.rect = CGRectMake(0, 0, landW, landH);
     }
     __block BOOL done = NO;
     __block NSData *data = nil;
@@ -1358,6 +1627,22 @@ static NSDictionary *CKRun(CKSession *s, NSDictionary *req) {
     if ([req[@"document_script"] isKindOfClass:NSDictionary.class]) {
         NSString *why = CKDocumentScript(s, req[@"document_script"], CKFlag(req, @"install_script", NO), resp);
         if (why) return @{@"ok": @NO, @"error": why};
+    }
+    if (req[@"emulated_media"] && [req[@"emulated_media"] isKindOfClass:[NSString class]]) {
+        NSString *m = CKStr(req, @"emulated_media");
+        if (@available(macOS 11.0, *)) {
+            s.web.mediaType = m.length ? m : nil;
+        }
+    }
+    if (req[@"emulated_color_scheme"] && [req[@"emulated_color_scheme"] isKindOfClass:[NSString class]]) {
+        NSString *cs = CKStr(req, @"emulated_color_scheme").lowercaseString;
+        if ([cs isEqualToString:@"dark"]) {
+            s.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        } else if ([cs isEqualToString:@"light"]) {
+            s.window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        } else {
+            s.window.appearance = nil;
+        }
     }
     if ([req[@"delete_cookies"] isKindOfClass:NSArray.class]) {
         if (!CKDeleteCookies(s, req[@"delete_cookies"], deadline)) return @{@"ok": @NO, @"error": @"timeout: cookie deletion"};
@@ -1475,7 +1760,7 @@ static NSDictionary *CKRun(CKSession *s, NSDictionary *req) {
     if (CKFlag(req, @"want_history", NO)) resp[@"history"] = CKHistory(s, 0, NULL);
     if (CKFlag(req, @"want_cookies", NO)) {
         NSArray *cookies = CKAllCookies(s, out);
-        resp[@"cookies_complete"] = @(cookies != nil);
+        resp[@"cookies_complete"] = cookies ? @YES : @NO;
         if (cookies) resp[@"cookies"] = CKCookieJSON(cookies);
     }
 

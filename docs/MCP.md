@@ -43,3 +43,7 @@ Pages load without ads on macOS. Pass `"adblock": false` to `navigate` to see a 
 | `audio` | Record what the page plays without using the speakers; level and optional WAV |
 | `console` | Console messages from the page |
 | `audit` | Accessibility and quality audit of the page |
+| `storage_state_get` | Export Playwright-compatible `storageState` (cookies and current origin `localStorage`), optionally saving to a `0600` JSON file |
+| `storage_state_set` | Load Playwright-compatible `storageState` (cookies and per-origin `localStorage` hydration) from an object or JSON path |
+| `page_tools` | Discover WebMCP tools (`navigator.modelContext` and declarative `<form toolname>`) on the page |
+| `page_tool_call` | Invoke a WebMCP tool registered on the page by name with JSON arguments |
