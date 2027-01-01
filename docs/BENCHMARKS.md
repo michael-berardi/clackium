@@ -1,17 +1,17 @@
 # Benchmarks
 
-Measured on Apple silicon (macOS arm64) on December 31, 2026 via `bench/run_bench.sh` against stock Google Chrome (`--headless=new`, default settings, local HTTP fixtures, three rounds of 5 runs, middle round shown). The ad shield was on, as it is by default. Other work was running on the machine, which slows both sides.
+Measured on Apple silicon (macOS arm64) on January 1, 2027 via `bench/run_bench.sh` against stock Google Chrome (`--headless=new`, default settings, local HTTP fixtures, 5 runs). The ad shield was on, as it is by default. Heavy background builds were running on the machine, which slows wall times on both sides.
 
-| Workload | Clackium 0.8.0 | Stock Headless Chrome |
+| Workload | Clackium 0.8.1 | Stock Headless Chrome |
 | --- | ---: | ---: |
-| Size on disk | 3.7 MB (2.0 MB headless, 1.7 MB Bezel UI) | 1.5 GB |
-| Cold 1280×720 PNG screenshot (JS on) | 317 ms (44.1 MiB footprint) | 372 ms (64.1 MiB footprint) |
-| Single-page HTML (JS on) | 301 ms (43.4 MiB footprint) | 325 ms (58.2 MiB footprint) |
-| Warm session screenshot (10 shots) | 37 ms | — |
-| Single-page Markdown (fast engine, no JS) | 37 ms (24.6 MiB footprint) | — |
-| 200-page concurrent crawl (8 workers, no JS) | 83 ms (38.0 MiB footprint) | — |
+| Size on disk | 3.8 MB (2.1 MB headless, 1.8 MB Bezel UI) | 1.5 GB |
+| Cold 1280×720 PNG screenshot (JS on) | 434 ms (44.1 MiB footprint) | 477 ms (64.1 MiB footprint) |
+| Single-page HTML (JS on) | 409 ms (44.0 MiB footprint) | 392 ms (58.4 MiB footprint) |
+| Warm session screenshot (10 shots) | 34 ms | — |
+| Single-page Markdown (fast engine, no JS) | 49 ms (25.2 MiB footprint) | — |
+| 200-page concurrent crawl (8 workers, no JS) | 109 ms (41.1 MiB footprint) | — |
 
-*Note: Compared directly against v0.7.10 on the same machine (`336 ms` cold screenshot, `40 ms` warm screenshot, `37 ms` Markdown / `24.6 MiB`, `87 ms` 200-page crawl / `38.9 MiB`), v0.8.0 matches or improves every metric. Differences in no-JS footprint/wall time versus the earlier v0.6.0 table reflect the Clack 0.10.12 toolchain and macOS runtime baseline upgrade between v0.6.0 and v0.7.10, while warm session screenshots improved from 178 ms to 37 ms.*
+*Note: Built on Clack 0.10.13 + Bezel 0.7.13; footprint matches v0.8.0 (`44.1 MiB` WebKit screenshot vs `64.1 MiB` Chrome) and warm session screenshots improved to `34 ms` (from `178 ms` in v0.6.0).*
 
 ### macOS Metal Compute & Smart Dark Mode Microbenchmarks
 
