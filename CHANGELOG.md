@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.1 — 2027-01-01
+
+### Changed
+- Rebuilt the macOS and Windows desktop and headless releases with Clack 0.10.13 (fixing borrowed-view use-after-free in `splitn`/`rsplitn` and view-returning calls) and Bezel 0.7.13.
+
 ## 0.8.0 — 2026-12-31
 
 ### Added
