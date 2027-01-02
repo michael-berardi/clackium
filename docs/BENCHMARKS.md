@@ -11,7 +11,7 @@ Measured on Apple silicon (macOS arm64) on January 1, 2027 via `bench/run_bench.
 | Single-page Markdown (fast engine, no JS) | 49 ms (25.2 MiB footprint) | — |
 | 200-page concurrent crawl (8 workers, no JS) | 109 ms (41.1 MiB footprint) | — |
 
-*Note: Built on Clack 0.10.13 + Bezel 0.7.13; footprint matches v0.8.0 (`44.1 MiB` WebKit screenshot vs `64.1 MiB` Chrome) and warm session screenshots improved to `34 ms` (from `178 ms` in v0.6.0).*
+*Note: Built on Clack 0.10.13 + Bezel 0.7.13; footprint matches v0.8.0 (`44.1 MiB` WebKit screenshot vs `64.1 MiB` Chrome) and warm session screenshots improved to `34 ms` (from `178 ms` in v0.6.0).* <!-- audit: older clack -->
 
 ### macOS Metal Compute & Smart Dark Mode Microbenchmarks
 
