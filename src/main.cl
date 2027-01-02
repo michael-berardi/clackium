@@ -25,7 +25,7 @@ mod clackium_youtube;
 
 use serde_json::{json, Value};
 
-const VERSION: &str = "0.8.1";
+const VERSION: &str = "0.8.2";
 
 fn print_help() {
     println!("Clackium {} — fast native browser in Clack (desktop + headless QA/agent engine)", VERSION);

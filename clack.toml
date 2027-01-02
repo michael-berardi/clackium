@@ -1,6 +1,6 @@
 [package]
 name = "clackium"
-version = "0.8.1"
+version = "0.8.2"
 description = "Fast native web browser in Clack: minimalist desktop app and headless engine for QA testing, scraping, and agentic web automation."
 license = "Apache-2.0"
 repository = "https://github.com/michael-berardi/clackium"
